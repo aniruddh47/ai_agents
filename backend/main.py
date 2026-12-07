@@ -1,10 +1,11 @@
 """Minimal FastAPI application for the common agent framework."""
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
-from backend.core.config import Settings, get_model_catalog, get_settings
+from backend.core.config import Settings, get_settings
+from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
 
@@ -52,7 +53,7 @@ def create_app(
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
-    app = FastAPI(title="Enterprise AI Agents", version="0.1.0")
+    app = FastAPI(title="AI Agent", version="0.1.0")
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
     app.state.registry = build_registry(runtime_gateway)
@@ -86,7 +87,7 @@ def create_app(
         return {"agents": [metadata.__dict__ for metadata in app.state.registry.list()]}
 
     def require_development_access(
-        request: Request, x_development_token: str | None = Header(default=None)
+        x_development_token: str | None = Header(default=None)
     ) -> None:
         if runtime_settings.app_env == "development":
             return
@@ -102,6 +103,18 @@ def create_app(
             response = await runtime_gateway.complete(
                 [{"role": "user", "content": payload.prompt}], profile=payload.profile
             )
+        except FrameworkError as exc:
+            error_status = (
+                status.HTTP_403_FORBIDDEN
+                if getattr(exc, "code", "") == "unauthorized_model"
+                else status.HTTP_400_BAD_REQUEST
+                if getattr(exc, "code", "") == "configuration_error"
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+            raise HTTPException(
+                status_code=error_status,
+                detail={"code": getattr(exc, "code", "model_unavailable"), "message": str(exc)},
+            ) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

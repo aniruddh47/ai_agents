@@ -6,7 +6,6 @@ Without GROQ_API_KEY this script writes a pending report and performs no network
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -27,6 +26,16 @@ CASES = {
     "structured_json_generation": "Return JSON with keys answer and confidence for the value 2+2.",
     "tool_calling": "Use the supplied tool to record that this is a benchmark.",
     "multi_step_task_planning": "Give a three-step plan for adding unit tests to a Python module.",
+}
+
+EXPECTED = {
+    "general_question_answering": lambda content, structured, tools: "paris" in content.lower(),
+    "business_reasoning": lambda content, structured, tools: "risk" in content.lower() and "mitig" in content.lower(),
+    "code_generation": lambda content, structured, tools: "def " in content and "return" in content,
+    "mathematical_reasoning": lambda content, structured, tools: "323" in content,
+    "structured_json_generation": lambda content, structured, tools: isinstance(structured, dict) and {"answer", "confidence"}.issubset(structured),
+    "tool_calling": lambda content, structured, tools: bool(tools),
+    "multi_step_task_planning": lambda content, structured, tools: sum(marker in content.lower() for marker in ("1", "2", "3")) >= 3,
 }
 
 TOOLS = [
@@ -50,11 +59,13 @@ async def run(live: bool) -> dict:
         "results": [],
         "notes": "Live results are recorded only after actual execution.",
     }
-    if not live or not os.getenv("GROQ_API_KEY"):
+    settings = get_settings()
+    if not live or not settings.groq_api_key:
         output["notes"] = "GROQ_API_KEY unavailable or --live not supplied; no network calls made."
         return output
 
-    gateway = ModelGateway(settings=get_settings(), catalog=get_model_catalog())
+    settings = settings.model_copy(update={"model_max_retries": 0})
+    gateway = ModelGateway(settings=settings, catalog=get_model_catalog())
     profiles = {"qwen/qwen3.8-27b": "general", "openai/gpt-oss-20b": "reasoning"}
     for model_id, profile in profiles.items():
         for task_type, prompt in CASES.items():
@@ -66,19 +77,31 @@ async def run(live: bool) -> dict:
                     profile=profile,
                     response_format={"type": "json_object"} if task_type == "structured_json_generation" else None,
                     tools=TOOLS if task_type == "tool_calling" else None,
+                    tool_choice=(
+                        {"type": "function", "function": {"name": "record_benchmark"}}
+                        if task_type == "tool_calling"
+                        else None
+                    ),
                 )
                 row.update(
                     {
                         "response_time_ms": response.latency_ms,
                         "input_tokens": response.usage.prompt_tokens,
                         "output_tokens": response.usage.completion_tokens,
+                        "correctness": EXPECTED[task_type](response.content, response.structured_data, response.tool_calls),
                         "structured_output_valid": response.structured_data is not None if task_type == "structured_json_generation" else None,
                         "tool_calling_success": bool(response.tool_calls) if task_type == "tool_calling" else None,
                         "error": None,
                     }
                 )
             except Exception as exc:
-                row.update({"response_time_ms": (perf_counter() - started) * 1000, "error": getattr(exc, "code", "benchmark_error")})
+                row.update(
+                    {
+                        "response_time_ms": (perf_counter() - started) * 1000,
+                        "correctness": False,
+                        "error": getattr(exc, "code", "benchmark_error"),
+                    }
+                )
             output["results"].append(row)
     output["status"] = "executed"
     return output

@@ -25,6 +25,17 @@ async def test_gateway_returns_structured_json(mock_gateway):
     assert response.structured_data == {"status": "ok", "message": "Mock response"}
 
 
+@pytest.mark.asyncio
+async def test_gateway_propagates_explicit_tool_choice(mock_gateway):
+    choice = {"type": "function", "function": {"name": "record_benchmark"}}
+    await mock_gateway.complete(
+        [{"role": "user", "content": "call the tool"}],
+        tools=[{"type": "function", "function": {"name": "record_benchmark"}}],
+        tool_choice=choice,
+    )
+    assert mock_gateway.provider.calls[-1].tool_choice == choice
+
+
 def test_gateway_rejects_unapproved_profile(mock_gateway):
     with pytest.raises(ConfigurationError):
         mock_gateway.select_profile("not-approved")
@@ -36,6 +47,12 @@ def test_gateway_rejects_profile_using_unapproved_model(catalog):
     )
     with pytest.raises(UnauthorizedModelError):
         ModelGateway(MockProvider(), catalog=catalog).select_profile("unapproved")
+
+
+def test_gateway_rejects_non_groq_provider(settings, catalog):
+    settings = settings.model_copy(update={"model_provider": "openrouter"})
+    with pytest.raises(ConfigurationError):
+        ModelGateway(MockProvider(), settings=settings, catalog=catalog).select_profile("general")
 
 
 @pytest.mark.asyncio

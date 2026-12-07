@@ -33,3 +33,10 @@ def test_model_test_endpoint_is_protected_outside_development(mock_gateway):
     )
     assert response.status_code == 200
 
+
+def test_model_test_endpoint_rejects_unknown_profile(mock_gateway):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    response = client.post("/api/v1/models/test", json={"profile": "not-approved", "prompt": "test"})
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "configuration_error"
+

@@ -35,7 +35,11 @@ class ModelCatalog(BaseModel):
             selected = self.profiles[name]
         except KeyError as exc:
             raise ConfigurationError(f"Unknown model profile: {name}") from exc
-        if not selected.approved or selected.model_id not in self.approved_models:
+        if (
+            not selected.approved
+            or selected.model_id not in self.approved_models
+            or selected.provider.lower() != "groq"
+        ):
             raise UnauthorizedModelError(f"Model profile is not approved: {name}")
         return selected
 
@@ -44,7 +48,7 @@ class Settings(BaseSettings):
     """Runtime settings. Secrets are loaded from environment only."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,

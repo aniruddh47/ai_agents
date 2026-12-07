@@ -1,4 +1,4 @@
-# Enterprise AI Agents
+# AI Agent
 
 Phase 1 establishes a reusable FastAPI/Pydantic framework for 11 independently developed agents. It currently includes one offline-testable sample agent, a centralized LiteLLM/Groq gateway, approved model profiles, mock-provider support, API health/registry/model endpoints, and scaffolds for the 11 production agents.
 

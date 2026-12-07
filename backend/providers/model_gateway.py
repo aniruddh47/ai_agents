@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import Any
 
 from backend.core.config import ModelCatalog, Settings, get_model_catalog, get_settings
-from backend.core.exceptions import InvalidModelResponseError, ProviderError, UnauthorizedModelError
+from backend.core.exceptions import ConfigurationError, InvalidModelResponseError, ProviderError
 from backend.core.schemas import ModelResponse, ProviderRequest
 
 from .base_provider import BaseProvider
@@ -29,6 +29,8 @@ class ModelGateway:
         self.provider = provider or GroqProvider(self.settings.groq_api_key)
 
     def select_profile(self, profile: str | None) -> str:
+        if self.settings.model_provider.lower() != "groq":
+            raise ConfigurationError("Only the Groq provider is enabled in Phase 1")
         selected = profile or self.settings.default_model_profile
         self.catalog.profile(selected)
         return selected
@@ -40,13 +42,20 @@ class ModelGateway:
         profile: str | None = None,
         response_format: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_choice: dict[str, Any] | str | None = None,
     ) -> ModelResponse:
         selected_profile = self.select_profile(profile)
         primary = self.catalog.profile(selected_profile)
         candidates = [primary]
         for fallback_name in ("general", "reasoning"):
             fallback = self.catalog.profiles.get(fallback_name)
-            if fallback and fallback.model_id != primary.model_id and fallback.approved:
+            if (
+                fallback
+                and fallback.model_id != primary.model_id
+                and fallback.approved
+                and fallback.model_id in self.catalog.approved_models
+                and fallback.provider.lower() == "groq"
+            ):
                 candidates.append(fallback)
 
         errors: list[Exception] = []
@@ -60,6 +69,7 @@ class ModelGateway:
                             messages=messages,
                             response_format=response_format,
                             tools=tools,
+                            tool_choice=tool_choice,
                             timeout=self.settings.model_timeout,
                         )
                     )

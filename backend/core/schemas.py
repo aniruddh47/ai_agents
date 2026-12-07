@@ -46,6 +46,7 @@ class ProviderRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(min_length=1)
     response_format: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
+    tool_choice: dict[str, Any] | str | None = None
     timeout: float = Field(default=60.0, gt=0)
 
 

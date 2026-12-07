@@ -31,6 +31,8 @@ class GroqProvider(BaseProvider):
             kwargs["response_format"] = request.response_format
         if request.tools:
             kwargs["tools"] = request.tools
+        if request.tool_choice:
+            kwargs["tool_choice"] = request.tool_choice
 
         try:
             response = await asyncio.wait_for(acompletion(**kwargs), timeout=request.timeout)
@@ -40,6 +42,8 @@ class GroqProvider(BaseProvider):
             message = str(exc).lower()
             if "rate limit" in message or "429" in message:
                 raise RateLimitError("Groq rate limit reached") from exc
+            if "401" in message or "403" in message or "authentication" in message or "invalid api key" in message:
+                raise ProviderError("Groq authentication failed", code="invalid_api_key") from exc
             raise ProviderError("Groq request failed", code="provider_request_failed") from exc
 
         choice = response.choices[0]
