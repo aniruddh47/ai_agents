@@ -1,0 +1,81 @@
+"""Environment and YAML-backed configuration."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .exceptions import ConfigurationError, UnauthorizedModelError
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ModelProfile(BaseModel):
+    """A centrally configured, approved model profile."""
+
+    name: str
+    model_id: str
+    provider: str = "groq"
+    purpose: str
+    approved: bool = True
+    supports_json: bool = True
+    supports_tools: bool = True
+
+
+class ModelCatalog(BaseModel):
+    approved_models: list[str]
+    profiles: dict[str, ModelProfile]
+
+    def profile(self, name: str) -> ModelProfile:
+        try:
+            selected = self.profiles[name]
+        except KeyError as exc:
+            raise ConfigurationError(f"Unknown model profile: {name}") from exc
+        if not selected.approved or selected.model_id not in self.approved_models:
+            raise UnauthorizedModelError(f"Model profile is not approved: {name}")
+        return selected
+
+
+class Settings(BaseSettings):
+    """Runtime settings. Secrets are loaded from environment only."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_env: str = "development"
+    model_provider: str = "groq"
+    groq_api_key: str | None = Field(default=None, repr=False)
+    default_model_profile: str = "general"
+    allow_paid_models: bool = False
+    model_timeout: float = 60.0
+    model_max_retries: int = Field(default=2, ge=0, le=5)
+    development_api_token: str | None = Field(default=None, repr=False)
+
+    @property
+    def is_live_provider_configured(self) -> bool:
+        return self.model_provider.lower() == "groq" and bool(self.groq_api_key)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+@lru_cache(maxsize=1)
+def get_model_catalog() -> ModelCatalog:
+    path = PROJECT_ROOT / "configs" / "models.yaml"
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            raw: dict[str, Any] = yaml.safe_load(stream) or {}
+        return ModelCatalog.model_validate(raw)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        raise ConfigurationError(f"Unable to load model configuration: {path}") from exc
+

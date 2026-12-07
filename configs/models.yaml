@@ -1,0 +1,37 @@
+approved_models:
+  - qwen/qwen3.8-27b
+  - openai/gpt-oss-20b
+profiles:
+  general:
+    name: general
+    model_id: qwen/qwen3.8-27b
+    provider: groq
+    purpose: General question answering and business tasks
+    approved: true
+    supports_json: true
+    supports_tools: true
+  coding:
+    name: coding
+    model_id: qwen/qwen3.8-27b
+    provider: groq
+    purpose: Coding and architecture
+    approved: true
+    supports_json: true
+    supports_tools: true
+  reasoning:
+    name: reasoning
+    model_id: openai/gpt-oss-20b
+    provider: groq
+    purpose: Advanced reasoning and structured responses
+    approved: true
+    supports_json: true
+    supports_tools: true
+  planning:
+    name: planning
+    model_id: openai/gpt-oss-20b
+    provider: groq
+    purpose: Multi-step planning
+    approved: true
+    supports_json: true
+    supports_tools: true
+

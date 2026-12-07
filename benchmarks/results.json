@@ -1,0 +1,19 @@
+{
+  "status": "pending_live_execution",
+  "provider": "groq",
+  "models": [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b"
+  ],
+  "cases": [
+    "general_question_answering",
+    "business_reasoning",
+    "code_generation",
+    "mathematical_reasoning",
+    "structured_json_generation",
+    "tool_calling",
+    "multi_step_task_planning"
+  ],
+  "results": [],
+  "notes": "GROQ_API_KEY unavailable or --live not supplied; no network calls made."
+}

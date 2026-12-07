@@ -1,0 +1,27 @@
+agents:
+  sample_agent:
+    status: implemented
+    module: backend.agents.sample_agent
+  business_development:
+    status: planned
+  commercial_estimation:
+    status: planned
+  tender_scope:
+    status: planned
+  solution_architect:
+    status: planned
+  ui_ux_design:
+    status: planned
+  development:
+    status: planned
+  testing_qa:
+    status: planned
+  code_review_security:
+    status: planned
+  knowledge_brand:
+    status: planned
+  model_router:
+    status: planned
+  master_architecture:
+    status: planned
+

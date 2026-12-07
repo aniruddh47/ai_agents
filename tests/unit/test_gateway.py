@@ -1,0 +1,93 @@
+import pytest
+
+from backend.core.exceptions import ConfigurationError, ModelTimeoutError, ProviderError, RateLimitError, UnauthorizedModelError
+from backend.core.config import ModelProfile
+from backend.core.schemas import ProviderRequest, ProviderResponse
+from backend.providers.base_provider import BaseProvider
+from backend.providers.groq_provider import GroqProvider
+from backend.providers.mock_provider import MockProvider
+from backend.providers.model_gateway import ModelGateway
+
+
+@pytest.mark.asyncio
+async def test_gateway_selects_configured_profile(mock_gateway):
+    response = await mock_gateway.complete([{"role": "user", "content": "plan"}], profile="planning")
+    assert response.model_used == "openai/gpt-oss-20b"
+    assert mock_gateway.provider.calls[-1].model_id == "openai/gpt-oss-20b"
+
+
+@pytest.mark.asyncio
+async def test_gateway_returns_structured_json(mock_gateway):
+    response = await mock_gateway.complete(
+        [{"role": "user", "content": "json"}],
+        response_format={"type": "json_object"},
+    )
+    assert response.structured_data == {"status": "ok", "message": "Mock response"}
+
+
+def test_gateway_rejects_unapproved_profile(mock_gateway):
+    with pytest.raises(ConfigurationError):
+        mock_gateway.select_profile("not-approved")
+
+
+def test_gateway_rejects_profile_using_unapproved_model(catalog):
+    catalog.profiles["unapproved"] = ModelProfile(
+        name="unapproved", model_id="unapproved/provider-model", purpose="invalid", approved=True
+    )
+    with pytest.raises(UnauthorizedModelError):
+        ModelGateway(MockProvider(), catalog=catalog).select_profile("unapproved")
+
+
+@pytest.mark.asyncio
+async def test_mock_provider_does_not_need_credentials(mock_gateway):
+    response = await mock_gateway.complete([{"role": "user", "content": "offline"}])
+    assert response.content == "Mock response"
+
+
+class FailingThenMockProvider(BaseProvider):
+    def __init__(self, failures: int, error: Exception):
+        self.failures = failures
+        self.error = error
+        self.calls = []
+
+    async def complete(self, request: ProviderRequest) -> ProviderResponse:
+        self.calls.append(request)
+        if self.failures:
+            self.failures -= 1
+            raise self.error
+        return ProviderResponse(content="recovered", model=request.model_id)
+
+
+@pytest.mark.asyncio
+async def test_gateway_falls_back_to_second_approved_model(settings, catalog):
+    provider = FailingThenMockProvider(1, RateLimitError("limited"))
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+    response = await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")
+    assert response.model_used == "openai/gpt-oss-20b"
+    assert [call.model_id for call in provider.calls] == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_standardizes_invalid_credentials(settings, catalog):
+    provider = FailingThenMockProvider(99, ProviderError("bad key", code="missing_api_key"))
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "live"}])
+    assert error.value.code == "all_approved_models_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_groq_provider_rejects_missing_api_key():
+    with pytest.raises(ProviderError) as error:
+        await GroqProvider(None).complete(ProviderRequest(model_id="qwen/qwen3.8-27b", messages=[{"role": "user", "content": "x"}]))
+    assert error.value.code == "missing_api_key"
+
+
+@pytest.mark.asyncio
+async def test_gateway_standardizes_timeout(settings, catalog):
+    provider = FailingThenMockProvider(99, ModelTimeoutError("timeout"))
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "slow"}])
+    assert error.value.code == "all_approved_models_unavailable"
+
