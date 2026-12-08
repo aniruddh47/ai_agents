@@ -1,0 +1,40 @@
+{
+  "name": "mantis",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mantis AI-powered development IDE",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "build": "npm run typecheck && tsc -p tsconfig.electron.json && vite build",
+    "start": "node scripts/start-electron.cjs",
+    "desktop": "npm run build && node scripts/start-electron.cjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "4.6.0",
+    "@xterm/xterm": "6.0.0",
+    "electron": "45.6.1",
+    "lucide-react": "0.468.0",
+    "monaco-editor": "0.52.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "zustand": "5.0.3"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "6.6.3",
+    "@testing-library/react": "16.1.0",
+    "@types/node": "22.10.5",
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "@vitejs/plugin-react": "4.3.4",
+    "autoprefixer": "10.4.20",
+    "jsdom": "25.0.1",
+    "postcss": "8.4.49",
+    "tailwindcss": "3.4.17",
+    "typescript": "5.7.2",
+    "vite": "6.0.7",
+    "vitest": "2.1.8"
+  }
+}

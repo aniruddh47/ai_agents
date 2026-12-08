@@ -13,7 +13,9 @@ agents:
   ui_ux_design:
     status: planned
   development:
-    status: planned
+    status: implemented
+    agent_id: A06
+    module: backend.agents.development
   testing_qa:
     status: planned
   code_review_security:

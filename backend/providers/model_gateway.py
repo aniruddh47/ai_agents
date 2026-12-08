@@ -43,20 +43,22 @@ class ModelGateway:
         response_format: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: dict[str, Any] | str | None = None,
+        allow_fallback: bool = True,
     ) -> ModelResponse:
         selected_profile = self.select_profile(profile)
         primary = self.catalog.profile(selected_profile)
         candidates = [primary]
-        for fallback_name in ("general", "reasoning"):
-            fallback = self.catalog.profiles.get(fallback_name)
-            if (
-                fallback
-                and fallback.model_id != primary.model_id
-                and fallback.approved
-                and fallback.model_id in self.catalog.approved_models
-                and fallback.provider.lower() == "groq"
-            ):
-                candidates.append(fallback)
+        if allow_fallback:
+            for fallback_name in ("general", "reasoning"):
+                fallback = self.catalog.profiles.get(fallback_name)
+                if (
+                    fallback
+                    and fallback.model_id != primary.model_id
+                    and fallback.approved
+                    and fallback.model_id in self.catalog.approved_models
+                    and fallback.provider.lower() == "groq"
+                ):
+                    candidates.append(fallback)
 
         errors: list[Exception] = []
         for candidate in candidates:

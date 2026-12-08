@@ -1,16 +1,27 @@
 """Minimal FastAPI application for the common agent framework."""
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
 
+from backend.agents.development import DevelopmentAgent
+from backend.api.development import router as development_router
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
 from backend.core.config import Settings, get_settings
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
+from backend.services.context_service import ContextService
+from backend.services.code_runner import CodeRunner
+from backend.services.checkpoint_service import CheckpointService
+from backend.services.edit_service import EditService
+from backend.services.agent_service import AgentService
+from backend.services.git_service import GitService
+from backend.services.terminal_service import TerminalService
+from backend.services.workspace_service import WorkspaceService
 
 
-def build_registry(gateway: ModelGateway) -> AgentRegistry:
+def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
     registry = AgentRegistry()
     registry.register(
         AgentMetadata(
@@ -22,13 +33,22 @@ def build_registry(gateway: ModelGateway) -> AgentRegistry:
         ),
         SampleAgent(gateway),
     )
+    registry.register(
+        AgentMetadata(
+            agent_id="A06",
+            name="Mantis Development Agent",
+            description="Read-only Ask and Plan modes for the Mantis desktop IDE.",
+            status="implemented",
+            implementation="backend.agents.development.DevelopmentAgent",
+        ),
+        development_agent,
+    )
     planned = [
         ("business_development", "Business Development Agent"),
         ("commercial_estimation", "Commercial Estimation Agent"),
         ("tender_scope", "Tender Scope Agent"),
         ("solution_architect", "Solution Architect Agent"),
         ("ui_ux_design", "UI/UX Design Agent"),
-        ("development", "Development Agent"),
         ("testing_qa", "Testing and QA Agent"),
         ("code_review_security", "Code Review and Security Agent"),
         ("knowledge_brand", "Knowledge and Brand Agent"),
@@ -53,10 +73,35 @@ def create_app(
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
+    workspace_service = WorkspaceService()
+    development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:5174",
+            "http://localhost:5174",
+            "null",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "X-Development-Token"],
+    )
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
-    app.state.registry = build_registry(runtime_gateway)
+    app.state.registry = build_registry(runtime_gateway, development_agent)
+    app.state.workspace_service = workspace_service
+    app.state.code_runner = CodeRunner(workspace_service)
+    app.state.checkpoint_service = CheckpointService(workspace_service)
+    app.state.edit_service = EditService(runtime_gateway, workspace_service)
+    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service)
+    app.state.git_service = GitService(workspace_service)
+    app.state.terminal_service = TerminalService(workspace_service)
+    app.state.context_service = ContextService(workspace_service)
+    app.state.development_agent = development_agent
+    app.include_router(development_router)
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -101,7 +146,7 @@ def create_app(
     ) -> dict:
         try:
             response = await runtime_gateway.complete(
-                [{"role": "user", "content": payload.prompt}], profile=payload.profile
+                [{"role": "user", "content": payload.prompt}], profile=payload.profile, allow_fallback=False
             )
         except FrameworkError as exc:
             error_status = (

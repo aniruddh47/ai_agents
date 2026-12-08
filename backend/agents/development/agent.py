@@ -1,0 +1,76 @@
+"""Mantis Development Agent using the common BaseAgent and ModelGateway."""
+
+from typing import Any
+
+from backend.core.base_agent import BaseAgent
+from backend.core.schemas import AgentResponse, TaskRequest
+
+from .config import AGENT_ID, MODEL_PROFILE, SUPPORTED_MODES
+from .prompts import SYSTEM_PROMPT
+from .workflow import build_development_graph
+
+
+class DevelopmentAgent(BaseAgent):
+    agent_id = AGENT_ID
+
+    def __init__(self, gateway: Any):
+        super().__init__(gateway)
+        self.workflow = build_development_graph(gateway)
+
+    async def run(self, request: TaskRequest) -> AgentResponse:
+        input_data: dict[str, Any] = request.input_data
+        mode = input_data.get("mode", "ask")
+        context = str(input_data.get("context", ""))
+        context_files = list(input_data.get("context_files", []))
+        if mode not in SUPPORTED_MODES:
+            return AgentResponse(
+                task_id=request.task_id,
+                agent_id=self.agent_id,
+                status="error",
+                errors=[
+                    {
+                        "code": "mode_not_available",
+                        "message": "Mantis currently supports Ask and Plan modes only.",
+                    }
+                ],
+                execution_time=0,
+            )
+
+        user_content = f"Mode: {mode}\n\nTask:\n{request.task}"
+        if context:
+            user_content += f"\n\nAuthorized read-only context:\n{context}"
+        state = await self.workflow.ainvoke(
+            {
+                "task_id": request.task_id,
+                "mode": mode,
+                "user_request": request.task,
+                "context_files": context_files,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+            }
+        )
+        if state.get("errors"):
+            return AgentResponse(
+                task_id=request.task_id,
+                agent_id=self.agent_id,
+                status="error",
+                errors=[{"code": "mode_not_available", "message": state["errors"][0]}],
+                execution_time=0,
+            )
+        return AgentResponse(
+            task_id=request.task_id,
+            agent_id=self.agent_id,
+            status="success",
+            model_used=state["model_used"],
+            result={
+                "answer": state["answer"],
+                "mode": mode,
+                "context_files": context_files,
+                "usage": state["usage"],
+                "latency_ms": state["latency_ms"],
+            },
+            execution_time=0,
+        )
+
