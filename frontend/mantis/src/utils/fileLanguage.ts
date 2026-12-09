@@ -1,4 +1,6 @@
 export function fileLanguage(path: string): string {
+  const fileName = path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  if (fileName === "dockerfile") return "dockerfile";
   const extension = path.toLowerCase().split(".").pop() ?? "";
   return ({
     py: "python",
@@ -23,6 +25,11 @@ export function fileLanguage(path: string): string {
     h: "cpp",
     hpp: "cpp",
     ps1: "powershell",
+    sh: "shell",
+    bash: "shell",
+    go: "go",
+    rs: "rust",
+    toml: "ini",
     txt: "plaintext",
   } as Record<string, string>)[extension] ?? "plaintext";
 }

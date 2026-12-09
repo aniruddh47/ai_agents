@@ -4,6 +4,8 @@ from pathlib import Path
 
 
 def language_for_path(path: str) -> str:
+    if Path(path).name.lower() == "dockerfile":
+        return "dockerfile"
     suffix = Path(path).suffix.lower()
     return {
         ".py": "python",
@@ -28,6 +30,11 @@ def language_for_path(path: str) -> str:
         ".h": "cpp",
         ".hpp": "cpp",
         ".ps1": "powershell",
+        ".sh": "shell",
+        ".bash": "shell",
+        ".go": "go",
+        ".rs": "rust",
+        ".toml": "ini",
         ".txt": "plaintext",
     }.get(suffix, "plaintext")
 

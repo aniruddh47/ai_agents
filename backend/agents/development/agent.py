@@ -22,6 +22,18 @@ class DevelopmentAgent(BaseAgent):
         mode = input_data.get("mode", "ask")
         context = str(input_data.get("context", ""))
         context_files = list(input_data.get("context_files", []))
+        history: list[dict[str, str]] = []
+        history_chars = 0
+        for message in reversed(input_data.get("prior_messages", [])[-20:]):
+            if message.get("role") not in {"user", "assistant"} or not message.get("content"):
+                continue
+            remaining = 12_000 - history_chars
+            if remaining <= 0:
+                break
+            content = str(message["content"])[:remaining]
+            history.append({"role": message["role"], "content": content})
+            history_chars += len(content)
+        prior_messages = list(reversed(history))
         if mode not in SUPPORTED_MODES:
             return AgentResponse(
                 task_id=request.task_id,
@@ -47,6 +59,7 @@ class DevelopmentAgent(BaseAgent):
                 "context_files": context_files,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
+                    *prior_messages,
                     {"role": "user", "content": user_content},
                 ],
             }

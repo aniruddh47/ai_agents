@@ -75,3 +75,9 @@ Open `http://127.0.0.1:5173`.
 ## Readiness
 
 Mantis is ready for continued team integration as a functional Stage 1/Stage 2 foundation, not as a complete autonomous coding IDE. The remaining Edit/Agent, AI approval, Git mutation, diagnostics, persistence, and sandbox work must be completed and separately verified before declaring the full specification complete.
+
+## Phase M4 update
+
+M4 approval-based Edit Mode is now implemented on top of the existing workspace and gateway services. The edit proposal path uses a bounded LangGraph workflow, GPT-OSS 20B only with fallback disabled, structured Pydantic change sets, deterministic path/secret/binary/hash validation and real diff statistics. The Electron assistant exposes Edit Mode directly; proposals are reviewed in Monaco Diff Editor and can be accepted or rejected per file or as a set. Accepted changes are checkpointed, applied with rollback protection, refreshed in the explorer/editor, and can be undone with conflict detection. SQLite conversation history now survives backend restarts and redacts common credential patterns.
+
+The M4 validation run on `aniruddh` recorded 39 passing backend tests, 3 passing frontend tests, a clean TypeScript check, a successful production build, clean `pip check`, and one bounded live Groq request that returned model `openai/gpt-oss-20b`, one validated pending change and no applied file mutation. Electron startup on the rebuilt bundle launched the `.venv` backend and received HTTP 200 from `/api/v1/development/health`; the owned process was then stopped. Native folder-picker interaction and the full click-by-click desktop editing workflow remain manual verification items.

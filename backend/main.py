@@ -2,23 +2,29 @@
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
 
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
-from backend.core.config import Settings, get_settings
+from backend.core.config import PROJECT_ROOT, Settings, get_settings
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
 from backend.services.context_service import ContextService
+from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
+from backend.services.execution_service import ExecutionService
+from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
 from backend.services.agent_service import AgentService
 from backend.services.git_service import GitService
 from backend.services.terminal_service import TerminalService
 from backend.services.workspace_service import WorkspaceService
+from backend.services.lsp_service import LspService
 
 
 def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
@@ -69,11 +75,14 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
-    workspace_service = WorkspaceService()
+    configured_roots = None
+    if runtime_settings.mantis_workspace_roots:
+        configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
+    workspace_service = WorkspaceService(configured_roots)
     development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
     app.add_middleware(
@@ -86,7 +95,7 @@ def create_app(
             "null",
         ],
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "X-Development-Token"],
     )
     app.state.settings = runtime_settings
@@ -94,12 +103,16 @@ def create_app(
     app.state.registry = build_registry(runtime_gateway, development_agent)
     app.state.workspace_service = workspace_service
     app.state.code_runner = CodeRunner(workspace_service)
+    app.state.execution_service = ExecutionService(workspace_service)
+    app.state.task_service = TaskService(workspace_service)
     app.state.checkpoint_service = CheckpointService(workspace_service)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service)
-    app.state.git_service = GitService(workspace_service)
+    app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
     app.state.terminal_service = TerminalService(workspace_service)
+    app.state.lsp_service = LspService(workspace_service)
     app.state.context_service = ContextService(workspace_service)
+    app.state.conversation_service = ConversationService(conversation_db_path)
     app.state.development_agent = development_agent
     app.include_router(development_router)
 
@@ -173,6 +186,13 @@ def create_app(
             "usage": response.usage.model_dump(),
             "latency_ms": response.latency_ms,
         }
+
+    # The production web build is optional so backend tests and development
+    # remain independent of Node. When present, FastAPI serves the same-origin
+    # browser application after the API routes have been registered.
+    web_dist = PROJECT_ROOT / "frontend" / "mantis" / "dist"
+    if web_dist.is_dir() and (web_dist / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=web_dist, html=True), name="mantis-web")
 
     return app
 

@@ -11,7 +11,7 @@ import mimetypes
 from pathlib import Path
 
 from backend.core.exceptions import FrameworkError
-from backend.agents.development.schemas import FilePreviewResponse, SearchRequest, SearchResult, WorkspaceFile
+from backend.agents.development.schemas import FilePreviewResponse, ReplaceRequest, SearchRequest, SearchResult, WorkspaceFile
 from backend.agents.development.utils import language_for_path
 
 
@@ -41,13 +41,31 @@ class WorkspaceService:
     sensitive_suffixes = {".pem", ".key"}
     max_read_bytes = 2_000_000
 
-    def __init__(self) -> None:
+    def __init__(self, authorized_roots: list[str | Path] | None = None) -> None:
         self._workspaces: dict[str, Path] = {}
+        self._authorized_roots = [Path(root).expanduser().resolve() for root in (authorized_roots or [])]
+
+    @property
+    def authorized_roots(self) -> list[Path]:
+        return list(self._authorized_roots)
+
+    def list_authorized_roots(self) -> list[str]:
+        return [str(root) for root in self._authorized_roots]
+
+    def _check_workspace_root(self, root: Path) -> None:
+        if not self._authorized_roots:
+            return
+        if not any(root == allowed or allowed in root.parents for allowed in self._authorized_roots):
+            raise WorkspaceError(
+                "This folder is outside the configured Mantis workspace roots",
+                code="workspace_not_authorized",
+            )
 
     def open_workspace(self, raw_path: str) -> tuple[str, Path]:
         root = Path(raw_path).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise WorkspaceError("Workspace path must be a directory", code="invalid_workspace")
+        self._check_workspace_root(root)
         workspace_id = uuid.uuid4().hex
         self._workspaces[workspace_id] = root
         return workspace_id, root
@@ -87,17 +105,21 @@ class WorkspaceService:
     def _is_gitignored(cls, root: Path, relative: Path, patterns: list[str]) -> bool:
         relative_text = relative.as_posix()
         name = relative.name
+        ignored = False
         for raw_pattern in patterns:
-            pattern = raw_pattern.lstrip("!").replace("\\", "/")
-            if raw_pattern.startswith("!"):
-                continue
+            negated = raw_pattern.startswith("!")
+            pattern = raw_pattern[1:] if negated else raw_pattern
+            pattern = pattern.replace("\\", "/").lstrip("/")
             directory_pattern = pattern.rstrip("/")
+            if not directory_pattern:
+                continue
             if "/" not in directory_pattern:
-                if fnmatch.fnmatch(name, directory_pattern) or any(fnmatch.fnmatch(part, directory_pattern) for part in relative.parts):
-                    return True
-            elif fnmatch.fnmatch(relative_text, directory_pattern) or fnmatch.fnmatch(relative_text, f"{directory_pattern}/*"):
-                return True
-        return False
+                matches = fnmatch.fnmatch(name, directory_pattern) or any(fnmatch.fnmatch(part, directory_pattern) for part in relative.parts)
+            else:
+                matches = fnmatch.fnmatch(relative_text, directory_pattern) or fnmatch.fnmatch(relative_text, f"{directory_pattern}/*")
+            if matches:
+                ignored = not negated
+        return ignored
 
     def safe_path(self, workspace_id: str, relative_path: str, *, must_exist: bool = False) -> Path:
         root = self.root_for(workspace_id)
@@ -261,8 +283,11 @@ class WorkspaceService:
         root = self.root_for(workspace_id)
         base = self.safe_path(workspace_id, request.path) if request.path else root
         try:
+            query = request.query
+            if request.whole_word:
+                query = rf"\b(?:{query if request.use_regex else re.escape(query)})\b"
             pattern = re.compile(
-                request.query if request.use_regex else re.escape(request.query),
+                query if request.use_regex or request.whole_word else re.escape(query),
                 0 if request.case_sensitive else re.IGNORECASE,
             )
         except re.error as exc:
@@ -278,6 +303,10 @@ class WorkspaceService:
             patterns = self._gitignore_patterns(root)
             if any(part in self.ignored_directories for part in relative.parts) or self._is_gitignored(root, relative, patterns) or path.stat().st_size > self.max_read_bytes:
                 continue
+            if request.include_globs and not any(fnmatch.fnmatch(relative.as_posix(), glob) for glob in request.include_globs):
+                continue
+            if request.exclude_globs and any(fnmatch.fnmatch(relative.as_posix(), glob) for glob in request.exclude_globs):
+                continue
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
             except UnicodeDecodeError:
@@ -287,5 +316,43 @@ class WorkspaceService:
                     results.append(SearchResult(path=relative.as_posix(), line=number, preview=line[:500]))
                     if len(results) >= request.max_results:
                         break
+        return results
+
+    def replace(self, workspace_id: str, request: ReplaceRequest) -> list[tuple[str, str, str, int]]:
+        """Return safe, in-memory replacements; the API applies them through checkpoints."""
+        root = self.root_for(workspace_id)
+        selected = {path.replace("\\", "/") for path in request.paths}
+        base_request = SearchRequest.model_validate(request.model_dump(exclude={"replacement", "paths"}))
+        base = self.safe_path(workspace_id, request.path) if request.path else root
+        try:
+            query = request.query
+            if request.whole_word:
+                query = rf"\b(?:{query if request.use_regex else re.escape(query)})\b"
+            pattern = re.compile(query if request.use_regex or request.whole_word else re.escape(query), 0 if request.case_sensitive else re.IGNORECASE)
+        except re.error as exc:
+            raise WorkspaceError("Search query is not a valid regular expression", code="invalid_search") from exc
+        results: list[tuple[str, str, str, int]] = []
+        candidates = [base] if base.is_file() else base.rglob("*")
+        for path in candidates:
+            if not path.is_file() or path.is_symlink() or self._is_sensitive(path):
+                continue
+            relative = path.relative_to(root).as_posix()
+            if selected and relative not in selected:
+                continue
+            if relative in {".gitignore"} or any(part in self.ignored_directories for part in Path(relative).parts):
+                continue
+            if self._is_gitignored(root, Path(relative), self._gitignore_patterns(root)) or path.stat().st_size > self.max_read_bytes:
+                continue
+            if base_request.include_globs and not any(fnmatch.fnmatch(relative, glob) for glob in base_request.include_globs):
+                continue
+            if base_request.exclude_globs and any(fnmatch.fnmatch(relative, glob) for glob in base_request.exclude_globs):
+                continue
+            try:
+                original = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            updated, count = pattern.subn(request.replacement, original)
+            if count:
+                results.append((relative, original, updated, count))
         return results
 

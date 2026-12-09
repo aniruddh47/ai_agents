@@ -16,5 +16,10 @@ describe("fileLanguage", () => {
     expect(fileLanguage("settings.xml")).toBe("xml");
     expect(fileLanguage("script.ps1")).toBe("powershell");
     expect(fileLanguage("Main.java")).toBe("java");
+    expect(fileLanguage("Dockerfile")).toBe("dockerfile");
+    expect(fileLanguage("scripts/check.sh")).toBe("shell");
+    expect(fileLanguage("src/main.go")).toBe("go");
+    expect(fileLanguage("src/main.rs")).toBe("rust");
+    expect(fileLanguage("pyproject.toml")).toBe("ini");
   });
 });

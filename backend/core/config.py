@@ -62,6 +62,10 @@ class Settings(BaseSettings):
     model_timeout: float = 60.0
     model_max_retries: int = Field(default=2, ge=0, le=5)
     development_api_token: str | None = Field(default=None, repr=False)
+    # Optional semicolon-separated roots that browser users may open. When unset,
+    # development mode keeps the existing local workflow and accepts any local
+    # directory; deployments should set this explicitly.
+    mantis_workspace_roots: str | None = Field(default=None, repr=False)
 
     @property
     def is_live_provider_configured(self) -> bool:

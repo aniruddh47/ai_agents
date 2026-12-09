@@ -1,6 +1,6 @@
 # Mantis
 
-Mantis is the desktop development workspace for the AI Agent project. Phase 1 delivers the secure M1 IDE foundation and the read-only Ask/Plan assistant modes.
+Mantis is the desktop development workspace for the AI Agent project. M4 adds approval-based GPT-OSS code editing, real Monaco diffs, hash-aware checkpoints, conflict detection, undo and local conversation persistence while retaining the secure Ask/Plan foundation.
 
 ## Prerequisites
 
@@ -9,6 +9,30 @@ Mantis is the desktop development workspace for the AI Agent project. Phase 1 de
 - A local `.env` containing the approved Groq key when live assistant calls are required.
 
 ## Run Mantis
+
+For the browser application, run one command from the repository root:
+
+```powershell
+.\scripts\start-mantis.ps1
+```
+
+The script verifies `.venv`, frontend dependencies, loopback ports and backend
+health, then starts Vite and opens `http://127.0.0.1:5173/`. It records only the
+two processes it started; it refuses to stop an unknown process when a port is
+busy. Use `.\scripts\stop-mantis.ps1` to stop a recorded session. If the default
+ports are occupied by another development server, use alternate ports without
+terminating it, for example:
+
+```powershell
+.\scripts\start-mantis.ps1 -BackendPort 8011 -FrontendPort 5178
+```
+
+In a browser, `Open Folder...` asks for an absolute local path because browser
+security does not expose the native Windows folder picker. Set
+`MANTIS_WORKSPACE_ROOTS` in `.env` to a semicolon-separated allowlist for a
+restricted deployment.
+
+The Electron shell remains available for desktop-only native folder selection:
 
 Use one command from `frontend/mantis`. It builds the renderer, starts FastAPI with the repository `.venv` on `127.0.0.1:8001`, waits for `/health`, and then opens the Electron desktop window:
 
@@ -27,13 +51,15 @@ $env:VITE_BACKEND_URL = "http://127.0.0.1:8001"
 npm.cmd run dev
 ```
 
-Do not use a browser tab when testing `Open Folder`; the native picker is available in the Electron window launched by `npm.cmd run desktop`.
+The browser path is the supported core workflow; Electron is an optional shell.
 
-## Phase 1 scope
+## Current scope
 
 - Workspace open, file tree, file read/save, search, Monaco editing, and explicit Python/JavaScript run output.
 - Ask and Plan modes routed through the A06 Development Agent and the centralized model gateway.
-- Edit and Agent modes are intentionally disabled and return a planned/future status.
+- Edit Mode is available from the assistant panel and requires approval before any disk change. Agent Mode remains marked pending and does not execute autonomous commands.
+- Edit proposals support active/selected code context, multiple file changes, new files, real diff counts, reject/accept per file, accept/reject all, stale-file checks, unsaved-buffer protection and checkpoint undo.
+- Conversations are persisted locally by the backend; API credentials are never stored in history.
 - The terminal accepts direct user commands in the authorized workspace; AI-initiated commands, autonomous Git mutations, frontend dashboard, LSP, debugger, and production packaging are not included.
 
 See [../../docs/mantis/ARCHITECTURE.md](../../docs/mantis/ARCHITECTURE.md) and [../../docs/mantis/DEVELOPMENT.md](../../docs/mantis/DEVELOPMENT.md).

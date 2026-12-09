@@ -1,12 +1,22 @@
 """Mantis local development API routes."""
 
+import asyncio
+import json
+from pathlib import Path
+
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import StreamingResponse
 
 from backend.agents.development.config import MODEL_ID
 from backend.agents.development.schemas import (
     ChatResult,
+    Conversation,
+    ConversationCreateRequest,
+    ConversationMessage,
+    ConversationMessageRequest,
     ChangeDecisionRequest,
     ChangeSet,
+    ProposedChange,
     AgentStartRequest,
     AgentTaskResponse,
     DevelopmentCapabilities,
@@ -18,27 +28,44 @@ from backend.agents.development.schemas import (
     SaveFileRequest,
     SearchRequest,
     SearchResult,
+    ReplaceRequest,
+    ReplaceResponse,
+    ReplaceFileResult,
     RunCodeRequest,
     RunCodeResult,
     MoveWorkspacePathRequest,
     WorkspacePathRequest,
     GitPathsRequest,
+    GitCommitRequest,
+    GitBranchRequest,
+    GitRemoteRequest,
+    GitCloneRequest,
+    GitStashRequest,
     GitStatusResponse,
     WorkspaceOpenRequest,
     WorkspaceResponse,
+    WorkspaceRootsResponse,
 )
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import TaskRequest
 from backend.services.code_runner import CodeRunnerError
+from backend.services.execution_service import ExecutionError
+from backend.services.task_service import TaskService
 from backend.services.git_service import GitServiceError
 from backend.services.workspace_service import WorkspaceError
+from backend.services.checkpoint_service import content_hash
+
+try:
+    from watchfiles import awatch
+except ImportError:  # pragma: no cover - optional only for stripped deployments
+    awatch = None
 
 router = APIRouter(prefix="/api/v1/development", tags=["Mantis Development Agent"])
 
 
 def _raise_http(exc: FrameworkError) -> None:
     code = getattr(exc, "code", "workspace_error")
-    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_400_BAD_REQUEST
+    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch"} else status.HTTP_400_BAD_REQUEST
     raise HTTPException(status_code=error_status, detail={"code": code, "message": str(exc)}) from exc
 
 
@@ -51,8 +78,23 @@ async def development_health() -> DevelopmentHealth:
 async def capabilities() -> DevelopmentCapabilities:
     return DevelopmentCapabilities(
         model_id=MODEL_ID,
-        modes={"ask": "available", "plan": "available", "edit": "upcoming", "agent": "upcoming"},
+        modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "approval_required"},
     )
+
+
+@router.get("/workspaces/roots", response_model=WorkspaceRootsResponse)
+async def workspace_roots(request: Request) -> WorkspaceRootsResponse:
+    roots = request.app.state.workspace_service.list_authorized_roots()
+    return WorkspaceRootsResponse(roots=roots, policy_configured=bool(roots))
+
+
+@router.post("/git/clone")
+async def git_clone(payload: GitCloneRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.clone(payload.url, payload.target_path)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
 
 
 @router.post("/workspaces/open", response_model=WorkspaceResponse)
@@ -63,6 +105,7 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
         return WorkspaceResponse(
             workspace_id=workspace_id,
             name=root.name or root.anchor,
+            workspace_path=str(root),
             files=service.list_files(workspace_id, include_excluded=payload.include_excluded),
         )
     except (OSError, WorkspaceError) as exc:
@@ -186,9 +229,9 @@ async def git_status(workspace_id: str, request: Request) -> GitStatusResponse:
 
 
 @router.get("/workspaces/{workspace_id}/git/diff")
-async def git_diff(workspace_id: str, request: Request, path: str | None = None) -> dict[str, str]:
+async def git_diff(workspace_id: str, request: Request, path: str | None = None, scope: str = "working") -> dict[str, str]:
     try:
-        return {"diff": await request.app.state.git_service.diff(workspace_id, path)}
+        return {"diff": await request.app.state.git_service.diff(workspace_id, path, scope)}
     except (WorkspaceError, GitServiceError) as exc:
         _raise_http(exc)
     raise AssertionError("unreachable")
@@ -212,6 +255,136 @@ async def git_unstage(workspace_id: str, payload: GitPathsRequest, request: Requ
     raise AssertionError("unreachable")
 
 
+@router.post("/workspaces/{workspace_id}/git/stage-all")
+async def git_stage_all(workspace_id: str, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.stage_all(workspace_id)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/unstage-all")
+async def git_unstage_all(workspace_id: str, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.unstage_all(workspace_id)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/discard")
+async def git_discard(workspace_id: str, payload: GitPathsRequest, request: Request) -> dict[str, str | None]:
+    try:
+        checkpoint_id = await request.app.state.git_service.discard(workspace_id, payload.paths)
+        return {"output": "Discarded selected changes", "checkpoint_id": checkpoint_id}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/commit")
+async def git_commit(workspace_id: str, payload: GitCommitRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.commit(workspace_id, payload.message, amend=payload.amend, signoff=payload.signoff)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/init")
+async def git_init(workspace_id: str, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.init(workspace_id)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/git/branches")
+async def git_branches(workspace_id: str, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.git_service.branches(workspace_id)
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/branch/create")
+async def git_branch_create(workspace_id: str, payload: GitBranchRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.create_branch(workspace_id, payload.name, checkout=payload.checkout)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/branch/checkout")
+async def git_branch_checkout(workspace_id: str, payload: GitBranchRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.checkout(workspace_id, payload.name)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/branch/delete")
+async def git_branch_delete(workspace_id: str, payload: GitBranchRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.delete_branch(workspace_id, payload.name)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/merge")
+async def git_merge(workspace_id: str, payload: GitBranchRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.merge(workspace_id, payload.name)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/rebase")
+async def git_rebase(workspace_id: str, payload: GitBranchRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.rebase(workspace_id, payload.name)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/stash")
+async def git_stash(workspace_id: str, payload: GitStashRequest, request: Request) -> list[dict[str, str]] | dict[str, str]:
+    try:
+        result = await request.app.state.git_service.stash(workspace_id, payload.action, payload.name)
+        return result if isinstance(result, list) else {"output": result}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/remote")
+async def git_remote(workspace_id: str, payload: GitRemoteRequest, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.remote(workspace_id, payload.action, payload.remote, payload.branch)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/git/upstream")
+async def git_upstream(workspace_id: str, payload: GitRemoteRequest, request: Request) -> dict[str, str]:
+    if not payload.branch:
+        raise HTTPException(status_code=400, detail={"code": "invalid_git_argument", "message": "A branch is required"})
+    try:
+        return {"output": await request.app.state.git_service.set_upstream(workspace_id, payload.remote, payload.branch)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
 @router.get("/workspaces/{workspace_id}/git/history")
 async def git_history(workspace_id: str, request: Request) -> list[dict[str, str]]:
     try:
@@ -221,11 +394,29 @@ async def git_history(workspace_id: str, request: Request) -> list[dict[str, str
     return []
 
 
+@router.get("/workspaces/{workspace_id}/git/commit/{commit}")
+async def git_commit_detail(workspace_id: str, commit: str, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.show_commit(workspace_id, commit)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/git/blame")
+async def git_blame(workspace_id: str, path: str, request: Request) -> dict[str, str]:
+    try:
+        return {"output": await request.app.state.git_service.blame(workspace_id, path)}
+    except (WorkspaceError, GitServiceError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
 @router.websocket("/workspaces/{workspace_id}/terminal")
-async def terminal(websocket: WebSocket, workspace_id: str) -> None:
+async def terminal(websocket: WebSocket, workspace_id: str, shell: str = "powershell") -> None:
     service = websocket.app.state.terminal_service
     try:
-        await service.serve(websocket, workspace_id)
+        await service.serve(websocket, workspace_id, shell)
     except WorkspaceError:
         await websocket.close(code=1008, reason="Unknown workspace")
     except WebSocketDisconnect:
@@ -241,6 +432,113 @@ async def search_workspace(workspace_id: str, payload: SearchRequest, request: R
     return []
 
 
+@router.post("/workspaces/{workspace_id}/search/replace", response_model=ReplaceResponse)
+async def replace_workspace(workspace_id: str, payload: ReplaceRequest, request: Request) -> ReplaceResponse:
+    try:
+        replacements = request.app.state.workspace_service.replace(workspace_id, payload)
+        changes = [
+            ProposedChange(
+                path=path,
+                change_type="modify",
+                original_hash=content_hash(original),
+                proposed_content=updated,
+                explanation=f"Replace {count} occurrence(s) of the search pattern.",
+                additions=max(0, len(updated.splitlines()) - len(original.splitlines())),
+                deletions=max(0, len(original.splitlines()) - len(updated.splitlines())),
+            )
+            for path, original, updated, count in replacements
+        ]
+        checkpoint_id = None
+        if changes:
+            checkpoint = request.app.state.checkpoint_service.apply(workspace_id, changes, task_id="global-search-replace")
+            checkpoint_id = checkpoint.checkpoint_id
+        return ReplaceResponse(
+            files=[ReplaceFileResult(path=path, replacements=count) for path, _, _, count in replacements],
+            total_replacements=sum(item[3] for item in replacements),
+            checkpoint_id=checkpoint_id,
+        )
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    return ReplaceResponse(files=[], total_replacements=0)
+
+
+@router.websocket("/workspaces/{workspace_id}/watch")
+async def watch_workspace(websocket: WebSocket, workspace_id: str) -> None:
+    if awatch is None:
+        await websocket.close(code=1011, reason="Workspace watching is unavailable")
+        return
+    try:
+        root = websocket.app.state.workspace_service.root_for(workspace_id)
+        await websocket.accept()
+        watcher = awatch(str(root), recursive=True)
+        watch_task = asyncio.create_task(watcher.__anext__())
+        receive_task = asyncio.create_task(websocket.receive())
+        while True:
+            done, _ = await asyncio.wait({watch_task, receive_task}, return_when=asyncio.FIRST_COMPLETED)
+            if receive_task in done:
+                message = receive_task.result()
+                if message.get("type") == "websocket.disconnect":
+                    break
+                receive_task = asyncio.create_task(websocket.receive())
+            if watch_task in done:
+                try:
+                    changes = watch_task.result()
+                except StopAsyncIteration:
+                    break
+                watch_task = asyncio.create_task(watcher.__anext__())
+                paths: list[str] = []
+                for _, raw_path in changes:
+                    path = Path(raw_path)
+                    try:
+                        relative = path.relative_to(root)
+                    except ValueError:
+                        continue
+                    if any(part in websocket.app.state.workspace_service.ignored_directories for part in relative.parts):
+                        continue
+                    if websocket.app.state.workspace_service._is_sensitive(path):
+                        continue
+                    paths.append(relative.as_posix())
+                if paths:
+                    await websocket.send_json({"type": "changes", "paths": sorted(set(paths))})
+    except asyncio.CancelledError:
+        raise
+    except WorkspaceError:
+        await websocket.close(code=1008, reason="Unknown workspace")
+    except WebSocketDisconnect:
+        return
+    finally:
+        pending_tasks = [task for task in (locals().get("watch_task"), locals().get("receive_task")) if task is not None and not task.done()]
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        for task in (locals().get("watch_task"), locals().get("receive_task")):
+            if task is not None and not task.done():
+                task.cancel()
+        watcher = locals().get("watcher")
+        if watcher is not None:
+            await watcher.aclose()
+
+
+@router.get("/workspaces/{workspace_id}/lsp/status")
+async def lsp_status(workspace_id: str, request: Request, language: str = "python") -> dict[str, object]:
+    try:
+        request.app.state.workspace_service.root_for(workspace_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    return request.app.state.lsp_service.status(language)
+
+
+@router.websocket("/workspaces/{workspace_id}/lsp")
+async def lsp_bridge(websocket: WebSocket, workspace_id: str, language: str = "python") -> None:
+    try:
+        await websocket.app.state.lsp_service.bridge(websocket, workspace_id, language)
+    except WorkspaceError:
+        await websocket.close(code=1008, reason="Unknown workspace")
+    except WebSocketDisconnect:
+        return
+
+
 @router.post("/workspaces/{workspace_id}/run", response_model=RunCodeResult)
 async def run_code(workspace_id: str, payload: RunCodeRequest, request: Request) -> RunCodeResult:
     try:
@@ -249,6 +547,96 @@ async def run_code(workspace_id: str, payload: RunCodeRequest, request: Request)
     except (WorkspaceError, CodeRunnerError) as exc:
         _raise_http(exc)
     raise AssertionError("unreachable")
+
+
+@router.websocket("/workspaces/{workspace_id}/run/stream")
+async def stream_run(websocket: WebSocket, workspace_id: str) -> None:
+    try:
+        await websocket.app.state.execution_service.stream(websocket, workspace_id)
+    except (WorkspaceError, ExecutionError):
+        await websocket.close(code=1008, reason="Execution request was rejected")
+    except WebSocketDisconnect:
+        return
+
+
+@router.get("/workspaces/{workspace_id}/tasks")
+async def list_tasks(workspace_id: str, request: Request) -> list[dict[str, object]]:
+    try:
+        return request.app.state.task_service.list(workspace_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    return []
+
+
+@router.websocket("/workspaces/{workspace_id}/tasks/run")
+async def run_task(websocket: WebSocket, workspace_id: str) -> None:
+    try:
+        await websocket.app.state.execution_service.stream(websocket, workspace_id)
+    except (WorkspaceError, ExecutionError):
+        await websocket.close(code=1008, reason="Task execution was rejected")
+    except WebSocketDisconnect:
+        return
+
+
+@router.get("/conversations", response_model=list[Conversation])
+async def list_conversations(request: Request, workspace_id: str | None = None) -> list[Conversation]:
+    if workspace_id:
+        try:
+            request.app.state.workspace_service.root_for(workspace_id)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+    return request.app.state.conversation_service.list(workspace_id)
+
+
+@router.post("/conversations", response_model=Conversation)
+async def create_conversation(payload: ConversationCreateRequest, request: Request) -> Conversation:
+    if payload.workspace_id:
+        try:
+            request.app.state.workspace_service.root_for(payload.workspace_id)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+    return request.app.state.conversation_service.create(payload.title, payload.workspace_id)
+
+
+@router.get("/conversations/{conversation_id}", response_model=Conversation)
+async def get_conversation(conversation_id: str, request: Request) -> Conversation:
+    try:
+        return request.app.state.conversation_service.get(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
+
+
+@router.patch("/conversations/{conversation_id}", response_model=Conversation)
+async def rename_conversation(conversation_id: str, payload: ConversationCreateRequest, request: Request) -> Conversation:
+    try:
+        return request.app.state.conversation_service.rename(conversation_id, payload.title)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: str, request: Request) -> dict[str, str]:
+    try:
+        request.app.state.conversation_service.delete(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
+    return {"status": "deleted", "conversation_id": conversation_id}
+
+
+@router.post("/conversations/{conversation_id}/clear", response_model=Conversation)
+async def clear_conversation(conversation_id: str, request: Request) -> Conversation:
+    try:
+        return request.app.state.conversation_service.clear(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
+
+
+@router.post("/conversations/{conversation_id}/messages", response_model=Conversation)
+async def append_conversation_message(conversation_id: str, payload: ConversationMessageRequest, request: Request) -> Conversation:
+    try:
+        return request.app.state.conversation_service.append(conversation_id, ConversationMessage.model_validate(payload.model_dump()))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
 
 
 @router.post("/chat", response_model=ChatResult)
@@ -275,7 +663,12 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             task_id=payload.task_id,
             agent_id="A06",
             task=payload.task,
-            input_data={"mode": payload.mode, "context": context, "context_files": context_files},
+            input_data={
+                "mode": payload.mode,
+                "context": context,
+                "context_files": context_files,
+                "prior_messages": [message.model_dump() for message in payload.prior_messages[-20:]],
+            },
             context={"application": "Mantis"},
             priority="normal",
         )
@@ -300,6 +693,7 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
         context, _ = request.app.state.context_service.build_context(
             payload.workspace_id,
             current_file=payload.current_file,
+            current_content=payload.current_content,
             selection=payload.selection,
             context_refs=payload.context_refs,
         )
@@ -315,19 +709,31 @@ async def apply_edit(task_id: str, payload: ChangeDecisionRequest, request: Requ
     proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
-    selected = [change for change in proposal.changes if not payload.paths or change.path in payload.paths]
+    if proposal.status in {"applied", "rejected", "conflict"}:
+        raise HTTPException(status_code=409, detail={"code": "duplicate_approval", "message": "This change set is no longer awaiting approval"})
+    selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
     if not selected:
         raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No proposed changes were selected"})
+    unsaved = {path.replace("\\", "/") for path in payload.unsaved_paths}
+    blocked_unsaved = [change.path for change in selected if change.path in unsaved]
+    if blocked_unsaved:
+        raise HTTPException(status_code=409, detail={"code": "unsaved_changes", "message": f"Save or discard unsaved editor changes before applying: {', '.join(blocked_unsaved)}"})
     invalid = [change.path for change in selected if change.validation_errors]
     if invalid:
         raise HTTPException(status_code=409, detail={"code": "invalid_changes", "message": f"Changes require correction: {', '.join(invalid)}"})
     try:
-        checkpoint = request.app.state.checkpoint_service.apply(_workspace_id_for_proposal(request, task_id), selected)
+        checkpoint = request.app.state.checkpoint_service.apply(
+            _workspace_id_for_proposal(request, task_id),
+            selected,
+            checkpoint_id=proposal.checkpoint_id,
+            task_id=task_id,
+        )
     except WorkspaceError as exc:
         _raise_http(exc)
     for change in selected:
         change.status = "applied"
-    proposal.status = "applied" if all(change.status == "applied" for change in proposal.changes) else "pending"
+    terminal = all(change.status in {"applied", "rejected"} for change in proposal.changes)
+    proposal.status = "applied" if terminal and all(change.status == "applied" for change in proposal.changes) else "partial" if terminal else "pending"
     proposal.checkpoint_id = checkpoint.checkpoint_id
     return proposal
 
@@ -344,11 +750,17 @@ async def reject_edit(task_id: str, payload: ChangeDecisionRequest, request: Req
     proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
-    selected = [change for change in proposal.changes if not payload.paths or change.path in payload.paths]
+    if proposal.status in {"rejected", "conflict"}:
+        raise HTTPException(status_code=409, detail={"code": "change_set_closed", "message": "This change set is no longer awaiting a decision"})
+    selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
+    if not selected:
+        raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No pending changes were selected"})
     for change in selected:
         change.status = "rejected"
     if all(change.status == "rejected" for change in proposal.changes):
         proposal.status = "rejected"
+    elif all(change.status in {"applied", "rejected"} for change in proposal.changes):
+        proposal.status = "partial"
     return proposal
 
 
@@ -361,6 +773,10 @@ async def undo_edit(task_id: str, request: Request) -> dict[str, str]:
         request.app.state.checkpoint_service.undo(proposal.checkpoint_id)
     except WorkspaceError as exc:
         _raise_http(exc)
+    proposal.status = "rejected"
+    for change in proposal.changes:
+        if change.status == "applied":
+            change.status = "rejected"
     return {"status": "undone", "task_id": task_id}
 
 
@@ -380,6 +796,14 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
         raise HTTPException(status_code=502, detail={"code": getattr(exc, "code", "agent_failed"), "message": str(exc)}) from exc
 
 
+@router.get("/agent/{task_id}", response_model=AgentTaskResponse)
+async def get_agent(task_id: str, request: Request) -> AgentTaskResponse:
+    result = request.app.state.agent_service.get(task_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Agent task was not found"})
+    return result
+
+
 @router.post("/agent/{task_id}/cancel", response_model=AgentTaskResponse)
 async def cancel_agent(task_id: str, request: Request) -> AgentTaskResponse:
     return request.app.state.agent_service.cancel(task_id)
@@ -391,19 +815,123 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
     if not state or state.get("status") != "pending_approval":
         raise HTTPException(status_code=409, detail={"code": "agent_not_awaiting_approval", "message": "Agent task is not awaiting approval"})
     proposal = state["change_set"]
-    selected = [change for change in proposal.changes if not payload.paths or change.path in payload.paths]
+    selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
+    if not selected:
+        raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No pending changes were selected"})
+    if any(path not in {change.path for change in selected} for path in payload.content_by_path):
+        raise HTTPException(status_code=400, detail={"code": "invalid_change_content", "message": "Edited content was supplied for an unselected change"})
+    if payload.unsaved_paths:
+        unsaved = {path.replace("\\", "/") for path in payload.unsaved_paths}
+        blocked = [change.path for change in selected if change.path in unsaved]
+        if blocked:
+            raise HTTPException(status_code=409, detail={"code": "unsaved_changes", "message": f"Save or discard unsaved editor changes first: {', '.join(blocked)}"})
+    candidates = [
+        change.model_copy(update={"proposed_content": payload.content_by_path[change.path]})
+        if change.path in payload.content_by_path else change.model_copy()
+        for change in selected
+    ]
+    validated, _ = request.app.state.edit_service._validate_changes(state["workspace_id"], candidates)
+    invalid = [change.path for change in validated if change.validation_errors]
+    if invalid:
+        raise HTTPException(status_code=409, detail={"code": "invalid_changes", "message": f"Changes require correction: {', '.join(invalid)}"})
+    for original, candidate in zip(selected, validated):
+        original.proposed_content = candidate.proposed_content
+        original.original_hash = candidate.original_hash
+        original.additions = candidate.additions
+        original.deletions = candidate.deletions
+        original.validation_errors = candidate.validation_errors
+        original.validation_status = candidate.validation_status
     invalid = [change.path for change in selected if change.validation_errors]
     if invalid:
         raise HTTPException(status_code=409, detail={"code": "invalid_changes", "message": f"Changes require correction: {', '.join(invalid)}"})
     try:
-        checkpoint = request.app.state.checkpoint_service.apply(state["workspace_id"], selected)
+        checkpoint = request.app.state.checkpoint_service.apply(
+            state["workspace_id"], selected, checkpoint_id=proposal.checkpoint_id, task_id=task_id
+        )
     except WorkspaceError as exc:
         _raise_http(exc)
     for change in selected:
         change.status = "applied"
-    proposal.status = "applied" if all(change.status == "applied" for change in proposal.changes) else "pending"
+    pending = any(change.status == "pending" for change in proposal.changes)
+    proposal.status = "pending" if pending else "applied"
     proposal.checkpoint_id = checkpoint.checkpoint_id
-    state["status"] = "applied"
-    state["progress"] = [*state.get("progress", []), "Applying approved changes", "Completed"]
-    return AgentTaskResponse(task_id=task_id, status="applied", progress=state["progress"], plan=state.get("plan", ""), changes=proposal)
+    state["status"] = "pending_approval" if pending else "applied"
+    state["progress"] = [*state.get("progress", []), "Applying approved changes"]
+    if not pending:
+        state["progress"].append("Completed")
+    return request.app.state.agent_service._response(task_id)
+
+
+@router.post("/agent/{task_id}/reject", response_model=AgentTaskResponse)
+async def reject_agent(task_id: str, payload: ChangeDecisionRequest, request: Request) -> AgentTaskResponse:
+    state = request.app.state.agent_service.tasks.get(task_id)
+    if not state or state.get("status") != "pending_approval":
+        raise HTTPException(status_code=409, detail={"code": "agent_not_awaiting_approval", "message": "Agent task is not awaiting approval"})
+    proposal = state["change_set"]
+    selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
+    if not selected:
+        raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No pending changes were selected"})
+    for change in selected:
+        change.status = "rejected"
+    remaining = any(change.status == "pending" for change in proposal.changes)
+    proposal.status = "pending" if remaining else "partial" if any(change.status == "applied" for change in proposal.changes) else "rejected"
+    state["status"] = "pending_approval" if remaining else "rejected"
+    state["progress"] = [*state.get("progress", []), "Changes rejected"]
+    return request.app.state.agent_service._response(task_id)
+
+
+@router.post("/agent/{task_id}/undo", response_model=AgentTaskResponse)
+async def undo_agent(task_id: str, request: Request) -> AgentTaskResponse:
+    state = request.app.state.agent_service.tasks.get(task_id)
+    proposal = state.get("change_set") if state else None
+    if not state or not proposal or not proposal.checkpoint_id:
+        raise HTTPException(status_code=404, detail={"code": "unknown_checkpoint", "message": "No applied checkpoint exists for this agent task"})
+    try:
+        request.app.state.checkpoint_service.undo(proposal.checkpoint_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    for change in proposal.changes:
+        if change.status == "applied":
+            change.status = "pending"
+    proposal.status = "pending" if any(change.status == "pending" for change in proposal.changes) else "rejected"
+    proposal.checkpoint_id = None
+    state["status"] = "pending_approval" if proposal.status == "pending" else "rejected"
+    state["progress"] = [*state.get("progress", []), "AI checkpoint restored"]
+    return request.app.state.agent_service._response(task_id)
+
+
+@router.post("/agent/{task_id}/command/approve", response_model=AgentTaskResponse)
+async def approve_agent_command(task_id: str, request: Request) -> AgentTaskResponse:
+    try:
+        return await request.app.state.agent_service.approve_command(task_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/agent/{task_id}/command/reject", response_model=AgentTaskResponse)
+async def reject_agent_command(task_id: str, request: Request) -> AgentTaskResponse:
+    try:
+        return request.app.state.agent_service.reject_command(task_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/agent/{task_id}/events")
+async def agent_events(task_id: str, request: Request) -> StreamingResponse:
+    if request.app.state.agent_service.get(task_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Agent task was not found"})
+
+    async def stream():
+        while True:
+            result = request.app.state.agent_service.get(task_id)
+            if result is None:
+                break
+            yield f"data: {json.dumps(result.model_dump(), default=str)}\n\n"
+            if result.status not in {"running", "pending_command"}:
+                break
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 

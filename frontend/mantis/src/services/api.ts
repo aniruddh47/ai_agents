@@ -1,10 +1,12 @@
-import type { AgentTask, ChangeSet, FileContent, FilePreview, GitCommit, GitStatus, SearchResult, WorkspaceFile } from "../types/models";
+import type { AgentTask, ChangeSet, Conversation, FileContent, FilePreview, GitCommit, GitStatus, SearchResult, WorkspaceFile } from "../types/models";
 
 // Vite proxies relative calls in development. The absolute default is used
 // when Electron loads the production bundle from a file:// origin.
 const API_ROOT = import.meta.env.DEV
   ? "/api/v1"
-  : (import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8001/api/v1");
+  : (import.meta.env.VITE_API_BASE_URL ?? (window.location.protocol === "file:"
+    ? "http://127.0.0.1:8001/api/v1"
+    : "/api/v1"));
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_ROOT}${path}`, {
@@ -19,16 +21,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string; environment: string; provider: string }>("/development/health"),
+  health: () => request<{ status: string; application: string; agent_id: string; model_id: string }>("/development/health"),
   testModel: (prompt = "Reply with exactly READY.") => request<{ status: string; model_used: string; content: string; latency_ms: number }>("/models/test", {
     method: "POST",
     body: JSON.stringify({ profile: "reasoning", prompt }),
   }),
   openWorkspace: (workspacePath: string, includeExcluded = false) =>
-    request<{ workspace_id: string; name: string; files: WorkspaceFile[] }>("/development/workspaces/open", {
+    request<{ workspace_id: string; name: string; workspace_path: string; files: WorkspaceFile[] }>("/development/workspaces/open", {
       method: "POST",
       body: JSON.stringify({ workspace_path: workspacePath, include_excluded: includeExcluded }),
     }),
+  workspaceRoots: () => request<{ roots: string[]; policy_configured: boolean }>("/development/workspaces/roots"),
   listFiles: (workspaceId: string, includeExcluded = false) => request<WorkspaceFile[]>(`/development/workspaces/${workspaceId}/files?include_excluded=${includeExcluded}`),
   readFile: (workspaceId: string, filePath: string) =>
     request<FileContent>(`/development/workspaces/${workspaceId}/file?path=${encodeURIComponent(filePath)}`),
@@ -59,11 +62,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path: filePath }),
     }),
-  search: (workspaceId: string, query: string) =>
+  copyPath: (workspaceId: string, source: string, destination: string) =>
+    request<{ status: string; path: string }>(`/development/workspaces/${workspaceId}/copy`, {
+      method: "POST",
+      body: JSON.stringify({ source, destination }),
+    }),
+  movePath: (workspaceId: string, source: string, destination: string) =>
+    request<{ status: string; path: string }>(`/development/workspaces/${workspaceId}/move`, {
+      method: "POST",
+      body: JSON.stringify({ source, destination }),
+    }),
+  search: (workspaceId: string, query: string, options: { path?: string; caseSensitive?: boolean; useRegex?: boolean; wholeWord?: boolean; includeGlobs?: string[]; excludeGlobs?: string[] } = {}) =>
     request<SearchResult[]>(`/development/workspaces/${workspaceId}/search`, {
       method: "POST",
-      body: JSON.stringify({ query, max_results: 100 }),
+      body: JSON.stringify({ query, path: options.path ?? "", case_sensitive: options.caseSensitive ?? false, use_regex: options.useRegex ?? false, whole_word: options.wholeWord ?? false, include_globs: options.includeGlobs ?? [], exclude_globs: options.excludeGlobs ?? [], max_results: 100 }),
     }),
+  replaceSearch: (workspaceId: string, payload: { query: string; replacement: string; path?: string; paths?: string[]; caseSensitive?: boolean; useRegex?: boolean; wholeWord?: boolean; includeGlobs?: string[]; excludeGlobs?: string[] }) =>
+    request<{ files: Array<{ path: string; replacements: number }>; total_replacements: number; checkpoint_id: string | null }>(`/development/workspaces/${workspaceId}/search/replace`, { method: "POST", body: JSON.stringify({ query: payload.query, replacement: payload.replacement, path: payload.path ?? "", paths: payload.paths ?? [], case_sensitive: payload.caseSensitive ?? false, use_regex: payload.useRegex ?? false, whole_word: payload.wholeWord ?? false, include_globs: payload.includeGlobs ?? [], exclude_globs: payload.excludeGlobs ?? [] }) }),
   runCode: (workspaceId: string, filePath: string, content: string) =>
     request<{
       status: "success" | "error" | "timeout";
@@ -75,18 +90,47 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path: filePath, content }),
     }),
+  listTasks: (workspaceId: string) => request<Array<{ label: string; command: string[]; source: string; problem_matcher?: string | null; detail?: string }>>(`/development/workspaces/${workspaceId}/tasks`),
   gitStatus: (workspaceId: string) => request<GitStatus>(`/development/workspaces/${workspaceId}/git/status`),
-  gitDiff: (workspaceId: string, filePath?: string) => request<{ diff: string }>(`/development/workspaces/${workspaceId}/git/diff${filePath ? `?path=${encodeURIComponent(filePath)}` : ""}`),
+  gitDiff: (workspaceId: string, filePath?: string, scope: "working" | "staged" | "head" = "working") => request<{ diff: string }>(`/development/workspaces/${workspaceId}/git/diff?scope=${scope}${filePath ? `&path=${encodeURIComponent(filePath)}` : ""}`),
   gitStage: (workspaceId: string, paths: string[]) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/stage`, { method: "POST", body: JSON.stringify({ paths }) }),
   gitUnstage: (workspaceId: string, paths: string[]) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/unstage`, { method: "POST", body: JSON.stringify({ paths }) }),
+  gitStageAll: (workspaceId: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/stage-all`, { method: "POST" }),
+  gitUnstageAll: (workspaceId: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/unstage-all`, { method: "POST" }),
+  gitDiscard: (workspaceId: string, paths: string[]) => request<{ output: string; checkpoint_id: string | null }>(`/development/workspaces/${workspaceId}/git/discard`, { method: "POST", body: JSON.stringify({ paths }) }),
+  gitCommit: (workspaceId: string, message: string, amend = false, signoff = false) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/commit`, { method: "POST", body: JSON.stringify({ message, amend, signoff }) }),
+  gitInit: (workspaceId: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/init`, { method: "POST" }),
+  gitBranches: (workspaceId: string) => request<{ current: string | null; branches: Array<{ name: string; current: boolean }> }>(`/development/workspaces/${workspaceId}/git/branches`),
+  gitCreateBranch: (workspaceId: string, name: string, checkout = true) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/branch/create`, { method: "POST", body: JSON.stringify({ name, checkout }) }),
+  gitCheckout: (workspaceId: string, name: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/branch/checkout`, { method: "POST", body: JSON.stringify({ name }) }),
+  gitDeleteBranch: (workspaceId: string, name: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/branch/delete`, { method: "POST", body: JSON.stringify({ name }) }),
+  gitMerge: (workspaceId: string, name: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/merge`, { method: "POST", body: JSON.stringify({ name }) }),
+  gitRebase: (workspaceId: string, name: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/rebase`, { method: "POST", body: JSON.stringify({ name }) }),
+  gitStash: (workspaceId: string, action: "list" | "push" | "apply" | "pop" | "drop", name?: string) => request<Array<{ ref: string; message: string }> | { output: string }>(`/development/workspaces/${workspaceId}/git/stash`, { method: "POST", body: JSON.stringify({ action, name }) }),
+  gitRemote: (workspaceId: string, action: "fetch" | "pull" | "push", remote = "origin", branch?: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/remote`, { method: "POST", body: JSON.stringify({ action, remote, branch }) }),
+  gitShowCommit: (workspaceId: string, commit: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/commit/${encodeURIComponent(commit)}`),
+  gitBlame: (workspaceId: string, filePath: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/blame?path=${encodeURIComponent(filePath)}`),
   gitHistory: (workspaceId: string) => request<GitCommit[]>(`/development/workspaces/${workspaceId}/git/history`),
-  proposeEdit: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[] }) => request<ChangeSet>("/development/edit/propose", { method: "POST", body: JSON.stringify(payload) }),
-  applyEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths }) }),
+  proposeEdit: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; current_content?: string; selection?: string; context_refs?: string[] }) => request<ChangeSet>("/development/edit/propose", { method: "POST", body: JSON.stringify(payload) }),
+  applyEdit: (taskId: string, paths: string[] = [], unsavedPaths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths, unsaved_paths: unsavedPaths }) }),
   rejectEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
   startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[] }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
-  approveAgent: (taskId: string, paths: string[] = []) => request<AgentTask>(`/development/agent/${taskId}/approve`, { method: "POST", body: JSON.stringify({ paths }) }),
+  getAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}`),
+  approveAgent: (taskId: string, paths: string[] = [], contentByPath: Record<string, string> = {}) => request<AgentTask>(`/development/agent/${taskId}/approve`, { method: "POST", body: JSON.stringify({ paths, content_by_path: contentByPath }) }),
+  rejectAgent: (taskId: string, paths: string[] = []) => request<AgentTask>(`/development/agent/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
+  undoAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
+  approveAgentCommand: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/command/approve`, { method: "POST", body: JSON.stringify({}) }),
+  rejectAgentCommand: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/command/reject`, { method: "POST", body: JSON.stringify({}) }),
+  agentEventsUrl: (taskId: string) => `${API_ROOT}/development/agent/${taskId}/events`,
   cancelAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/cancel`, { method: "POST", body: JSON.stringify({}) }),
+  listConversations: (workspaceId?: string) => request<Conversation[]>(`/development/conversations${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ""}`),
+  createConversation: (title = "New conversation", workspaceId?: string) => request<Conversation>("/development/conversations", { method: "POST", body: JSON.stringify({ title, workspace_id: workspaceId ?? null }) }),
+  getConversation: (conversationId: string) => request<Conversation>(`/development/conversations/${conversationId}`),
+  renameConversation: (conversationId: string, title: string) => request<Conversation>(`/development/conversations/${conversationId}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+  deleteConversation: (conversationId: string) => request<{ status: string; conversation_id: string }>(`/development/conversations/${conversationId}`, { method: "DELETE" }),
+  clearConversation: (conversationId: string) => request<Conversation>(`/development/conversations/${conversationId}/clear`, { method: "POST" }),
+  appendConversationMessage: (conversationId: string, message: { role: "user" | "assistant"; content: string; model?: string; usage?: Record<string, number>; latency_ms?: number }) => request<Conversation>(`/development/conversations/${conversationId}/messages`, { method: "POST", body: JSON.stringify(message) }),
   chat: (payload: {
     task_id: string;
     task: string;
@@ -95,6 +139,7 @@ export const api = {
     current_file?: string;
     selection?: string;
     context_refs?: string[];
+    prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
   }) =>
     request<{
       task_id: string;
