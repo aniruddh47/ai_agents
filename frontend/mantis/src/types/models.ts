@@ -1,10 +1,38 @@
-export type View = "explorer" | "search" | "source-control" | "problems" | "assistant" | "settings";
+export type View = "explorer" | "search" | "source-control" | "problems" | "productivity" | "assistant" | "settings";
 export type MantisMode = "ask" | "plan" | "edit" | "agent";
 
 export interface WorkspaceFile {
   path: string;
   kind: "file" | "directory";
   size: number;
+}
+
+export interface ProjectTemplate {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface DependencyManifest {
+  manifest: string;
+  manager: string;
+  dependencies: string[];
+  install_command: string[];
+  outdated_status: "not_checked" | "available" | "unavailable";
+}
+
+export interface TodoItem {
+  path: string;
+  line: number;
+  kind: "TODO" | "FIXME";
+  text: string;
+}
+
+export interface HistoryRecord {
+  version_id: string;
+  path: string;
+  hash: string;
+  created_at: string;
 }
 
 export interface FileContent {
@@ -72,6 +100,7 @@ export interface ChatMessage {
   contextFiles?: string[];
   model?: string;
   latencyMs?: number;
+  intent?: "chat" | "question" | "small_edit" | "multi_step_task" | "ambiguous";
 }
 
 export interface Conversation {
@@ -118,13 +147,16 @@ export interface ChangeSet {
 
 export interface AgentTask {
   task_id: string;
-  status: "running" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
+  status: "running" | "pending_plan" | "awaiting_user" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
   progress: string[];
   plan: string;
   changes: ChangeSet | null;
   error?: string | null;
   pending_command?: AgentCommand | null;
   command_result?: AgentCommandResult | null;
+  checklist: Array<{ item: string; status: "pending" | "in_progress" | "done" }>;
+  question?: string | null;
+  options: string[];
 }
 
 export interface AgentCommand {

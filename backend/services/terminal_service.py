@@ -118,7 +118,7 @@ class TerminalService:
 
     async def serve(self, websocket: WebSocket, workspace_id: str, shell: str = "powershell") -> None:
         root = self.workspace_service.root_for(workspace_id)
-        await websocket.accept()
+        await websocket.accept(subprotocol=websocket.scope.get("mantis.auth_subprotocol"))
         try:
             session = await self._start_process(root, shell)
         except Exception as exc:

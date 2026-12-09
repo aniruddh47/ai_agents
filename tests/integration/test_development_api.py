@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 from backend.core.config import Settings
 from backend.core.schemas import ModelResponse, TokenUsage
 from backend.main import create_app
+from tests.conftest import authorized_client
+
+TestClient = authorized_client
 
 
 def test_mantis_development_routes(mock_gateway, tmp_path):
@@ -52,6 +55,17 @@ def test_mantis_blocks_unavailable_modes(mock_gateway):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     response = client.post("/api/v1/development/chat", json={"task_id": "edit-test", "task": "Edit a file", "mode": "edit"})
     assert response.status_code == 501
+
+
+def test_edit_mode_does_not_turn_chat_into_a_file_change(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    response = client.post(
+        "/api/v1/development/edit/propose",
+        json={"task_id": "chat-edit", "workspace_id": workspace_id, "task": "good"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "no_edit_requested"
 
 
 def test_mantis_terminal_executes_user_command_in_workspace(mock_gateway, tmp_path):

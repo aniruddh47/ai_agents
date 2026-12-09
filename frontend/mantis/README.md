@@ -53,6 +53,11 @@ npm.cmd run dev
 
 The browser path is the supported core workflow; Electron is an optional shell.
 
+The backend is loopback-only and creates a fresh session token at each startup.
+The renderer obtains it through the local session bootstrap (or Electron
+preload) and sends it on protected API and WebSocket operations. Do not expose
+the backend port outside the local machine.
+
 ## Current scope
 
 - Workspace open, file tree, file read/save, search, Monaco editing, and explicit Python/JavaScript run output.

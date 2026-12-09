@@ -1,0 +1,18 @@
+:root {
+  --white: #FFFFFF;
+  --seashell: #FFF5EE;
+  --seashell-deep: #F3E6DC;
+  --line: #EADCCF;
+  --ink: #2E2926;
+  --ink-muted: #6F645D;
+  --ink-faint: #A99D94;
+  --error: #B3412F;
+  --diff-add: #EEF7EC;
+  --diff-remove: #FBEAE6;
+  --font-ui: Inter, ui-sans-serif, system-ui, sans-serif;
+  --font-code: "JetBrains Mono", ui-monospace, monospace;
+  --radius-card: 8px;
+  --radius-control: 6px;
+  --radius-pill: 999px;
+  --space: 4px;
+}

@@ -22,6 +22,18 @@ export default defineConfig(({ mode }) => {
     // Browser development needs root-relative worker URLs (Monaco included).
     // Electron's file:// production bundle still needs relative asset URLs.
     base: mode === "development" ? "/" : "./",
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes("node_modules/monaco-editor")) return "monaco";
+            if (id.includes("node_modules/@xterm") || id.includes("node_modules/xterm")) return "terminal";
+            if (id.includes("node_modules/lucide-react")) return "icons";
+            if (id.includes("node_modules/react") || id.includes("node_modules/scheduler")) return "react";
+          },
+        },
+      },
+    },
     test: {
       include: ["src/**/*.{test,spec}.{ts,tsx}"],
       exclude: ["e2e/**", "node_modules/**"],

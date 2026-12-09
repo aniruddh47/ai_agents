@@ -150,7 +150,7 @@ class ExecutionService:
         return ExecutionSession(process, None, perf_counter(), "task", uuid.uuid4().hex)
 
     async def stream(self, websocket: WebSocket, workspace_id: str) -> None:
-        await websocket.accept()
+        await websocket.accept(subprotocol=websocket.scope.get("mantis.auth_subprotocol"))
         session: ExecutionSession | None = None
         try:
             raw = await websocket.receive_text()

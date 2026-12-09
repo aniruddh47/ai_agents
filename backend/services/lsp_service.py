@@ -149,7 +149,7 @@ class LspService:
 
     async def bridge(self, websocket: WebSocket, workspace_id: str, language: str) -> None:
         root = self.workspace_service.root_for(workspace_id)
-        await websocket.accept()
+        await websocket.accept(subprotocol=websocket.scope.get("mantis.auth_subprotocol"))
         command = self.command_for(language)
         if command is None:
             await websocket.send_json({"type": "lsp_status", "available": False, **self.status(language)})

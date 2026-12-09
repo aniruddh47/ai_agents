@@ -13,6 +13,7 @@ DevelopmentMode = Literal["ask", "plan", "edit", "agent"]
 class WorkspaceOpenRequest(BaseModel):
     workspace_path: str = Field(min_length=1, max_length=4_000)
     include_excluded: bool = False
+    trusted: bool = False
 
 
 class WorkspaceFile(BaseModel):
@@ -31,6 +32,50 @@ class WorkspaceResponse(BaseModel):
 class WorkspaceRootsResponse(BaseModel):
     roots: list[str] = Field(default_factory=list)
     policy_configured: bool = False
+
+
+class TemplateInfo(BaseModel):
+    id: str
+    name: str
+    description: str
+
+
+class TemplateCreateRequest(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    target_path: str = Field(min_length=1, max_length=4_000)
+
+
+class TemplateCreateResponse(BaseModel):
+    template_id: str
+    target_path: str
+    files: list[str]
+
+
+class DependencyManifest(BaseModel):
+    manifest: str
+    manager: str
+    dependencies: list[str] = Field(default_factory=list)
+    install_command: list[str] = Field(default_factory=list)
+    outdated_status: Literal["not_checked", "available", "unavailable"] = "not_checked"
+
+
+class TodoItem(BaseModel):
+    path: str
+    line: int
+    kind: Literal["TODO", "FIXME"]
+    text: str
+
+
+class HistoryRecord(BaseModel):
+    version_id: str
+    path: str
+    hash: str
+    created_at: str
+
+
+class HistoryRecordRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4_000)
+    content: str = Field(max_length=2_000_000)
 
 
 class FileContentResponse(BaseModel):
@@ -217,19 +262,31 @@ class AgentCommandResult(BaseModel):
     truncated: bool = False
 
 
+class PlanItem(BaseModel):
+    item: str = Field(min_length=1, max_length=500)
+    status: Literal["pending", "in_progress", "done"] = "pending"
+
+
 class AgentStartRequest(EditRequest):
     pass
 
 
+class AgentAnswerRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=10_000)
+
+
 class AgentTaskResponse(BaseModel):
     task_id: str
-    status: Literal["running", "pending_command", "pending_approval", "applied", "completed", "rejected", "cancelled", "failed"]
+    status: Literal["running", "pending_plan", "awaiting_user", "pending_command", "pending_approval", "applied", "completed", "rejected", "cancelled", "failed"]
     progress: list[str] = Field(default_factory=list)
     plan: str = ""
     changes: ChangeSet | None = None
     error: str | None = None
     pending_command: AgentCommand | None = None
     command_result: AgentCommandResult | None = None
+    checklist: list[PlanItem] = Field(default_factory=list)
+    question: str | None = None
+    options: list[str] = Field(default_factory=list)
 
 
 class GitFileStatus(BaseModel):
@@ -292,7 +349,7 @@ class DevelopmentChatRequest(BaseModel):
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
-    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=20)
+    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
 
 
 class DevelopmentCapabilities(BaseModel):

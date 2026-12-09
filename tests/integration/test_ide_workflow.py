@@ -5,6 +5,9 @@ from fastapi.testclient import TestClient
 from backend.core.config import Settings
 from backend.core.schemas import ModelResponse, TokenUsage
 from backend.main import create_app
+from tests.conftest import authorized_client
+
+TestClient = authorized_client
 
 
 class MockMantisGateway:

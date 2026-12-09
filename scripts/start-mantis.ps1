@@ -23,6 +23,7 @@ if (Test-ListeningPort $BackendPort) { throw "Port $BackendPort is already in us
 if (Test-ListeningPort $FrontendPort) { throw "Port $FrontendPort is already in use. Inspect it before starting Mantis; no process was stopped." }
 
 $env:VITE_BACKEND_URL = "http://127.0.0.1:$BackendPort"
+$env:MANTIS_ALLOWED_ORIGINS = "http://127.0.0.1:$FrontendPort;http://localhost:$FrontendPort"
 $backend = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList @("-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") -RedirectStandardOutput $backendLog -RedirectStandardError $backendErrorLog -PassThru
 $vite = Start-Process -FilePath $node -WorkingDirectory $frontend -ArgumentList @("node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "$FrontendPort") -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendErrorLog -PassThru
 @{

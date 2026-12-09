@@ -8,6 +8,7 @@ import uuid
 import base64
 import fnmatch
 import mimetypes
+import os
 from pathlib import Path
 
 from backend.core.exceptions import FrameworkError
@@ -61,7 +62,7 @@ class WorkspaceService:
                 code="workspace_not_authorized",
             )
 
-    def open_workspace(self, raw_path: str) -> tuple[str, Path]:
+    def open_workspace(self, raw_path: str, *, trusted: bool = False) -> tuple[str, Path]:
         root = Path(raw_path).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise WorkspaceError("Workspace path must be a directory", code="invalid_workspace")
@@ -259,6 +260,7 @@ class WorkspaceService:
     def copy(self, workspace_id: str, source_path: str, destination_path: str) -> None:
         source = self.safe_path(workspace_id, source_path, must_exist=True)
         destination = self.safe_path(workspace_id, destination_path)
+        self._assert_tree_has_no_links(source)
         if self._is_sensitive(source) or self._is_sensitive(destination):
             raise WorkspaceError("Sensitive files cannot be copied through Mantis", code="sensitive_file")
         if destination.exists():
@@ -268,6 +270,21 @@ class WorkspaceService:
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+
+    @staticmethod
+    def _assert_tree_has_no_links(path: Path) -> None:
+        """Reject nested links before copying a directory."""
+
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise WorkspaceError("Symbolic links and junctions are not allowed", code="linked_path")
+        if not path.is_dir():
+            return
+        for current, directories, files in os.walk(path, followlinks=False):
+            current_path = Path(current)
+            for name in [*directories, *files]:
+                candidate = current_path / name
+                if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+                    raise WorkspaceError("Symbolic links and junctions are not allowed", code="linked_path")
 
     def move(self, workspace_id: str, source_path: str, destination_path: str) -> None:
         source = self.safe_path(workspace_id, source_path, must_exist=True)

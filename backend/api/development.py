@@ -19,6 +19,7 @@ from backend.agents.development.schemas import (
     ProposedChange,
     AgentStartRequest,
     AgentTaskResponse,
+    AgentAnswerRequest,
     DevelopmentCapabilities,
     DevelopmentChatRequest,
     DevelopmentHealth,
@@ -45,6 +46,13 @@ from backend.agents.development.schemas import (
     WorkspaceOpenRequest,
     WorkspaceResponse,
     WorkspaceRootsResponse,
+    TemplateInfo,
+    TemplateCreateRequest,
+    TemplateCreateResponse,
+    DependencyManifest,
+    TodoItem,
+    HistoryRecord,
+    HistoryRecordRequest,
 )
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import TaskRequest
@@ -65,8 +73,15 @@ router = APIRouter(prefix="/api/v1/development", tags=["Mantis Development Agent
 
 def _raise_http(exc: FrameworkError) -> None:
     code = getattr(exc, "code", "workspace_error")
-    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch"} else status.HTTP_400_BAD_REQUEST
+    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized", "workspace_trust_required"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch"} else status.HTTP_400_BAD_REQUEST
     raise HTTPException(status_code=error_status, detail={"code": code, "message": str(exc)}) from exc
+
+
+def _model_error_code(exc: Exception, default: str) -> str:
+    message = str(exc)
+    if "all_approved_models_unavailable" in message:
+        return "all_approved_models_unavailable"
+    return getattr(exc, "code", default)
 
 
 @router.get("/health", response_model=DevelopmentHealth)
@@ -88,6 +103,71 @@ async def workspace_roots(request: Request) -> WorkspaceRootsResponse:
     return WorkspaceRootsResponse(roots=roots, policy_configured=bool(roots))
 
 
+@router.get("/templates", response_model=list[TemplateInfo])
+async def project_templates(request: Request) -> list[TemplateInfo]:
+    return [TemplateInfo.model_validate(item) for item in request.app.state.productivity_service.templates()]
+
+
+@router.post("/workspaces/{workspace_id}/templates/create", response_model=TemplateCreateResponse)
+async def create_project_template(workspace_id: str, payload: TemplateCreateRequest, request: Request) -> TemplateCreateResponse:
+    try:
+        files = request.app.state.productivity_service.create_template(workspace_id, payload.template_id, payload.target_path)
+        return TemplateCreateResponse(template_id=payload.template_id, target_path=payload.target_path.replace("\\", "/"), files=files)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/dependencies", response_model=list[DependencyManifest])
+async def workspace_dependencies(workspace_id: str, request: Request) -> list[DependencyManifest]:
+    try:
+        return [DependencyManifest.model_validate(item) for item in request.app.state.productivity_service.dependencies(workspace_id)]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/todos", response_model=list[TodoItem])
+async def workspace_todos(workspace_id: str, request: Request) -> list[TodoItem]:
+    try:
+        return [TodoItem.model_validate(item) for item in request.app.state.productivity_service.todos(workspace_id)]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/history", response_model=list[HistoryRecord])
+async def workspace_history(workspace_id: str, request: Request, path: str | None = None) -> list[HistoryRecord]:
+    try:
+        return [HistoryRecord.model_validate(item) for item in request.app.state.history_service.list(workspace_id, path)]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/history", response_model=HistoryRecord)
+async def record_workspace_history(workspace_id: str, payload: HistoryRecordRequest, request: Request) -> HistoryRecord:
+    try:
+        return HistoryRecord.model_validate(request.app.state.history_service.record(workspace_id, payload.path, payload.content))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/history/{version_id}/restore", response_model=HistoryRecord)
+async def restore_workspace_history(workspace_id: str, version_id: str, request: Request) -> HistoryRecord:
+    try:
+        return HistoryRecord.model_validate(request.app.state.history_service.restore(workspace_id, version_id))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/diagnostics", response_model=list[dict])
+async def diagnostics(request: Request) -> list[dict]:
+    return request.app.state.diagnostics_service.recent()
+
+
 @router.post("/git/clone")
 async def git_clone(payload: GitCloneRequest, request: Request) -> dict[str, str]:
     try:
@@ -101,7 +181,9 @@ async def git_clone(payload: GitCloneRequest, request: Request) -> dict[str, str
 async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> WorkspaceResponse:
     service = request.app.state.workspace_service
     try:
-        workspace_id, root = service.open_workspace(payload.workspace_path)
+        if not service.authorized_roots and not payload.trusted:
+            raise WorkspaceError("A workspace trust confirmation is required", code="workspace_trust_required")
+        workspace_id, root = service.open_workspace(payload.workspace_path, trusted=payload.trusted)
         return WorkspaceResponse(
             workspace_id=workspace_id,
             name=root.name or root.anchor,
@@ -469,7 +551,7 @@ async def watch_workspace(websocket: WebSocket, workspace_id: str) -> None:
         return
     try:
         root = websocket.app.state.workspace_service.root_for(workspace_id)
-        await websocket.accept()
+        await websocket.accept(subprotocol=websocket.scope.get("mantis.auth_subprotocol"))
         watcher = awatch(str(root), recursive=True)
         watch_task = asyncio.create_task(watcher.__anext__())
         receive_task = asyncio.create_task(websocket.receive())
@@ -499,6 +581,7 @@ async def watch_workspace(websocket: WebSocket, workspace_id: str) -> None:
                         continue
                     paths.append(relative.as_posix())
                 if paths:
+                    websocket.app.state.context_service.invalidate(workspace_id)
                     await websocket.send_json({"type": "changes", "paths": sorted(set(paths))})
     except asyncio.CancelledError:
         raise
@@ -646,6 +729,29 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail={"code": "mode_not_available", "message": "Use the approval-based Edit or Agent workflow endpoint for this mode."},
         )
+    decision = await request.app.state.intent_router.classify(
+        payload.task, [message.model_dump() for message in payload.prior_messages[-6:]]
+    )
+    if decision.intent == "chat":
+        return ChatResult(
+            task_id=payload.task_id, mode=payload.mode,
+            answer="You’re welcome — I’m ready to help with your project.", model_used=MODEL_ID,
+            context_files=[], usage={}, latency_ms=0, metadata={"intent": decision.intent},
+        )
+    if decision.intent == "ambiguous":
+        return ChatResult(
+            task_id=payload.task_id, mode=payload.mode,
+            answer=decision.question or "Could you clarify what you want to do?", model_used=MODEL_ID,
+            context_files=[], usage={}, latency_ms=0,
+            metadata={"intent": decision.intent, "options": decision.options},
+        )
+    if decision.intent in {"small_edit", "multi_step_task"} and payload.mode == "ask":
+        return ChatResult(
+            task_id=payload.task_id, mode=payload.mode,
+            answer="I can explain the code here, but Ask mode is read-only. Switch to Agent mode to stage an approved edit.",
+            model_used=MODEL_ID, context_files=[], usage={}, latency_ms=0,
+            metadata={"intent": decision.intent, "permission": "read_only"},
+        )
     try:
         context, context_files = request.app.state.context_service.build_context(
             payload.workspace_id,
@@ -657,6 +763,26 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     except WorkspaceError as exc:
         _raise_http(exc)
         raise AssertionError("unreachable")
+    if decision.intent == "question" and payload.workspace_id:
+        readonly = await request.app.state.agent_service.loop.run(
+            task_id=payload.task_id,
+            workspace_id=payload.workspace_id,
+            task=payload.task,
+            context=context,
+            progress=["Understanding request", "Reading relevant files"],
+            is_cancelled=lambda: False,
+            allow_edits=False,
+        )
+        return ChatResult(
+            task_id=payload.task_id,
+            mode=payload.mode,
+            answer=readonly.summary,
+            model_used=readonly.model_used or MODEL_ID,
+            context_files=context_files,
+            usage=readonly.usage or {},
+            latency_ms=readonly.latency_ms,
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls},
+        )
     agent = request.app.state.development_agent
     result = await agent.execute(
         TaskRequest(
@@ -684,12 +810,23 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
+        metadata={"intent": decision.intent},
     )
 
 
 @router.post("/edit/propose", response_model=ChangeSet)
 async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
     try:
+        decision = await request.app.state.intent_router.classify(payload.task, use_model=False)
+        if decision.intent != "small_edit":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "no_edit_requested" if decision.intent == "chat" else "edit_needs_clarification",
+                    "message": decision.question or "Describe a concrete code change before opening Edit Mode.",
+                    "intent": decision.intent,
+                },
+            )
         context, _ = request.app.state.context_service.build_context(
             payload.workspace_id,
             current_file=payload.current_file,
@@ -697,11 +834,29 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             selection=payload.selection,
             context_refs=payload.context_refs,
         )
+        # Edit Mode uses the same bounded search/replace tool as Agent Mode. The
+        # older structured-content path remains a compatibility fallback for
+        # providers that do not return tool calls for this request.
+        staged = await request.app.state.agent_service.loop.run(
+            task_id=payload.task_id,
+            workspace_id=payload.workspace_id,
+            task=payload.task,
+            context=context,
+            progress=["Understanding request", "Reading relevant files"],
+            is_cancelled=lambda: False,
+            allow_edits=True,
+        )
+        if staged.change_set:
+            request.app.state.edit_service.proposals[payload.task_id] = staged.change_set
+            request.app.state.edit_service.workspace_for_task[payload.task_id] = payload.workspace_id
+            return staged.change_set
         return await request.app.state.edit_service.propose(payload.task_id, payload.workspace_id, payload.task, context)
     except WorkspaceError as exc:
         _raise_http(exc)
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail={"code": getattr(exc, "code", "edit_proposal_failed"), "message": str(exc)}) from exc
+        raise HTTPException(status_code=502, detail={"code": _model_error_code(exc, "edit_proposal_failed"), "message": str(exc)}) from exc
 
 
 @router.post("/edit/{task_id}/apply", response_model=ChangeSet)
@@ -789,11 +944,12 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
             selection=payload.selection,
             context_refs=payload.context_refs,
         )
-        return await request.app.state.agent_service.start(payload.task_id, payload.workspace_id, payload.task, context)
+        decision = await request.app.state.intent_router.classify(payload.task)
+        return await request.app.state.agent_service.start(payload.task_id, payload.workspace_id, payload.task, context, decision)
     except WorkspaceError as exc:
         _raise_http(exc)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail={"code": getattr(exc, "code", "agent_failed"), "message": str(exc)}) from exc
+        raise HTTPException(status_code=502, detail={"code": _model_error_code(exc, "agent_failed"), "message": str(exc)}) from exc
 
 
 @router.get("/agent/{task_id}", response_model=AgentTaskResponse)
@@ -807,6 +963,24 @@ async def get_agent(task_id: str, request: Request) -> AgentTaskResponse:
 @router.post("/agent/{task_id}/cancel", response_model=AgentTaskResponse)
 async def cancel_agent(task_id: str, request: Request) -> AgentTaskResponse:
     return request.app.state.agent_service.cancel(task_id)
+
+
+@router.post("/agent/{task_id}/plan/approve", response_model=AgentTaskResponse)
+async def approve_agent_plan(task_id: str, request: Request) -> AgentTaskResponse:
+    try:
+        return await request.app.state.agent_service.approve_plan(task_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/agent/{task_id}/answer", response_model=AgentTaskResponse)
+async def answer_agent(task_id: str, payload: AgentAnswerRequest, request: Request) -> AgentTaskResponse:
+    try:
+        return await request.app.state.agent_service.answer(task_id, payload.answer)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
 
 
 @router.post("/agent/{task_id}/approve", response_model=AgentTaskResponse)

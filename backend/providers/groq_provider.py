@@ -5,6 +5,7 @@ from typing import Any
 
 from backend.core.exceptions import ModelTimeoutError, ProviderError, RateLimitError
 from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
+from backend.core.security import redact_secrets
 
 from .base_provider import BaseProvider
 
@@ -44,7 +45,12 @@ class GroqProvider(BaseProvider):
                 raise RateLimitError("Groq rate limit reached") from exc
             if "401" in message or "403" in message or "authentication" in message or "invalid api key" in message:
                 raise ProviderError("Groq authentication failed", code="invalid_api_key") from exc
-            raise ProviderError("Groq request failed", code="provider_request_failed") from exc
+            reason = " ".join(redact_secrets(str(exc)).split())[:240]
+            if "404" in message or "model not found" in message or "does not exist" in message:
+                raise ProviderError(f"Groq model not found: {reason}", code="model_not_found") from exc
+            if "400" in message or "bad request" in message or "invalid request" in message:
+                raise ProviderError(f"Groq request rejected: {reason}", code="bad_request") from exc
+            raise ProviderError(f"Groq request failed: {reason}", code="provider_request_failed") from exc
 
         choice = response.choices[0]
         message = getattr(choice, "message", None)

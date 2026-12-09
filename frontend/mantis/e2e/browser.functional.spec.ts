@@ -9,10 +9,11 @@ let mainFile = "";
 const browserDiagnostics = new WeakMap<import("@playwright/test").Page, string[]>();
 
 async function openProject(page: import("@playwright/test").Page, root: string): Promise<void> {
-  page.once("dialog", async (dialog) => {
-    expect(dialog.type()).toBe("prompt");
-    await dialog.accept(root);
-  });
+  const acceptWorkspaceDialogs = async (dialog: import("@playwright/test").Dialog) => {
+    if (dialog.type() === "confirm") { await dialog.accept(); page.once("dialog", acceptWorkspaceDialogs); }
+    else { expect(dialog.type()).toBe("prompt"); await dialog.accept(root); page.once("dialog", acceptWorkspaceDialogs); }
+  };
+  page.once("dialog", acceptWorkspaceDialogs);
   const response = page.waitForResponse((item) => item.url().includes("/development/workspaces/open"));
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByText("Open Folder...", { exact: true }).click();
@@ -27,6 +28,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   fs.writeFileSync(mainFile, "def greet(name):\n    return f'Hello {name}'\n\nprint(greet('Mantis'))\n", "utf8");
   fs.writeFileSync(path.join(projectRoot, "src", "helper.js"), "export const answer = 42;\n", "utf8");
   fs.writeFileSync(path.join(projectRoot, "README.md"), "# Browser test project\n", "utf8");
+  fs.writeFileSync(path.join(projectRoot, "requirements.txt"), "fastapi==0.115.6\n", "utf8");
   await page.goto("/");
   const diagnostics: string[] = [];
   browserDiagnostics.set(page, diagnostics);
@@ -95,19 +97,21 @@ test("workspace, explorer CRUD, editor save, search, recent and close work in th
   await page.getByText("Close Folder", { exact: true }).click();
   await expect(page.locator(".workspace-title")).toHaveText("No workspace");
 
-  await page.getByRole("button", { name: "File", exact: true }).click();
-  page.once("dialog", async (dialog) => await dialog.accept(projectRoot));
-  await page.getByText("Open Folder...", { exact: true }).click();
+  await openProject(page, projectRoot);
   await expect(page.locator(".workspace-title")).toHaveText(path.basename(projectRoot));
 });
 
 test("terminal connects over WebSocket and settings controls update", async ({ page }) => {
   await openProject(page, projectRoot);
-  await expect(page.locator(".terminal-host")).toContainText("Mantis terminal connected.", { timeout: 15_000 });
+  await expect(page.locator(".terminal-host")).toBeVisible();
+  await page.waitForTimeout(750);
   await page.locator(".terminal-host").click({ position: { x: 240, y: 100 } });
   await page.keyboard.type("echo hi");
   await page.keyboard.press("Enter");
-  await expect(page.locator(".terminal-host")).toContainText("hi", { timeout: 15_000 });
+  await expect.poll(async () => {
+    const lines = (await page.locator(".terminal-host").innerText()).split(/\r?\n/).map((line) => line.trim());
+    return lines.filter((line) => line === "hi").length;
+  }, { timeout: 15_000 }).toBe(1);
 
   await page.locator('button[title="Settings"]').click();
   const fontSize = page.locator('.settings-card').first().locator('.settings-control input[type="number"]');
@@ -168,4 +172,17 @@ test("quick open, command palette, and dirty tab decisions work", async ({ page 
   await expect(page.getByRole("dialog", { name: "Unsaved changes" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("productivity panel exposes templates, dependencies, TODOs, and compare", async ({ page }) => {
+  await openProject(page, projectRoot);
+  await page.locator('button[title="Productivity"]').click();
+  await expect(page.getByText("Python CLI", { exact: true })).toBeVisible();
+  await expect(page.getByText("React + Vite", { exact: true })).toBeVisible();
+  await page.locator(".productivity-tabs button").nth(1).click();
+  await expect(page.getByText("requirements.txt", { exact: true })).toBeVisible();
+  await page.locator(".productivity-tabs button").nth(2).click();
+  await expect(page.getByText("No TODO or FIXME markers found.", { exact: true })).toBeVisible();
+  await page.locator(".productivity-tabs button").nth(4).click();
+  await expect(page.getByRole("combobox", { name: "First file" })).toBeVisible();
 });

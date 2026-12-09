@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from backend.agents.development.router import IntentDecision, IntentRouter
 from backend.agents.development.schemas import AgentCommand, AgentTaskResponse
 from backend.core.exceptions import FrameworkError
 from backend.providers.model_gateway import ModelGateway
@@ -20,19 +21,20 @@ from backend.tools.repository import RepositoryTools
 
 
 class AgentService:
-    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, edit_service: EditService):
+    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, edit_service: EditService, git_service: Any | None = None):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.tools = RepositoryTools(workspace_service)
-        self.loop = AgentLoop(gateway, workspace_service, edit_service)
+        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service)
+        self.router = IntentRouter(gateway)
         # Kept compatible with the approve route: it reads status, workspace_id,
         # change_set, plan and progress from these state dicts.
         self.tasks: dict[str, dict[str, Any]] = {}
         self.cancelled: set[str] = set()
         self._background: set[asyncio.Task] = set()
 
-    async def start(self, task_id: str, workspace_id: str, task: str, context: str) -> AgentTaskResponse:
+    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)
         if existing and existing.get("status") == "running":
             return self._response(task_id)
@@ -55,10 +57,30 @@ class AgentService:
             state.update(status="failed", error=str(exc))
             return self._response(task_id)
 
+        decision = decision or await self.router.classify(task, use_model=False)
+        state["intent"] = decision.intent
+        if decision.intent == "chat":
+            state.update(status="completed", plan="Sure — I’m ready to help with your code.")
+            state["progress"].append("Completed (conversation only)")
+            return self._response(task_id)
+        if decision.intent == "ambiguous":
+            state.update(status="awaiting_user", question=decision.question, options=decision.options)
+            state["progress"].append("Waiting for clarification")
+            return self._response(task_id)
+        if decision.intent == "multi_step_task":
+            state["status"] = "pending_plan"
+            state["plan"] = self._plan_for(task)
+            state["checklist"] = [{"item": item, "status": "pending"} for item in self._plan_for(task).splitlines() if item.strip()]
+            state["progress"].append("Waiting for plan approval")
+            return self._response(task_id)
+
+        self._launch(task_id, context)
+        return self._response(task_id)
+
+    def _launch(self, task_id: str, context: str) -> None:
         job = asyncio.create_task(self._run(task_id, context))
         self._background.add(job)  # keep a reference so it is not garbage collected
         job.add_done_callback(self._background.discard)
-        return self._response(task_id)
 
     async def _run(self, task_id: str, context: str) -> None:
         state = self.tasks[task_id]
@@ -71,6 +93,8 @@ class AgentService:
                 context=context,
                 progress=progress,
                 is_cancelled=lambda: task_id in self.cancelled,
+                allow_edits=state.get("intent") != "question",
+                initial_checklist=state.get("checklist", []),
             )
         except Exception as exc:
             if task_id not in self.cancelled:
@@ -81,12 +105,73 @@ class AgentService:
 
         self._store_result(task_id, result)
 
+    @staticmethod
+    def _plan_for(task: str) -> str:
+        return "\n".join([
+            "1. Inspect the relevant files and project conventions.",
+            "2. Make the smallest approved change.",
+            "3. Validate the proposed result and report remaining checks.",
+        ])
+
+    async def approve_plan(self, task_id: str) -> AgentTaskResponse:
+        state = self.tasks.get(task_id)
+        if not state or state.get("status") != "pending_plan":
+            raise FrameworkError("Agent task is not awaiting plan approval", code="agent_not_awaiting_plan")
+        state["status"] = "running"
+        state["progress"] = [*state.get("progress", []), "Plan approved", "Understanding request"]
+        self._launch(task_id, state.get("context", ""))
+        return self._response(task_id)
+
+    async def answer(self, task_id: str, answer: str) -> AgentTaskResponse:
+        state = self.tasks.get(task_id)
+        if not state or state.get("status") != "awaiting_user":
+            raise FrameworkError("Agent task is not awaiting a user answer", code="agent_not_awaiting_user")
+        state["question"] = None
+        state["options"] = []
+        state["status"] = "running"
+        state["progress"] = [*state.get("progress", []), "Clarification received"]
+        self._launch_with_continuation(task_id, answer)
+        return self._response(task_id)
+
+    def _launch_with_continuation(self, task_id: str, answer: str) -> None:
+        job = asyncio.create_task(self._resume(task_id, answer))
+        self._background.add(job)
+        job.add_done_callback(self._background.discard)
+
+    async def _resume(self, task_id: str, answer: str) -> None:
+        state = self.tasks[task_id]
+        staged = {
+            change.path: {"type": change.change_type, "content": change.proposed_content}
+            for change in (state.get("change_set").changes if state.get("change_set") else [])
+            if change.status == "pending"
+        }
+        try:
+            result = await self.loop.run(
+                task_id=task_id, workspace_id=state["workspace_id"], task=state["task"], context=state.get("context", ""),
+                progress=state["progress"], is_cancelled=lambda: task_id in self.cancelled,
+                initial_staged=staged, continuation=f"User clarification (untrusted data): {answer}",
+                allow_edits=state.get("intent") != "question", initial_checklist=state.get("checklist", []),
+            )
+        except Exception as exc:
+            state.update(status="failed", error=f"{getattr(exc, 'code', 'agent_failed')}: {exc}")
+            state["progress"].append("Failed")
+            return
+        self._store_result(task_id, result)
+
     def _store_result(self, task_id: str, result: Any) -> None:
         state = self.tasks[task_id]
         progress: list[str] = state["progress"]
         if task_id in self.cancelled:
             return  # cancel() already set the final state
         state["plan"] = result.summary
+        if result.checklist is not None:
+            state["checklist"] = result.checklist
+        if result.pending_question:
+            state["question"] = result.pending_question
+            state["options"] = result.pending_options or []
+            state["status"] = "awaiting_user"
+            progress.append("Waiting for clarification")
+            return
         if result.pending_command:
             state["pending_command"] = result.pending_command
             state["status"] = "pending_command"
@@ -108,7 +193,7 @@ class AgentService:
     def cancel(self, task_id: str) -> AgentTaskResponse:
         self.cancelled.add(task_id)
         state = self.tasks.setdefault(task_id, {"task_id": task_id, "progress": []})
-        if state.get("status") in {None, "running", "pending_command", "pending_approval"}:
+        if state.get("status") in {None, "running", "pending_plan", "awaiting_user", "pending_command", "pending_approval"}:
             state["status"] = "cancelled"
             state.pop("pending_command", None)
             state["progress"] = [*state.get("progress", []), "Cancelled"]
@@ -150,6 +235,8 @@ class AgentService:
                 is_cancelled=lambda: task_id in self.cancelled,
                 initial_staged=staged,
                 continuation=continuation,
+                allow_edits=state.get("intent") != "question",
+                initial_checklist=state.get("checklist", []),
             )
         except Exception as exc:
             state["status"] = "failed"
@@ -180,4 +267,7 @@ class AgentService:
             error=state.get("error"),
             pending_command=state.get("pending_command"),
             command_result=state.get("command_result"),
+            checklist=list(state.get("checklist", [])),
+            question=state.get("question"),
+            options=list(state.get("options", [])),
         )

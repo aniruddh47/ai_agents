@@ -17,3 +17,21 @@ def test_context_includes_rules_and_respects_mantisignore(tmp_path):
     assert "private.py" not in context
     assert "private.py" not in files
     assert "main.py" in files
+
+
+def test_context_deduplicates_current_file_and_file_reference(tmp_path):
+    content = "def answer():\n    return 42\n"
+    (tmp_path / "main.py").write_text(content, encoding="utf-8")
+    (tmp_path / "copy.py").write_text(content, encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+
+    context, files = ContextService(workspace).build_context(
+        workspace_id,
+        current_file="main.py",
+        current_content=content,
+        context_refs=["@file:main.py", "@file:copy.py"],
+    )
+
+    assert context.count("def answer()") == 1
+    assert files == ["main.py"]

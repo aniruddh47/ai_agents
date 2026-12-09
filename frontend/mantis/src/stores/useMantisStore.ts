@@ -18,7 +18,7 @@ export interface OpenTab {
 }
 
 export type AutoSaveMode = "off" | "afterDelay" | "onFocusChange";
-export type EditorTheme = "light" | "dark" | "high-contrast";
+export type EditorTheme = "light";
 
 interface MantisState {
   theme: EditorTheme;

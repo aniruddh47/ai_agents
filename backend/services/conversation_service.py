@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import tempfile
 import threading
@@ -13,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.agents.development.schemas import Conversation, ConversationMessage
+from backend.core.security import redact_secrets
 
 
 def _now() -> str:
@@ -20,7 +20,7 @@ def _now() -> str:
 
 
 def _redact(value: str) -> str:
-    return re.sub(r"(?i)(gsk_[A-Za-z0-9_-]+|(?:api[_-]?key|token|secret)\s*[:=]\s*['\"]?[^\s'\"]+)", "[redacted]", value)
+    return redact_secrets(value)
 
 
 class ConversationService:

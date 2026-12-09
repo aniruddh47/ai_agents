@@ -4,6 +4,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
+import secrets
+import hmac
 
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
@@ -14,6 +16,7 @@ from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
 from backend.services.context_service import ContextService
+from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
 from backend.services.execution_service import ExecutionService
@@ -25,6 +28,10 @@ from backend.services.git_service import GitService
 from backend.services.terminal_service import TerminalService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.lsp_service import LspService
+from backend.services.productivity_service import ProductivityService
+from backend.services.history_service import HistoryService
+from backend.services.diagnostics_service import DiagnosticsService
+from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 
 
 def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
@@ -75,7 +82,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
@@ -85,19 +92,22 @@ def create_app(
     workspace_service = WorkspaceService(configured_roots)
     development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
+    session_token = secrets.token_urlsafe(32)
+    allowed_origins = frozenset(
+        item.strip()
+        for item in (runtime_settings.mantis_allowed_origins or "").replace(",", ";").split(";")
+        if item.strip()
+    ) or DEFAULT_ALLOWED_ORIGINS
+    app.state.session_token = session_token
+    app.state.allowed_origins = allowed_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:5174",
-            "http://localhost:5174",
-            "null",
-        ],
+        allow_origins=sorted(allowed_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-Development-Token"],
     )
+    app.add_middleware(LocalSessionMiddleware, session_token=session_token, allowed_origins=allowed_origins)
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
     app.state.registry = build_registry(runtime_gateway, development_agent)
@@ -107,13 +117,17 @@ def create_app(
     app.state.task_service = TaskService(workspace_service)
     app.state.checkpoint_service = CheckpointService(workspace_service)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
-    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
+    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service)
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
     app.state.context_service = ContextService(workspace_service)
+    app.state.productivity_service = ProductivityService(workspace_service)
+    app.state.history_service = HistoryService(workspace_service, history_storage_path)
+    app.state.diagnostics_service = DiagnosticsService(diagnostics_path)
     app.state.conversation_service = ConversationService(conversation_db_path)
     app.state.development_agent = development_agent
+    app.state.intent_router = IntentRouter(runtime_gateway)
     app.include_router(development_router)
 
     @app.get("/health", response_model=HealthResponse)
@@ -123,6 +137,10 @@ def create_app(
             environment=runtime_settings.app_env,
             provider=runtime_settings.model_provider,
         )
+
+    @app.get("/api/v1/session")
+    async def session() -> dict[str, str]:
+        return {"token": session_token}
 
     @app.get("/api/v1/models")
     async def models() -> dict:
@@ -147,9 +165,7 @@ def create_app(
     def require_development_access(
         x_development_token: str | None = Header(default=None)
     ) -> None:
-        if runtime_settings.app_env == "development":
-            return
-        if not runtime_settings.development_api_token or x_development_token != runtime_settings.development_api_token:
+        if not x_development_token or not hmac.compare_digest(x_development_token, app.state.session_token):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Development access required")
 
     @app.post("/api/v1/models/test")

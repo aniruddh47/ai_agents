@@ -17,7 +17,7 @@ export function AgentModePanel() {
   const active = tabs.find((tab) => tab.path === activePath);
   const taskId = task?.task_id;
   const running = task?.status === "running";
-  const busy = starting || running || task?.status === "pending_command";
+  const busy = starting || running || task?.status === "pending_command" || task?.status === "pending_plan" || task?.status === "awaiting_user";
   const pendingChanges = useMemo(() => task ? task.changes?.changes.filter((change) => pendingAgentPaths(task).includes(change.path)) ?? [] : [], [task]);
 
   useEffect(() => {
@@ -134,6 +134,9 @@ export function AgentModePanel() {
         {task ? <>
           <div className="agent-progress">{task.progress.map((step, index) => <div key={`${index}-${step}`}><span className={`status-dot ${running && index === task.progress.length - 1 ? "" : "online"}`} />{step}</div>)}</div>
           {task.error && <article className="agent-plan"><strong>Failed</strong><p>{task.error}</p></article>}
+          {task.status === "pending_plan" && <article className="agent-plan"><strong>Plan ready for approval</strong><pre>{task.plan}</pre><div className="change-actions"><button onClick={() => taskId && void api.approveAgentPlan(taskId)}><Check size={13} />Approve plan</button><button onClick={() => void cancel()}><X size={13} />Cancel</button></div></article>}
+          {task.status === "awaiting_user" && task.question && <article className="agent-plan"><strong>Clarification needed</strong><p>{task.question}</p><div className="change-actions">{task.options.map((option) => <button key={option} onClick={() => taskId && void api.answerAgent(taskId, option)}>{option}</button>)}</div></article>}
+          {task.checklist.length > 0 && <article className="agent-plan"><strong>Checklist</strong>{task.checklist.map((item) => <div key={item.item}>☐ {item.item}</div>)}</article>}
           {task.plan && <article className="agent-plan"><strong>Summary</strong><p>{task.plan}</p></article>}
           {task.pending_command && <article className="agent-approval"><strong><Terminal size={13} /> Command approval required</strong><code>{task.pending_command.command.join(" ")}</code><div className="change-actions"><button onClick={() => void approveCommand()}><Check size={13} />Approve command</button><button onClick={() => void rejectCommand()}><X size={13} />Reject</button></div></article>}
           {task.command_result && <details className="agent-plan"><summary>Command result ({task.command_result.exit_code ?? "stopped"})</summary><pre>{task.command_result.stdout || task.command_result.stderr || "(no output)"}</pre></details>}

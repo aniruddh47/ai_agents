@@ -108,3 +108,25 @@ async def test_gateway_standardizes_timeout(settings, catalog):
         await gateway.complete([{"role": "user", "content": "slow"}])
     assert error.value.code == "all_approved_models_unavailable"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "cause"),
+    [
+        (RateLimitError("Groq rate limit reached"), "rate_limit"),
+        (ProviderError("Groq authentication failed", code="invalid_api_key"), "invalid_api_key"),
+        (ProviderError("Groq model not found", code="model_not_found"), "model_not_found"),
+        (ModelTimeoutError("request timed out"), "timeout"),
+        (ProviderError("Groq request rejected: invalid response format", code="bad_request"), "bad_request"),
+    ],
+)
+async def test_gateway_surfaces_approved_model_failure_cause(settings, catalog, failure, cause):
+    settings = settings.model_copy(update={"model_max_retries": 0})
+    gateway = ModelGateway(MockProvider(scripted_responses=[failure]), settings=settings, catalog=catalog)
+
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "diagnose"}], allow_fallback=False)
+
+    assert error.value.code == "all_approved_models_unavailable"
+    assert f"cause: {cause}" in str(error.value)
+

@@ -232,3 +232,48 @@ async def test_cancel_during_run_sets_cancelled_status(tmp_path):
     provider.release.set()
     await asyncio.sleep(0.02)
     assert service.get("cancel-test").status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_agent_can_pause_for_user_and_resume(tmp_path):
+    gateway, _ = gateway_for([
+        {"tool_calls": [tool_call("ask-1", "ask_user", {"question": "Which file?", "options": ["main.py"]})]},
+        {"tool_calls": [tool_call("finish-1", "finish", {"summary": "Clarified."})]},
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    await service.start("question-task", workspace_id, "Wait", "")
+    # The deterministic test request is treated as a concrete task and the model asks for clarification.
+    result = await wait_for_status(service, "question-task", "awaiting_user")
+    assert result.question == "Which file?"
+    resumed = await service.answer("question-task", "main.py")
+    assert resumed.status == "running"
+    assert (await wait_for_status(service, "question-task", "completed")).plan == "Clarified."
+
+
+@pytest.mark.asyncio
+async def test_multi_step_task_waits_for_plan_approval(tmp_path):
+    gateway, _ = gateway_for([{"content": "done"}])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    started = await service.start("plan-task", workspace_id, "Build a todo CLI app", "")
+    assert started.status == "pending_plan"
+    assert started.checklist
+    approved = await service.approve_plan("plan-task")
+    assert approved.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_repeated_tool_calls_receive_change_approach_guidance(tmp_path):
+    gateway, provider = gateway_for([
+        {"tool_calls": [tool_call(f"list-{index}", "list_files", {})]}
+        for index in range(MAX_STEPS)
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+    result = await loop.run(task_id="repeat", workspace_id=workspace_id, task="Explore", context="", progress=[], is_cancelled=lambda: False)
+    assert result.change_set is None
+    assert any("change approach" in item.get("content", "") for call in provider.calls for item in call.messages)

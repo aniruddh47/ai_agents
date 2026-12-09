@@ -1,4 +1,4 @@
-import type { AgentTask, ChangeSet, Conversation, FileContent, FilePreview, GitCommit, GitStatus, SearchResult, WorkspaceFile } from "../types/models";
+import type { AgentTask, ChangeSet, Conversation, DependencyManifest, FileContent, FilePreview, GitCommit, GitStatus, HistoryRecord, ProjectTemplate, SearchResult, TodoItem, WorkspaceFile } from "../types/models";
 
 // Vite proxies relative calls in development. The absolute default is used
 // when Electron loads the production bundle from a file:// origin.
@@ -8,10 +8,45 @@ const API_ROOT = import.meta.env.DEV
     ? "http://127.0.0.1:8001/api/v1"
     : "/api/v1"));
 
+let sessionToken: string | null = null;
+let sessionPromise: Promise<string> | null = null;
+const MODEL_HEALTH_CACHE_KEY = "mantis-model-health";
+let modelHealthPromise: Promise<ModelHealth> | null = null;
+
+export type ModelHealth = {
+  status: "ok" | "error";
+  cause?: string;
+  latencyMs?: number;
+};
+
+export async function getSessionToken(): Promise<string> {
+  if (sessionToken) return sessionToken;
+  sessionPromise ??= (window.mantis?.sessionToken?.() ?? Promise.resolve(null))
+    .then((electronToken) => electronToken || fetch(`${API_ROOT}/session`, { headers: { "Content-Type": "application/json" } })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Mantis session authentication could not be established.");
+        const payload = await response.json() as { token?: string };
+        if (!payload.token) throw new Error("Mantis session token was not provided.");
+        return payload.token;
+      }))
+    .then((token) => { sessionToken = token; return token; })
+    .finally(() => { sessionPromise = null; });
+  return sessionPromise;
+}
+
+export async function websocketProtocols(): Promise<string[]> {
+  return [await getSessionToken()];
+}
+
+export function getCachedSessionToken(): string | null {
+  return sessionToken;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = await getSessionToken();
   const response = await fetch(`${API_ROOT}${path}`, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: { "Content-Type": "application/json", "X-Development-Token": token, ...(init?.headers ?? {}) },
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({ detail: "Request failed" }));
@@ -26,12 +61,20 @@ export const api = {
     method: "POST",
     body: JSON.stringify({ profile: "reasoning", prompt }),
   }),
-  openWorkspace: (workspacePath: string, includeExcluded = false) =>
+  openWorkspace: (workspacePath: string, includeExcluded = false, trusted = false) =>
     request<{ workspace_id: string; name: string; workspace_path: string; files: WorkspaceFile[] }>("/development/workspaces/open", {
       method: "POST",
-      body: JSON.stringify({ workspace_path: workspacePath, include_excluded: includeExcluded }),
+      body: JSON.stringify({ workspace_path: workspacePath, include_excluded: includeExcluded, trusted }),
     }),
   workspaceRoots: () => request<{ roots: string[]; policy_configured: boolean }>("/development/workspaces/roots"),
+  templates: () => request<ProjectTemplate[]>("/development/templates"),
+  createTemplate: (workspaceId: string, templateId: string, targetPath: string) => request<{ template_id: string; target_path: string; files: string[] }>(`/development/workspaces/${workspaceId}/templates/create`, { method: "POST", body: JSON.stringify({ template_id: templateId, target_path: targetPath }) }),
+  dependencies: (workspaceId: string) => request<DependencyManifest[]>(`/development/workspaces/${workspaceId}/dependencies`),
+  todos: (workspaceId: string) => request<TodoItem[]>(`/development/workspaces/${workspaceId}/todos`),
+  history: (workspaceId: string, path?: string) => request<HistoryRecord[]>(`/development/workspaces/${workspaceId}/history${path ? `?path=${encodeURIComponent(path)}` : ""}`),
+  recordHistory: (workspaceId: string, path: string, content: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history`, { method: "POST", body: JSON.stringify({ path, content }) }),
+  restoreHistory: (workspaceId: string, versionId: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history/${versionId}/restore`, { method: "POST", body: JSON.stringify({}) }),
+  diagnostics: () => request<Array<{ created_at: string; level: string; message: string }>>("/development/diagnostics"),
   listFiles: (workspaceId: string, includeExcluded = false) => request<WorkspaceFile[]>(`/development/workspaces/${workspaceId}/files?include_excluded=${includeExcluded}`),
   readFile: (workspaceId: string, filePath: string) =>
     request<FileContent>(`/development/workspaces/${workspaceId}/file?path=${encodeURIComponent(filePath)}`),
@@ -117,6 +160,8 @@ export const api = {
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
   startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[] }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
   getAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}`),
+  approveAgentPlan: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/plan/approve`, { method: "POST", body: JSON.stringify({}) }),
+  answerAgent: (taskId: string, answer: string) => request<AgentTask>(`/development/agent/${taskId}/answer`, { method: "POST", body: JSON.stringify({ answer }) }),
   approveAgent: (taskId: string, paths: string[] = [], contentByPath: Record<string, string> = {}) => request<AgentTask>(`/development/agent/${taskId}/approve`, { method: "POST", body: JSON.stringify({ paths, content_by_path: contentByPath }) }),
   rejectAgent: (taskId: string, paths: string[] = []) => request<AgentTask>(`/development/agent/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
@@ -149,5 +194,48 @@ export const api = {
       context_files: string[];
       usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
       latency_ms: number;
+      metadata?: { intent?: string; options?: string[]; permission?: string };
     }>("/development/chat", { method: "POST", body: JSON.stringify(payload) }),
 };
+
+function readModelHealthCache(): ModelHealth | null {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(MODEL_HEALTH_CACHE_KEY) ?? "null") as { expiresAt?: number; value?: ModelHealth } | null;
+    return cached?.expiresAt && cached.expiresAt > Date.now() && cached.value ? cached.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function publishModelHealth(value: ModelHealth): void {
+  try {
+    sessionStorage.setItem(MODEL_HEALTH_CACHE_KEY, JSON.stringify({ expiresAt: Date.now() + 5 * 60_000, value }));
+  } catch {
+    // Session storage is optional; the in-memory result is still usable.
+  }
+  window.dispatchEvent(new CustomEvent<ModelHealth>("mantis:model-health", { detail: value }));
+}
+
+export async function checkModelHealth(force = false): Promise<ModelHealth> {
+  if (!force) {
+    const cached = readModelHealthCache();
+    if (cached) return cached;
+  }
+  if (modelHealthPromise) return modelHealthPromise;
+  modelHealthPromise = api.testModel()
+    .then((result) => {
+      const value: ModelHealth = { status: "ok", latencyMs: result.latency_ms };
+      publishModelHealth(value);
+      return value;
+    })
+    .catch((reason: unknown) => {
+      const value: ModelHealth = {
+        status: "error",
+        cause: reason instanceof Error ? reason.message : "Model health check failed",
+      };
+      publishModelHealth(value);
+      return value;
+    })
+    .finally(() => { modelHealthPromise = null; });
+  return modelHealthPromise;
+}

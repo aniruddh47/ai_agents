@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     # development mode keeps the existing local workflow and accepts any local
     # directory; deployments should set this explicitly.
     mantis_workspace_roots: str | None = Field(default=None, repr=False)
+    mantis_allowed_origins: str | None = Field(default=None, repr=False)
 
     @property
     def is_live_provider_configured(self) -> bool:

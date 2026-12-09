@@ -1,8 +1,27 @@
 import pytest
+from fastapi.testclient import TestClient
 
 from backend.core.config import ModelCatalog, ModelProfile, Settings
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
+
+
+class AuthorizedTestClient(TestClient):
+    def request(self, method, url, **kwargs):
+        payload = kwargs.get("json")
+        if isinstance(payload, dict) and "workspace_path" in payload:
+            kwargs["json"] = {**payload, "trusted": True}
+        return super().request(method, url, **kwargs)
+
+
+def authorized_client(app) -> TestClient:
+    return AuthorizedTestClient(
+        app,
+        headers={
+            "Origin": "http://127.0.0.1:5173",
+            "X-Development-Token": app.state.session_token,
+        },
+    )
 
 
 @pytest.fixture

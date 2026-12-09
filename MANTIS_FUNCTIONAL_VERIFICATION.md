@@ -1,40 +1,45 @@
 # Mantis Functional Verification
 
-Validation date: 2026-12-08  
+Validation date: 2026-12-09
 Branch: `aniruddh`
 
-## Executed checks
+## Phase 7 hardening validation
 
-| Check | Command / action | Result |
-|---|---|---|
-| Backend tests | `.venv\Scripts\python.exe -m pytest -q` | PASS — 41 passed, 3 warnings |
-| Frontend typecheck | `npm.cmd run typecheck` | PASS |
-| Frontend tests | `npm.cmd test` | PASS — 3 tests |
-| Frontend build | `npm.cmd run build` | PASS; Vite reports a bundle-size warning |
-| Dependency integrity | `.venv\Scripts\python.exe -m pip check` | PASS in prior validation |
-| Branch | `git branch --show-current` | PASS — `aniruddh` |
-| Web launcher | `scripts/start-mantis.ps1 -NoBrowser -BackendPort 8011 -FrontendPort 5178` | PASS |
-| Backend health | `http://127.0.0.1:8011/health` | PASS — `ok` |
-| Frontend HTTP | `http://127.0.0.1:5178/` | PASS — 200, React root present |
-| Workspace API | POST open `D:\ai_agents` | PASS — 193 files returned |
-| Safe cleanup | `scripts/stop-mantis.ps1` | PASS — stopped recorded PIDs only |
+| Check | Result |
+|---|---|
+| Python version | PASS — Python 3.12.10 |
+| Backend tests | PASS — 86 passed, 2 warnings |
+| Frontend typecheck | PASS |
+| Frontend Vitest | PASS — 10 files, 17 tests |
+| Frontend production build | PASS — initial application chunk reduced to about 109 KB; Monaco remains a lazy 3.9 MB vendor chunk |
+| `pip check` | PASS — no broken requirements |
+| Session-token authentication | PASS — unauthenticated API returns 401; authenticated API succeeds |
+| WebSocket token/origin checks | PASS — covered by security tests |
+| Workspace trust | PASS — API rejects untrusted workspace opens when roots are unset |
+| Secret redaction | PASS — provider keys, GitHub/AWS-shaped keys, private-key blocks, and credential assignments covered |
+| CORS | PASS — `null` and unknown origins rejected; exact loopback origins configured |
+| Dependency audit | BLOCKED — `pip-audit` is not installed and npm advisory service was unavailable |
+| Playwright browser flow | NOT RE-RUN in this validation pass; prior Productivity test body passed but Windows server teardown hung |
 
-## Not claimed as passed
+## Implemented hardening
 
-- Native Windows folder picker click-through.
-- Browser click-through for create/open/edit/save/rename/delete.
-- Real xterm keystrokes, Ctrl+C, resize, reconnect and session close.
-- Full browser Git stage/unstage workflow.
-- Live GPT-OSS calls from the browser UI during this validation run.
-- Playwright end-to-end scenarios; Playwright is not installed in the current
-  frontend dependencies.
+- Fresh random backend session token per process.
+- `X-Development-Token` on protected HTTP API calls.
+- Token subprotocol authentication for browser WebSockets.
+- Origin validation for API and WebSocket upgrades.
+- In-memory limits on model-calling endpoints.
+- Explicit workspace trust when `MANTIS_WORKSPACE_ROOTS` is empty.
+- Symlink/junction rejection during workspace operations and directory copy.
+- Expanded secret redaction in conversations, diagnostics, context, Edit Mode, and Agent Mode prompts.
+- Electron context isolation, disabled Node integration, sandboxing, CSP, backend-served production renderer, and external-link handling.
+- GitHub Actions workflow for backend, frontend, build, and Playwright checks.
 
-The latest live synthetic Edit Mode evidence is recorded in
-`MANTIS_FULL_AUDIT.md`: GPT-OSS 20B through Groq, one call, 643 total tokens,
-approximately 17,961 ms, one validated pending change, and no disk application.
+## Known limitations
 
-## Port conflict evidence
+- `electron-builder`/Windows installer packaging is not installed or verified in this environment.
+- Full Playwright teardown remains unreliable on Windows after a passing test body.
+- Monaco is lazy-loaded but its vendor chunk remains large; further worker/language-level splitting is still recommended.
+- Dependency vulnerability advisories require a network-enabled audit run.
+- The application remains loopback-only and is not intended for remote hosting.
 
-The default smoke test detected existing listeners on ports 5173 and 8001 and
-did not terminate them. The alternate-port run on 5178/8011 passed. This is a
-safe, actionable condition, not a hidden cleanup.
+No commits, pushes, merges, or branch changes were made.

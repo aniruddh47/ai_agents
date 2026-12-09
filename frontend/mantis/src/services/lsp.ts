@@ -47,9 +47,10 @@ export class LspClient {
     private readonly onStatus: (message: string) => void,
   ) {}
 
-  connect(content: string): void {
+  async connect(content: string): Promise<void> {
     const backend = import.meta.env.VITE_BACKEND_URL ?? (window.location.protocol === "file:" ? "http://127.0.0.1:8001" : window.location.origin);
-    this.socket = new WebSocket(`${backend.replace(/^http/, "ws")}/api/v1/development/workspaces/${this.workspaceId}/lsp?language=${encodeURIComponent(this.language)}`);
+    const { websocketProtocols } = await import("./api");
+    this.socket = new WebSocket(`${backend.replace(/^http/, "ws")}/api/v1/development/workspaces/${this.workspaceId}/lsp?language=${encodeURIComponent(this.language)}`, await websocketProtocols());
     this.socket.onopen = () => {
       const rootUri = toFileUri(this.workspaceRoot, "");
       this.send({ jsonrpc: "2.0", id: this.requestId++, method: "initialize", params: { processId: null, rootUri, workspaceFolders: [{ uri: rootUri, name: this.workspaceRoot.split(/[\\/]/).pop() ?? "workspace" }], capabilities: {} } });

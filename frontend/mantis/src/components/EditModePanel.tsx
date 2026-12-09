@@ -15,6 +15,15 @@ export function EditModePanel() {
   const active = tabs.find((tab) => tab.path === activePath);
 
   useEffect(() => {
+    const receive = (event: Event) => {
+      const code = (event as CustomEvent<{ code?: string }>).detail?.code;
+      if (code) setInput(`Review and apply this proposed code through the approval flow:\n\n${code}`);
+    };
+    window.addEventListener("mantis:edit-request", receive);
+    return () => window.removeEventListener("mantis:edit-request", receive);
+  }, []);
+
+  useEffect(() => {
     if (!proposal || !workspaceId) return;
     let cancelled = false;
     void Promise.all(proposal.changes.map(async (change) => {

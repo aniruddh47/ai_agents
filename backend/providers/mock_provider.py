@@ -12,7 +12,7 @@ class MockProvider(BaseProvider):
     def __init__(
         self,
         response_text: str = "Mock response",
-        scripted_responses: list[dict[str, Any]] | None = None,
+        scripted_responses: list[dict[str, Any] | Exception] | None = None,
     ):
         self.response_text = response_text
         self.scripted_responses = scripted_responses or []
@@ -24,6 +24,8 @@ class MockProvider(BaseProvider):
         if self._script_index < len(self.scripted_responses):
             scripted = self.scripted_responses[self._script_index]
             self._script_index += 1
+            if isinstance(scripted, Exception):
+                raise scripted
             return ProviderResponse(
                 content=str(scripted.get("content", "")),
                 model=request.model_id,

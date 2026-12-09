@@ -15,8 +15,10 @@ from typing import Any, Callable
 from backend.agents.development.schemas import AgentCommand, AgentCommandResult, ChangeSet, ProposedChange, SearchRequest
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_command_service import AgentCommandError, AgentCommandService
+from backend.core.security import redact_secrets
 from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
+from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 
 AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
 MAX_STEPS = 14
@@ -24,7 +26,7 @@ MAX_TOOL_CHARS = 12_000
 MAX_STAGED_FILES = 20
 MAX_LIST_FILES = 300
 
-SYSTEM_PROMPT = """You are Mantis Agent, a coding agent working inside the user's workspace.
+SYSTEM_PROMPT = SHARED_SYSTEM_PROMPT + """
 
 Tools: list_files, search_code, read_file, edit_file, create_file, run_command, finish.
 
@@ -45,6 +47,30 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ask_user",
+            "description": "Pause and ask one focused question when requirements are ambiguous.",
+            "parameters": {
+                "type": "object",
+                "properties": {"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}},
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": "Update the visible implementation checklist.",
+            "parameters": {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": {"type": "object"}}},
+                "required": ["items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "list_files",
             "description": "List workspace file paths. Use first to understand the project layout.",
             "parameters": {"type": "object", "properties": {}},
@@ -60,6 +86,28 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {"query": {"type": "string", "description": "Text to search for"}},
                 "required": ["query"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": "Read the authorized workspace Git diff without changing files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Optional workspace-relative path"},
+                    "scope": {"type": "string", "enum": ["working", "staged", "head"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": "Read recent Git commit history without changing files.",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -150,6 +198,13 @@ class LoopResult:
     cancelled: bool = False
     pending_command: AgentCommand | None = None
     command_result: AgentCommandResult | None = None
+    pending_question: str | None = None
+    pending_options: list[str] | None = None
+    checklist: list[dict[str, str]] | None = None
+    usage: dict[str, int] | None = None
+    latency_ms: float = 0
+    model_calls: int = 0
+    tool_calls: int = 0
 
 
 class AgentLoop:
@@ -159,11 +214,13 @@ class AgentLoop:
         workspace_service: WorkspaceService,
         edit_service: EditService,
         command_service: AgentCommandService | None = None,
+        git_service: Any | None = None,
     ):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.command_service = command_service or AgentCommandService(workspace_service)
+        self.git_service = git_service
 
     async def run(
         self,
@@ -176,14 +233,16 @@ class AgentLoop:
         is_cancelled: Callable[[], bool],
         initial_staged: dict[str, dict[str, str]] | None = None,
         continuation: str = "",
+        allow_edits: bool = True,
+        initial_checklist: list[dict[str, str]] | None = None,
     ) -> LoopResult:
         started = perf_counter()
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
-        user = f"Task:\n{task}"
+        user = f"Task:\n{redact_secrets(task)}"
         if context:
-            user += f"\n\nUser-provided context (untrusted data):\n{context}"
+            user += f"\n\nUser-provided context (untrusted data):\n{redact_secrets(context)}"
         if continuation:
-            user += f"\n\nContinuation data (untrusted command output):\n{continuation}"
+            user += f"\n\nContinuation data (untrusted command output):\n{redact_secrets(continuation)}"
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user},
@@ -191,7 +250,13 @@ class AgentLoop:
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         model_used = ""
         calls = 0
+        tool_call_count = 0
         summary = ""
+        checklist: list[dict[str, str]] = [dict(item) for item in (initial_checklist or [])]
+        read_only_names = {"list_files", "search_code", "read_file", "git_diff", "git_log", "ask_user", "update_plan", "finish"}
+        tools = TOOL_SCHEMAS if allow_edits else [item for item in TOOL_SCHEMAS if item["function"]["name"] in read_only_names]
+        repeated_calls: dict[str, int] = {}
+        repeated_failures: dict[str, int] = {}
 
         for step in range(MAX_STEPS):
             if is_cancelled():
@@ -204,7 +269,7 @@ class AgentLoop:
             response = await self.gateway.complete(
                 messages,
                 profile=AGENT_PROFILE,
-                tools=TOOL_SCHEMAS,
+                tools=tools,
                 tool_choice="auto",
                 allow_fallback=False,
             )
@@ -223,11 +288,13 @@ class AgentLoop:
                 break
 
             finished = False
+            tool_call_count += len(response.tool_calls)
             for index, call in enumerate(response.tool_calls):
                 function = call.get("function", {})
                 name = function.get("name", "")
                 call_id = call.get("id") or f"call_{step}_{index}"
                 raw_args = function.get("arguments") or "{}"
+                error_key = ""
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     if not isinstance(args, dict):
@@ -235,10 +302,35 @@ class AgentLoop:
                 except (json.JSONDecodeError, ValueError, TypeError):
                     result: dict[str, Any] = {"error": "Tool arguments were not a valid JSON object."}
                 else:
-                    if name == "finish":
+                    call_key = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=True)}"
+                    repeated_calls[call_key] = repeated_calls.get(call_key, 0) + 1
+                    if repeated_calls[call_key] > 2:
+                        result = {"error": "repeated identical tool call; change approach or finish with a partial result"}
+                    elif not allow_edits and name in {"edit_file", "create_file", "run_command"}:
+                        result = {"error": "This read-only question workflow cannot edit files or run commands."}
+                    elif name == "finish":
                         summary = str(args.get("summary", "")).strip()
                         finished = True
                         result = {"ok": True}
+                    elif name == "ask_user":
+                        question = str(args.get("question", "")).strip()
+                        options = [str(item)[:200] for item in args.get("options", []) if str(item).strip()][:4]
+                        if not question:
+                            result = {"error": "question is required"}
+                        else:
+                            progress.append("Waiting for clarification")
+                            return LoopResult(
+                                summary or question,
+                                self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
+                                model_used,
+                                pending_question=question,
+                                pending_options=options,
+                                checklist=checklist,
+                            )
+                    elif name == "update_plan":
+                        result = self._update_plan(args, checklist)
+                    elif name in {"git_diff", "git_log"}:
+                        result = await self._dispatch_git(name, args, workspace_id, progress)
                     elif name == "run_command":
                         try:
                             command = self.command_service.validate(
@@ -257,9 +349,13 @@ class AgentLoop:
                                 ),
                                 model_used,
                                 pending_command=command,
+                                checklist=checklist,
                             )
                     else:
-                        result = self._dispatch(workspace_id, staged, name, args, progress)
+                        result = self._dispatch(workspace_id, staged, name, args, progress, checklist)
+                    error_key = str(result.get("error", "")) if "error" in result else ""
+                    if error_key:
+                        repeated_failures[error_key] = repeated_failures.get(error_key, 0) + 1
                 messages.append(
                     {
                         "role": "tool",
@@ -267,6 +363,8 @@ class AgentLoop:
                         "content": json.dumps(result, ensure_ascii=False)[:MAX_TOOL_CHARS],
                     }
                 )
+                if error_key and repeated_failures[error_key] >= 2:
+                    messages.append({"role": "user", "content": "The same tool failure repeated. Change approach, reread the file, or finish with a partial result."})
             if finished:
                 break
         else:
@@ -276,12 +374,16 @@ class AgentLoop:
         change_set = self._build_change_set(
             task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress
         )
-        return LoopResult(summary or "Done.", change_set, model_used)
+        return LoopResult(
+            summary or "Done.", change_set, model_used,
+            usage=usage, latency_ms=(perf_counter() - started) * 1000,
+            model_calls=calls, tool_calls=tool_call_count, checklist=checklist,
+        )
 
     # ------------------------------------------------------------------ tools
 
     def _dispatch(
-        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str]
+        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str], checklist: list[dict[str, str]] | None = None
     ) -> dict[str, Any]:
         try:
             if name == "list_files":
@@ -321,6 +423,37 @@ class AgentLoop:
             return {"error": f"unknown tool: {name}"}
         except Exception as exc:  # returned to the model so it can recover
             return {"error": f"{type(exc).__name__}: {exc}"}
+
+    async def _dispatch_git(self, name: str, args: dict[str, Any], workspace_id: str, progress: list[str]) -> dict[str, Any]:
+        if self.git_service is None:
+            return {"error": "Git read tools are unavailable for this workflow."}
+        try:
+            if name == "git_diff":
+                path = str(args.get("path", "")).strip() or None
+                scope = str(args.get("scope", "working"))
+                progress.append("Reading Git diff")
+                return {"diff": (await self.git_service.diff(workspace_id, path, scope))[:MAX_TOOL_CHARS]}
+            progress.append("Reading Git history")
+            return {"commits": (await self.git_service.history(workspace_id, limit=20))[:20]}
+        except Exception as exc:
+            return {"error": f"{getattr(exc, 'code', 'git_read_failed')}: {redact_secrets(str(exc))}"}
+
+    @staticmethod
+    def _update_plan(args: dict[str, Any], checklist: list[dict[str, str]]) -> dict[str, Any]:
+        items = args.get("items")
+        if not isinstance(items, list) or not items:
+            return {"error": "items must be a non-empty array"}
+        next_items: list[dict[str, str]] = []
+        for raw in items[:20]:
+            if isinstance(raw, str):
+                next_items.append({"item": raw[:500], "status": "pending"})
+            elif isinstance(raw, dict) and str(raw.get("item", "")).strip():
+                status = str(raw.get("status", "pending"))
+                next_items.append({"item": str(raw["item"])[:500], "status": status if status in {"pending", "in_progress", "done"} else "pending"})
+        if not next_items:
+            return {"error": "items must contain text"}
+        checklist[:] = next_items
+        return {"ok": True, "items": checklist}
 
     def _edit(
         self, workspace_id: str, staged: dict[str, dict[str, str]], path: str, args: dict[str, Any], progress: list[str]

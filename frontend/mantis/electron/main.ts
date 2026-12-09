@@ -4,12 +4,13 @@ import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 
-const { app, BrowserWindow, dialog, ipcMain } = electron;
+const { app, BrowserWindow, dialog, ipcMain, shell } = electron;
 
 const currentDirectory = __dirname;
 let mainWindow: electron.BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
 let ownsBackendProcess = false;
+let sessionToken: string | null = null;
 const backendPort = 8001;
 const projectRoot = path.resolve(currentDirectory, "../../..");
 
@@ -35,8 +36,28 @@ function isBackendHealthy(): Promise<boolean> {
   });
 }
 
+function readBackendSessionToken(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(`http://127.0.0.1:${backendPort}/api/v1/session`, { headers: { Origin: `http://127.0.0.1:${backendPort}` }, timeout: 1200 }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => { body += chunk; });
+      response.on("end", () => {
+        try {
+          const token = (JSON.parse(body) as { token?: string }).token;
+          if (response.statusCode !== 200 || !token) reject(new Error("Mantis session token was not provided."));
+          else resolve(token);
+        } catch (error) { reject(error); }
+      });
+    });
+    request.on("error", reject);
+    request.on("timeout", () => { request.destroy(); reject(new Error("Timed out while obtaining the Mantis session token.")); });
+    request.end();
+  });
+}
+
 async function startBackend(): Promise<void> {
-  if (await isBackendHealthy()) return;
+  if (await isBackendHealthy()) { sessionToken = await readBackendSessionToken(); return; }
   backendProcess = spawn(
     pythonExecutable(),
     ["-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", String(backendPort)],
@@ -51,7 +72,7 @@ async function startBackend(): Promise<void> {
   backendProcess.stdout?.on("data", (data: Buffer) => console.log(`[backend] ${data.toString().trimEnd()}`));
   backendProcess.stderr?.on("data", (data: Buffer) => console.error(`[backend] ${data.toString().trimEnd()}`));
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    if (await isBackendHealthy()) return;
+    if (await isBackendHealthy()) { sessionToken = await readBackendSessionToken(); return; }
     if (backendProcess.exitCode !== null) break;
     await wait(250);
   }
@@ -75,7 +96,7 @@ function createWindow(): void {
     height: 950,
     minWidth: 1050,
     minHeight: 650,
-    backgroundColor: "#101412",
+    backgroundColor: "white",
     title: "Mantis",
     webPreferences: {
       preload: path.join(currentDirectory, "preload.js"),
@@ -88,8 +109,19 @@ function createWindow(): void {
   if (process.env.MANTIS_DEV === "1") {
     void mainWindow.loadURL(process.env.MANTIS_DEV_URL ?? "http://127.0.0.1:5173");
   } else {
-    void mainWindow.loadFile(path.join(currentDirectory, "../dist/index.html"));
+    void mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
   }
+  mainWindow.webContents.setWindowOpenHandler(({ url }: { url: string }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    return { action: "deny" };
+  });
+  mainWindow.webContents.on("will-navigate", (event: electron.Event, url: string) => {
+    const allowed = process.env.MANTIS_DEV === "1" ? (process.env.MANTIS_DEV_URL ?? "http://127.0.0.1:5173") : `http://127.0.0.1:${backendPort}/`;
+    if (!url.startsWith(allowed)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    }
+  });
   mainWindow.on("closed", () => { mainWindow = null; });
 }
 
@@ -104,6 +136,10 @@ ipcMain.handle("window:new", async () => {
 });
 
 ipcMain.handle("app:platform", () => process.platform);
+ipcMain.handle("session:token", () => sessionToken);
+ipcMain.on("window:title", (_event, title: unknown) => {
+  if (mainWindow && typeof title === "string") mainWindow.setTitle(title.slice(0, 200));
+});
 
 app.whenReady().then(() => {
   void startBackend().then(() => {

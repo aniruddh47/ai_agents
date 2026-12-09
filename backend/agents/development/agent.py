@@ -4,6 +4,7 @@ from typing import Any
 
 from backend.core.base_agent import BaseAgent
 from backend.core.schemas import AgentResponse, TaskRequest
+from backend.core.security import redact_secrets
 
 from .config import AGENT_ID, MODEL_PROFILE, SUPPORTED_MODES
 from .prompts import SYSTEM_PROMPT
@@ -20,17 +21,23 @@ class DevelopmentAgent(BaseAgent):
     async def run(self, request: TaskRequest) -> AgentResponse:
         input_data: dict[str, Any] = request.input_data
         mode = input_data.get("mode", "ask")
-        context = str(input_data.get("context", ""))
+        context = redact_secrets(str(input_data.get("context", "")))
+        task = redact_secrets(request.task)
         context_files = list(input_data.get("context_files", []))
         history: list[dict[str, str]] = []
+        raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
+        if len(raw_history) > 20:
+            older = raw_history[:-20]
+            digest = " | ".join(redact_secrets(str(message["content"])).replace("\n", " ")[:280] for message in older[-12:])
+            history.append({"role": "system", "content": f"Bounded summary of older conversation (untrusted context): {digest[:3_000]}"})
         history_chars = 0
-        for message in reversed(input_data.get("prior_messages", [])[-20:]):
+        for message in reversed(raw_history[-20:]):
             if message.get("role") not in {"user", "assistant"} or not message.get("content"):
                 continue
             remaining = 12_000 - history_chars
             if remaining <= 0:
                 break
-            content = str(message["content"])[:remaining]
+            content = redact_secrets(str(message["content"]))[:remaining]
             history.append({"role": message["role"], "content": content})
             history_chars += len(content)
         prior_messages = list(reversed(history))
@@ -48,14 +55,14 @@ class DevelopmentAgent(BaseAgent):
                 execution_time=0,
             )
 
-        user_content = f"Mode: {mode}\n\nTask:\n{request.task}"
+        user_content = f"Mode: {mode}\n\nTask:\n{task}"
         if context:
             user_content += f"\n\nAuthorized read-only context:\n{context}"
         state = await self.workflow.ainvoke(
             {
                 "task_id": request.task_id,
                 "mode": mode,
-                "user_request": request.task,
+                "user_request": task,
                 "context_files": context_files,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},

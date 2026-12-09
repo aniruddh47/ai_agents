@@ -3,6 +3,9 @@ from fastapi.testclient import TestClient
 from backend.core.config import Settings
 from backend.main import create_app
 from backend.providers.model_gateway import ModelGateway
+from tests.conftest import authorized_client
+
+TestClient = authorized_client
 
 
 def test_health_models_and_agents_endpoints(mock_gateway):
@@ -24,11 +27,11 @@ def test_model_test_endpoint_uses_mock_provider(mock_gateway):
 def test_model_test_endpoint_is_protected_outside_development(mock_gateway):
     settings = Settings(app_env="production", development_api_token="secret")
     client = TestClient(create_app(settings=settings, gateway=mock_gateway))
-    response = client.post("/api/v1/models/test", json={"prompt": "test"})
-    assert response.status_code == 403
+    response = client.post("/api/v1/models/test", headers={"X-Development-Token": "wrong"}, json={"prompt": "test"})
+    assert response.status_code == 401
     response = client.post(
         "/api/v1/models/test",
-        headers={"X-Development-Token": "secret"},
+        headers={"X-Development-Token": client.app.state.session_token},
         json={"prompt": "test"},
     )
     assert response.status_code == 200
