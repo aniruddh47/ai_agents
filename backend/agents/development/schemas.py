@@ -200,6 +200,7 @@ class EditRequest(BaseModel):
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
+    model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
 
 
 class EditorFileContext(BaseModel):
@@ -287,6 +288,8 @@ class AgentTaskResponse(BaseModel):
     checklist: list[PlanItem] = Field(default_factory=list)
     question: str | None = None
     options: list[str] = Field(default_factory=list)
+    model_profile: str = "general"
+    model_used: str | None = None
 
 
 class GitFileStatus(BaseModel):
@@ -350,6 +353,7 @@ class DevelopmentChatRequest(BaseModel):
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
+    model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
 
 
 class DevelopmentCapabilities(BaseModel):

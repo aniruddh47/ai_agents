@@ -1,5 +1,6 @@
 {
   "name": "mantis",
+  "productName": "AI Agent",
   "version": "0.1.0",
   "private": true,
   "description": "Mantis AI-powered development IDE",

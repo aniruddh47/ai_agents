@@ -14,7 +14,12 @@ test("captures the redesigned welcome, assistant, editor, git, and command surfa
     await page.screenshot({ path: path.join(screenshots, "welcome.png") });
 
     await expect(page.locator(".assistant-panel")).toBeVisible();
+    await expect(page.locator(".mode-tabs")).toHaveCount(0);
     await page.screenshot({ path: path.join(screenshots, "assistant.png") });
+    await page.getByTitle("Conversation history").click();
+    await expect(page.locator(".history-popover")).toBeVisible();
+    await page.screenshot({ path: path.join(screenshots, "history.png") });
+    await page.getByTitle("Conversation history").click();
 
     page.on("dialog", async (dialog) => {
       if (dialog.type() === "prompt") await dialog.accept(projectRoot);
@@ -22,10 +27,12 @@ test("captures the redesigned welcome, assistant, editor, git, and command surfa
     });
     await page.getByRole("button", { name: "File", exact: true }).click();
     await page.getByText("Open Folder...", { exact: true }).click();
-    await expect(page.locator(".workspace-title")).toHaveText(path.basename(projectRoot));
+    await expect(page.locator(".workspace-title")).toContainText(path.basename(projectRoot));
     await page.getByRole("button", { name: "main.py", exact: true }).click();
     await expect(page.locator(".monaco-editor")).toBeVisible();
     await page.screenshot({ path: path.join(screenshots, "editor.png") });
+    await expect(page.locator(".bottom-tabs")).toBeVisible();
+    await page.screenshot({ path: path.join(screenshots, "bottom-panel.png") });
 
     await page.locator('button[title="Source control"]').click();
     await expect(page.locator(".git-panel")).toBeVisible();
@@ -35,6 +42,22 @@ test("captures the redesigned welcome, assistant, editor, git, and command surfa
     await expect(page.locator(".command-palette")).toBeVisible();
     await page.screenshot({ path: path.join(screenshots, "command-palette.png") });
   } finally {
-    fs.rmSync(projectRoot, { recursive: true, force: true });
+    try {
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: "File", exact: true }).click();
+      await page.getByText("Close Folder", { exact: true }).click();
+      await page.waitForTimeout(250);
+    } catch {
+      // The browser may already be closing after an assertion failure.
+    }
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (attempt === 9) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 });

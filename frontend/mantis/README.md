@@ -1,6 +1,6 @@
-# Mantis
+# AI Agent
 
-Mantis is the desktop development workspace for the AI Agent project. M4 adds approval-based GPT-OSS code editing, real Monaco diffs, hash-aware checkpoints, conflict detection, undo and local conversation persistence while retaining the secure Ask/Plan foundation.
+AI Agent is the desktop development workspace for the AI Agent project. M4 adds approval-based GPT-OSS code editing, real Monaco diffs, hash-aware checkpoints, conflict detection, undo and local conversation persistence while retaining the secure Ask/Plan foundation.
 
 ## Prerequisites
 
@@ -8,7 +8,7 @@ Mantis is the desktop development workspace for the AI Agent project. M4 adds ap
 - Node.js 20+ and npm.
 - A local `.env` containing the approved Groq key when live assistant calls are required.
 
-## Run Mantis
+## Run AI Agent
 
 For the browser application, run one command from the repository root:
 
@@ -41,7 +41,7 @@ cd D:\ai_agents\frontend\mantis
 npm.cmd run desktop
 ```
 
-The desktop shell owns the backend process it starts and cleans it up when the last Mantis window closes. It uses the native Windows folder picker through the preload bridge. The production renderer always calls `http://127.0.0.1:8001`; it does not depend on a separately running Vite server.
+The desktop shell owns the backend process it starts and cleans it up when the last AI Agent window closes. It uses the native Windows folder picker through the preload bridge. The production renderer always calls `http://127.0.0.1:8001`; it does not depend on a separately running Vite server.
 
 For renderer-only development, use port `5173` and keep FastAPI on `8001`:
 

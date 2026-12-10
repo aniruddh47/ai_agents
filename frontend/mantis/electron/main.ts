@@ -45,13 +45,13 @@ function readBackendSessionToken(): Promise<string> {
       response.on("end", () => {
         try {
           const token = (JSON.parse(body) as { token?: string }).token;
-          if (response.statusCode !== 200 || !token) reject(new Error("Mantis session token was not provided."));
+          if (response.statusCode !== 200 || !token) reject(new Error(`${app.getName()} session token was not provided.`));
           else resolve(token);
         } catch (error) { reject(error); }
       });
     });
     request.on("error", reject);
-    request.on("timeout", () => { request.destroy(); reject(new Error("Timed out while obtaining the Mantis session token.")); });
+    request.on("timeout", () => { request.destroy(); reject(new Error(`Timed out while obtaining the ${app.getName()} session token.`)); });
     request.end();
   });
 }
@@ -97,7 +97,7 @@ function createWindow(): void {
     minWidth: 1050,
     minHeight: 650,
     backgroundColor: "white",
-    title: "Mantis",
+    title: app.getName(),
     webPreferences: {
       preload: path.join(currentDirectory, "preload.js"),
       contextIsolation: true,
@@ -148,8 +148,8 @@ app.whenReady().then(() => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   }).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "Mantis could not start the backend.";
-    dialog.showErrorBox("Mantis startup failed", message);
+    const message = error instanceof Error ? error.message : `${app.getName()} could not start the backend.`;
+    dialog.showErrorBox(`${app.getName()} startup failed`, message);
     stopBackend();
     app.quit();
   });

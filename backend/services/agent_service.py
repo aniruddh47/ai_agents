@@ -12,6 +12,7 @@ from typing import Any
 
 from backend.agents.development.router import IntentDecision, IntentRouter
 from backend.agents.development.schemas import AgentCommand, AgentTaskResponse
+from backend.agents.development.config import MODEL_PROFILE
 from backend.core.exceptions import FrameworkError
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop
@@ -34,7 +35,7 @@ class AgentService:
         self.cancelled: set[str] = set()
         self._background: set[asyncio.Task] = set()
 
-    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None) -> AgentTaskResponse:
+    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)
         if existing and existing.get("status") == "running":
             return self._response(task_id)
@@ -47,17 +48,21 @@ class AgentService:
             "progress": ["Understanding request", "Validating workspace"],
             "status": "running",
             "plan": "",
+            "model_profile": model_profile,
         }
         self.tasks[task_id] = state
         self.cancelled.discard(task_id)
 
+        selector = getattr(self.gateway, "select_profile", None)
+        if callable(selector):
+            selector(model_profile)
         try:
             self.workspace_service.root_for(workspace_id)
         except FrameworkError as exc:
             state.update(status="failed", error=str(exc))
             return self._response(task_id)
 
-        decision = decision or await self.router.classify(task, use_model=False)
+        decision = decision or await self.router.classify(task, use_model=False, profile=model_profile)
         state["intent"] = decision.intent
         if decision.intent == "chat":
             state.update(status="completed", plan="Sure — I’m ready to help with your code.")
@@ -95,6 +100,7 @@ class AgentService:
                 is_cancelled=lambda: task_id in self.cancelled,
                 allow_edits=state.get("intent") != "question",
                 initial_checklist=state.get("checklist", []),
+                profile=state.get("model_profile", MODEL_PROFILE),
             )
         except Exception as exc:
             if task_id not in self.cancelled:
@@ -151,6 +157,7 @@ class AgentService:
                 progress=state["progress"], is_cancelled=lambda: task_id in self.cancelled,
                 initial_staged=staged, continuation=f"User clarification (untrusted data): {answer}",
                 allow_edits=state.get("intent") != "question", initial_checklist=state.get("checklist", []),
+                profile=state.get("model_profile", MODEL_PROFILE),
             )
         except Exception as exc:
             state.update(status="failed", error=f"{getattr(exc, 'code', 'agent_failed')}: {exc}")
@@ -164,6 +171,7 @@ class AgentService:
         if task_id in self.cancelled:
             return  # cancel() already set the final state
         state["plan"] = result.summary
+        state["model_used"] = result.model_used
         if result.checklist is not None:
             state["checklist"] = result.checklist
         if result.pending_question:
@@ -237,6 +245,7 @@ class AgentService:
                 continuation=continuation,
                 allow_edits=state.get("intent") != "question",
                 initial_checklist=state.get("checklist", []),
+                profile=state.get("model_profile", MODEL_PROFILE),
             )
         except Exception as exc:
             state["status"] = "failed"
@@ -270,4 +279,6 @@ class AgentService:
             checklist=list(state.get("checklist", [])),
             question=state.get("question"),
             options=list(state.get("options", [])),
+            model_profile=state.get("model_profile", MODEL_PROFILE),
+            model_used=state.get("model_used") or (state.get("change_set").model_used if state.get("change_set") else None),
         )

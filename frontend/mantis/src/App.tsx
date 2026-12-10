@@ -1,31 +1,30 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import Editor, { loader } from "@monaco-editor/react";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import "@xterm/xterm/css/xterm.css";
+import Editor, { loader, type OnMount } from "@monaco-editor/react";
+import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
+import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
+import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
+import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
+import TsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
 import {
-  Bot, ChevronDown, ChevronRight, FileCode2, FileText, Files, Folder,
+  Bot, ChevronDown, ChevronRight, Ellipsis, FileCode2, FileText, Files, Folder,
   FilePlus2, FolderOpen, FolderPlus, GitBranch, MessageSquare, PanelRight, Play, RefreshCw,
-  Save, Search, Send, Settings, ShieldCheck, SquareTerminal, X, Columns2, Rows2, Pin, RotateCcw, CircleAlert,
-  Wrench,
+  PanelBottom, PanelLeft, Save, Search, Send, Settings, ShieldCheck, SquareTerminal, X, Columns2, Rows2, Pin, RotateCcw, CircleAlert,
+  UserCircle,
 } from "lucide-react";
 import { api, checkModelHealth, getCachedSessionToken, websocketProtocols } from "./services/api";
 import { useMantisStore, type OpenTab } from "./stores/useMantisStore";
-import { EditModePanel } from "./components/EditModePanel";
-import { AgentModePanel } from "./components/AgentModePanel";
-import { MarkdownMessage } from "./components/MarkdownMessage";
+import { UnifiedAssistantPanel } from "./components/UnifiedAssistantPanel";
 import { TerminalTabsPanel } from "./components/TerminalTabsPanel";
 import { GitPanel } from "./components/GitPanel";
 import { ProductivityPanel } from "./components/ProductivityPanel";
-import type { ChatMessage, EditorProblem, GitStatus, MantisMode, SearchResult, View, WorkspaceFile } from "./types/models";
+import type { EditorProblem, GitStatus, SearchResult, View, WorkspaceFile } from "./types/models";
 import { fileLanguage } from "./utils/fileLanguage";
 import { rankFuzzy } from "./utils/fuzzy";
 import { findKeybinding, type Keybinding } from "./utils/keybindings";
-import { assistantIntentLabel } from "./utils/assistantIntent";
 import { registerMantisMonacoTheme } from "./theme/monaco";
-import { mantisTerminalTheme } from "./theme/xterm";
 import { getActiveEditor, setActiveEditor } from "./utils/editorManager";
 import { LspClient, diagnosticsToMarkers } from "./services/lsp";
+import { AGENT_NAME, APP_NAME } from "./brand";
 
 loader.config({
   paths: {
@@ -33,13 +32,23 @@ loader.config({
   },
 });
 
+window.MonacoEnvironment = {
+  getWorker(_: unknown, label: string) {
+    if (label === "json") return new JsonWorker();
+    if (label === "css" || label === "scss" || label === "less") return new CssWorker();
+    if (label === "html" || label === "handlebars" || label === "razor") return new HtmlWorker();
+    if (label === "typescript" || label === "javascript") return new TsWorker();
+    return new EditorWorker();
+  },
+};
+
 void import("monaco-editor").then((monaco) => {
   monaco.languages.typescript.javascriptDefaults.setCompilerOptions({ allowNonTsExtensions: true, jsx: monaco.languages.typescript.JsxEmit.ReactJSX, module: monaco.languages.typescript.ModuleKind.ESNext, target: monaco.languages.typescript.ScriptTarget.ES2020 });
   monaco.languages.typescript.typescriptDefaults.setCompilerOptions({ allowNonTsExtensions: true, jsx: monaco.languages.typescript.JsxEmit.ReactJSX, module: monaco.languages.typescript.ModuleKind.ESNext, target: monaco.languages.typescript.ScriptTarget.ES2020 });
 });
 
 function MantisMark({ compact = false }: { compact?: boolean }) {
-  return <div className={compact ? "mantis-mark compact" : "mantis-mark"} aria-label="Mantis"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4c-4.2 0-7.5 2.8-7.5 6.5 0 2.2 1.1 3.9 2.8 5.1-2.2.5-4.1 1.8-5.6 3.6l2.1 1.7c1.5-1.7 3.3-2.5 5.4-2.6v5.5h2v-5.5h1.6v5.5h2v-5.5c2.1.1 3.9.9 5.4 2.6l2.1-1.7c-1.5-1.8-3.4-3.1-5.6-3.6 1.7-1.2 2.8-2.9 2.8-5.1C23.5 6.8 20.2 4 16 4Zm-4.4 6.2c.8-1.6 2.4-2.4 4.4-2.4s3.6.8 4.4 2.4c-.8 1-2.3 1.7-4.4 1.7s-3.6-.7-4.4-1.7Z" /></svg>{!compact && <span>Mantis</span>}</div>;
+  return <div className={compact ? "mantis-mark compact" : "mantis-mark"} aria-label={APP_NAME}><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4c-4.2 0-7.5 2.8-7.5 6.5 0 2.2 1.1 3.9 2.8 5.1-2.2.5-4.1 1.8-5.6 3.6l2.1 1.7c1.5-1.7 3.3-2.5 5.4-2.6v5.5h2v-5.5h1.6v5.5h2v-5.5c2.1.1 3.9.9 5.4 2.6l2.1-1.7c-1.5-1.8-3.4-3.1-5.6-3.6 1.7-1.2 2.8-2.9 2.8-5.1C23.5 6.8 20.2 4 16 4Zm-4.4 6.2c.8-1.6 2.4-2.4 4.4-2.4s3.6.8 4.4 2.4c-.8 1-2.3 1.7-4.4 1.7s-3.6-.7-4.4-1.7Z" /></svg>{!compact && <span>{APP_NAME}</span>}</div>;
 }
 
 function FileMenu({ onOpenWorkspace, onNewFile, onNewTextFile, onNewWindow = () => undefined, onOpenRecent = () => undefined, recentWorkspaces = [], onCloseWorkspace, canClose }: { onOpenWorkspace: () => void; onNewFile: () => void; onNewTextFile: () => void; onNewWindow?: () => void; onOpenRecent?: (path: string) => void; recentWorkspaces?: string[]; onCloseWorkspace: () => void; canClose: boolean }) {
@@ -51,7 +60,7 @@ function FileMenu({ onOpenWorkspace, onNewFile, onNewTextFile, onNewWindow = () 
     return () => document.removeEventListener("mousedown", close);
   }, []);
   const action = (handler: () => void) => { setOpen(false); handler(); };
-  return <div className="file-menu" ref={menuRef}>
+  return <div className="title-menus"><div className="file-menu" ref={menuRef}>
     <button className="file-menu-trigger" onClick={() => setOpen((value) => !value)} aria-expanded={open}>File</button>
     {open && <div className="file-menu-popover" role="menu">
       <button className="file-menu-item" onClick={() => action(onNewTextFile)}><FileText size={15} /><span>New Text File</span><kbd>Ctrl+N</kbd></button>
@@ -64,12 +73,23 @@ function FileMenu({ onOpenWorkspace, onNewFile, onNewTextFile, onNewWindow = () 
       <div className="file-menu-divider" />
       <button className="file-menu-item" onClick={() => action(onCloseWorkspace)} disabled={!canClose}><X size={15} /><span>Close Folder</span></button>
     </div>}
-  </div>;
+  </div><HeaderMenu label="Edit" items={[{ label: "Undo", shortcut: "Ctrl+Z" }, { label: "Redo", shortcut: "Ctrl+Y" }, { label: "Find", shortcut: "Ctrl+F" }]} /><HeaderMenu label="View" items={[{ label: "Command Palette", shortcut: "Ctrl+Shift+P", action: () => window.dispatchEvent(new Event("mantis:open-command-palette")) }, { label: "Toggle Sidebar", shortcut: "Ctrl+B", action: () => window.dispatchEvent(new Event("mantis:toggle-sidebar")) }, { label: "Toggle Chat", shortcut: "Ctrl+Alt+B", action: () => window.dispatchEvent(new Event("mantis:toggle-assistant")) }]} /></div>;
 }
 
-function ActivityBar({ view, setView, assistantOpen, setAssistantOpen }: { view: View; setView: (view: View) => void; assistantOpen: boolean; setAssistantOpen: (open: boolean) => void }) {
-  const button = (label: string, icon: ReactNode, active: boolean, action: () => void, disabled = false) => <button className={`activity-button ${active ? "active" : ""}`} onClick={action} title={disabled ? `${label} — upcoming` : label} disabled={disabled}>{icon}</button>;
-  return <aside className="activity-bar"><MantisMark compact /><div className="activity-group">{button("Explorer", <Files size={19} />, view === "explorer", () => setView("explorer"))}{button("Search", <Search size={19} />, view === "search", () => setView("search"))}{button("Source control", <GitBranch size={19} />, view === "source-control", () => setView("source-control"))}{button("Problems", <CircleAlert size={19} />, view === "problems", () => setView("problems"))}{button("Productivity", <Wrench size={19} />, view === "productivity", () => setView("productivity"))}{button("Run and debug", <Play size={19} />, false, () => undefined, true)}{button("Edit mode", <FileCode2 size={19} />, false, () => useMantisStore.getState().setMode("edit"))}{button("Agent mode", <Bot size={19} />, false, () => { useMantisStore.getState().setMode("agent"); setAssistantOpen(true); })}{button("AI assistant", <MessageSquare size={19} />, assistantOpen, () => setAssistantOpen(!assistantOpen))}</div><div className="activity-bottom">{button("Settings", <Settings size={18} />, view === "settings", () => setView("settings"))}</div></aside>;
+function HeaderMenu({ label, items }: { label: string; items: Array<{ label: string; shortcut?: string; action?: () => void; disabled?: boolean }> }) {
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const close = (event: MouseEvent) => { if (menuRef.current && !menuRef.current.contains(event.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, []);
+  return <div className="file-menu" ref={menuRef}><button className="file-menu-trigger" onClick={() => setOpen((value) => !value)} aria-expanded={open}>{label}</button>{open && <div className="file-menu-popover" role="menu">{items.map((item) => <button className="file-menu-item" key={item.label} disabled={item.disabled} onClick={() => { setOpen(false); item.action?.(); }}><span /><span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}</button>)}</div>}</div>;
+}
+
+function ActivityBar({ view, setView, onMore = () => window.dispatchEvent(new Event("mantis:open-command-palette")), onSettings = () => setView("settings") }: { view: View; setView: (view: View) => void; onMore?: () => void; onSettings?: () => void; assistantOpen?: boolean; setAssistantOpen?: (open: boolean) => void }) {
+  const button = (label: string, icon: ReactNode, active: boolean, action: () => void, disabled = false) => <button className={`activity-button ${active ? "active" : ""}`} onClick={action} title={disabled ? `${label} — unavailable` : label} disabled={disabled}>{icon}</button>;
+  return <aside className="activity-bar"><MantisMark compact /><div className="activity-group">{button("Explorer", <Files size={16} />, view === "explorer", () => setView("explorer"))}{button("Search", <Search size={16} />, view === "search", () => setView("search"))}{button("Source control", <GitBranch size={16} />, view === "source-control", () => setView("source-control"))}{button("Run and debug — unavailable", <Play size={16} />, false, () => undefined, true)}{button("Problems", <CircleAlert size={16} />, view === "problems", () => setView("problems"))}{button("More views", <Ellipsis size={16} />, false, onMore)}</div><div className="activity-bottom">{button("Settings", <Settings size={16} />, view === "settings", onSettings)}{button("Account", <UserCircle size={16} />, false, () => undefined, true)}</div></aside>;
 }
 
 function FileIcon({ path }: { path: string }) {
@@ -137,7 +157,8 @@ function ExplorerPanel({ onOpen, onWorkspace, onNewFile, onRename, onDelete }: {
     if (node.kind === "directory") return <div key={node.path}><button className="tree-row folder-row" style={{ paddingLeft: 10 + depth * 16 }} onClick={() => setExpanded((state) => ({ ...state, [node.path]: !isExpanded }))} onContextMenu={(event) => { event.preventDefault(); void managePath(node); }}><span>{isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span><Folder size={15} className="folder-icon" /><span>{node.name}</span></button>{isExpanded && node.children.map((child) => renderNode(child, depth + 1))}</div>;
     return <button key={node.path} className={`tree-row file-row ${node.path === activePath ? "active" : ""}`} style={{ paddingLeft: 26 + depth * 16 }} onClick={() => onOpen(node.path)} onContextMenu={(event) => { event.preventDefault(); void managePath(node); }} title={node.path}><FileIcon path={node.path} /><span>{node.name}</span></button>;
   };
-  return <section className="side-panel explorer-panel"><div className="panel-heading"><span>Explorer</span><div className="panel-actions"><button onClick={onWorkspace} title="Open workspace"><FolderOpen size={15} /></button><button onClick={onNewFile} disabled={!workspaceId} title="New file"><FilePlus2 size={14} /></button><button onClick={() => void createFolder()} disabled={!workspaceId} title="New folder"><FolderPlus size={14} /></button><button onClick={() => void refresh()} disabled={!workspaceId} title="Refresh files"><RefreshCw size={14} /></button></div></div><button className="workspace-picker" onClick={onWorkspace}><FolderOpen size={15} /><span>{workspaceName ?? "Open a project folder"}</span><ChevronDown size={14} /></button>{!workspaceId ? <div className="empty-panel"><Folder size={24} /><span>Choose a local folder to begin.</span></div> : <div className="file-tree">{tree.map((node) => renderNode(node, 0))}</div>}</section>;
+  const recent = (() => { try { return JSON.parse(localStorage.getItem("mantis-recent-workspaces") ?? "[]") as string[]; } catch { return []; } })();
+  return <section className="side-panel explorer-panel"><div className="panel-heading"><span>Explorer</span>{workspaceId && <div className="panel-actions"><button onClick={onNewFile} title="New file"><FilePlus2 size={15} /></button><button onClick={() => void createFolder()} title="New folder"><FolderPlus size={15} /></button><button onClick={() => void refresh()} title="Refresh explorer"><RefreshCw size={15} /></button></div>}</div>{!workspaceId ? <div className="empty-panel"><Folder size={24} /><span>Open a folder to begin.</span><button className="primary-action" onClick={onWorkspace}>Open Folder</button>{recent.length > 0 && <div className="recent-list"><strong>Recent</strong>{recent.slice(0, 5).map((path) => <button key={path} onClick={() => onWorkspace()} title={path}>{path.split("\\").pop() || path}</button>)}</div>}</div> : <><button className="workspace-picker" onClick={onWorkspace}><FolderOpen size={15} /><span>{workspaceName}</span></button><div className="file-tree">{tree.map((node) => renderNode(node, 0))}</div></>}</section>;
 }
 
 function QuickOpen({ onOpen, onClose }: { onOpen: (path: string) => void; onClose: () => void }) {
@@ -199,7 +220,28 @@ function ProblemsPanel({ onOpen }: { onOpen: (path: string) => void }) {
   return <section className="side-panel problems-panel"><div className="panel-heading"><span>Problems</span><span>{problems.length}</span></div>{problems.length === 0 ? <div className="empty-panel"><CircleAlert size={24} /><span>No problems detected.</span></div> : <div className="problem-list">{problems.map((problem, index) => <button className="problem-row" key={`${problem.path}:${problem.line}:${problem.column}:${index}`} onClick={() => onOpen(problem.path)}><span className={`problem-severity severity-${problem.severity}`}>{label(problem.severity)}</span><strong>{problem.message}</strong><small>{problem.path}:{problem.line}:{problem.column}{problem.source ? ` · ${problem.source}` : ""}</small></button>)}</div>}</section>;
 }
 
-function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop = () => undefined, onCloseTab = (path) => useMantisStore.getState().closeTab(path), isRunning }: { onSave: () => Promise<void>; onSaveAll?: () => Promise<void>; onRun: () => void | Promise<void>; onStop?: () => void; onCloseTab?: (path: string) => void; isRunning: boolean }) {
+function ManagedEditor({ tab, options, onChange, onSelection }: { tab: OpenTab; options: Record<string, unknown>; onChange: (value: string) => void; onSelection: (value: string) => void }) {
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const selectionRef = useRef<{ dispose: () => void } | null>(null);
+  useEffect(() => () => {
+    selectionRef.current?.dispose();
+    selectionRef.current = null;
+    if (getActiveEditor() === editorRef.current) setActiveEditor(null);
+    editorRef.current = null;
+  }, []);
+  const mount: OnMount = (editor) => {
+    editorRef.current = editor;
+    setActiveEditor(editor);
+    selectionRef.current?.dispose();
+    selectionRef.current = editor.onDidChangeCursorSelection((event) => {
+      const model = editor.getModel();
+      onSelection(model ? model.getValueInRange(event.selection) : "");
+    });
+  };
+  return <Editor key={tab.path} height="100%" theme="mantis-white" beforeMount={registerMantisMonacoTheme} path={tab.path} language={tab.language} value={tab.content} onChange={(value) => onChange(value ?? "")} onMount={mount} options={options} />;
+}
+
+function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop = () => undefined, onCloseTab = (path) => useMantisStore.getState().closeTab(path), isRunning, onOpenWorkspace = () => window.dispatchEvent(new Event("mantis:open-folder")), recentWorkspaces = [] }: { onSave: () => Promise<void>; onSaveAll?: () => Promise<void>; onRun: () => void | Promise<void>; onStop?: () => void; onCloseTab?: (path: string) => void; isRunning: boolean; onOpenWorkspace?: () => void; recentWorkspaces?: string[] }) {
   const { tabs, activePath, secondaryActivePath, splitDirection, updateTab, setSelection, setSecondaryActivePath, setSplitDirection, editorFontSize, editorFontFamily, tabSize, insertSpaces, minimap, wordWrap, renderWhitespace, bracketPairColorization, indentGuides, stickyScroll } = useMantisStore();
   const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number } | null>(null);
   const [lspStatus, setLspStatus] = useState("");
@@ -215,10 +257,10 @@ function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop =
   const activeLanguage = active?.language ?? "";
   const renderPane = (path: string | null) => {
     const tab = tabs.find((item) => item.path === path);
-    if (!tab) return <Welcome />;
+    if (!tab) return <Welcome onOpenWorkspace={onOpenWorkspace} recentWorkspaces={recentWorkspaces} />;
     if (tab.kind === "image" && tab.previewUrl) return <div className="file-preview image-preview"><img src={tab.previewUrl} alt={tab.path} /></div>;
     if (tab.kind === "binary") return <div className="file-preview binary-preview"><FileText size={30} /><strong>{tab.path}</strong><p>{tab.previewMessage ?? "This binary file cannot be rendered in the editor."}</p></div>;
-    return <Editor height="100%" theme="mantis-seashell" beforeMount={registerMantisMonacoTheme} path={tab.path} language={tab.language} value={tab.content} onChange={(value) => updateTab(tab.path, value ?? "")} onMount={(editor) => { setActiveEditor(editor); editor.onDidChangeCursorSelection((event) => { const model = editor.getModel(); setSelection(model ? model.getValueInRange(event.selection) : ""); }); }} options={{ ...editorOptions, scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8, useShadows: false, verticalHasArrows: false, horizontalHasArrows: false } }} />;
+    return <ManagedEditor tab={tab} onChange={(value) => updateTab(tab.path, value)} onSelection={setSelection} options={{ ...editorOptions, scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8, useShadows: false, verticalHasArrows: false, horizontalHasArrows: false } }} />;
   };
   useEffect(() => {
     lspRef.current?.close();
@@ -245,7 +287,9 @@ function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop =
   return <section className="editor-area" onClick={() => setContextMenu(null)}><div className="tabs-bar">{tabs.map((tab) => <div key={tab.path} className={`editor-tab ${tab.path === activePath ? "active" : ""} ${tab.pinned ? "pinned" : ""}`} draggable={!tab.pinned} onDragStart={() => { dragPath.current = tab.path; }} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (dragPath.current) useMantisStore.getState().reorderTabs(dragPath.current, tab.path); dragPath.current = null; }} onContextMenu={(event) => { event.preventDefault(); setContextMenu({ path: tab.path, x: event.clientX, y: event.clientY }); }}><button title={tab.path} onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); onCloseTab(tab.path); } }} onClick={() => useMantisStore.getState().focusTab(tab.path)}>{tab.pinned && <Pin size={10} />}{tabLabel(tab.path)}{tab.dirty ? <span className="dirty-dot" /> : null}</button><button className="tab-close" onClick={() => onCloseTab(tab.path)} aria-label={`Close ${tab.path}`}><X size={13} /></button></div>)}<div className="tabs-spacer" /><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "vertical" ? null : "vertical"); }} title="Split editor vertically"><Columns2 size={14} /></button><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "horizontal" ? null : "horizontal"); }} title="Split editor horizontally"><Rows2 size={14} /></button><button className="run-button" onClick={() => void (isRunning ? onStop() : onRun())} disabled={!active || ![".py", ".js", ".mjs", ".cjs"].some((suffix) => active.path.toLowerCase().endsWith(suffix))} title="Run Python or JavaScript files only"><Play size={15} />{isRunning ? "Stop" : "Run"}</button><button className="save-button" onClick={() => void onSave()} disabled={!active?.dirty || active.kind === "image" || active.kind === "binary"} title="Save file"><Save size={15} /></button><button className="editor-tool" onClick={() => void onSaveAll()} title="Save all (Ctrl+K S)"><Save size={14} /></button></div><div className={`editor-groups ${splitDirection ? `split-${splitDirection}` : ""}`}><div className="editor-group">{renderPane(activePath)}</div>{splitDirection && <div className="editor-group secondary-editor">{renderPane(secondaryActivePath)}</div>}</div>{lspStatus && <div className="lsp-status" role="status">{lspStatus}</div>}{contextMenu && <div className="tab-context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onClick={(event) => event.stopPropagation()}><button onClick={() => { useMantisStore.getState().togglePinned(contextMenu.path); setContextMenu(null); }}>{tabs.find((tab) => tab.path === contextMenu.path)?.pinned ? "Unpin tab" : "Pin tab"}</button><button onClick={() => { useMantisStore.getState().closeOthers(contextMenu.path); setContextMenu(null); }}>Close others</button><button onClick={() => { useMantisStore.getState().closeToRight(contextMenu.path); setContextMenu(null); }}>Close to the right</button><button onClick={() => { useMantisStore.getState().closeAll(); setContextMenu(null); }}>Close all</button></div>}</section>;
 }
 
-function Welcome() { return <div className="welcome"><MantisMark /><h1>Build with clarity.</h1><p>Open a project folder to start editing, searching, and asking Mantis about your code.</p><div className="welcome-grid"><div><ShieldCheck size={17} /><span>Workspace-scoped context</span></div><div><Bot size={17} /><span>GPT-OSS 20B assistant</span></div><div><SquareTerminal size={17} /><span>Controlled tools</span></div></div></div>; }
+function Welcome({ onOpenWorkspace, recentWorkspaces }: { onOpenWorkspace: () => void; recentWorkspaces: string[] }) {
+  return <div className="welcome"><p>Open a folder to start editing your project.</p><div className="welcome-actions"><button className="primary" onClick={onOpenWorkspace}>Open Folder</button></div><div className="welcome-shortcuts"><span><span>Quick Open</span><kbd>Ctrl+P</kbd></span><span><span>Command Palette</span><kbd>Ctrl+Shift+P</kbd></span><span><span>Toggle chat</span><kbd>Ctrl+Alt+B</kbd></span>{recentWorkspaces[0] && <span><span>Recent folder</span><span title={recentWorkspaces[0]}>{recentWorkspaces[0].split("\\").pop()}</span></span>}</div></div>;
+}
 
 function ConversationControls() {
   const { workspaceId, conversationId, setConversation, setMessages } = useMantisStore();
@@ -259,121 +303,14 @@ function ConversationControls() {
   return <div className="conversation-controls"><select value={conversationId ?? ""} onChange={(event) => void select(event.target.value)} aria-label="Conversation history"><option value="">Conversation history</option>{items.map((item) => <option key={item.conversation_id} value={item.conversation_id}>{item.title}</option>)}</select><button onClick={() => void create()} title="New conversation"><FilePlus2 size={13} /></button><button onClick={() => void rename()} disabled={!conversationId} title="Rename conversation">Rename</button><button onClick={() => void remove()} disabled={!conversationId} title="Delete conversation">Delete</button></div>;
 }
 
-function LegacyAssistantPanel() {
-  const { mode, setMode, messages, addMessage, clearMessages, workspaceId, activePath, tabs } = useMantisStore();
-  const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const active = tabs.find((tab) => tab.path === activePath);
-  const send = async () => {
-    if (!input.trim() || busy) return;
-    const task = input.trim();
-    setInput("");
-    setBusy(true);
-    const taskId = crypto.randomUUID();
-    const priorMessages = messages.slice(-40).map((message) => ({ role: message.role, content: message.content }));
-    const userMessage = { id: taskId, role: "user" as const, content: task };
-    try {
-      await addMessage(userMessage);
-      const result = await api.chat({ task_id: taskId, task, mode: mode as "ask" | "plan", workspace_id: workspaceId ?? undefined, current_file: active?.path, context_refs: active ? [`@file:${active.path}`] : [], prior_messages: priorMessages });
-      await addMessage({ id: result.task_id, role: "assistant", content: result.answer, contextFiles: result.context_files, model: result.model_used, latencyMs: result.latency_ms, intent: result.metadata?.intent as ChatMessage["intent"] });
-    } catch (reason) {
-      await addMessage({ id: crypto.randomUUID(), role: "assistant", content: reason instanceof Error ? `Request failed: ${reason.message}` : "Request failed." });
-    } finally { setBusy(false); }
-  };
-  if (mode === "edit") return <EditModePanel />;
-  if (mode === "agent") return <AgentModePanel />;
-  return <aside className="assistant-panel"><div className="assistant-header"><div><span className="eyebrow">MANTIS ASSISTANT</span><strong>Development Agent A06</strong></div><div><ConversationControls /><button onClick={clearMessages} disabled={!messages.length} title="Clear conversation"><RefreshCw size={14} /></button></div></div><div className="mode-tabs">{(["ask", "plan", "edit", "agent"] as MantisMode[]).map((item) => <button key={item} className={mode === item ? "active" : ""} onClick={() => setMode(item)}>{item}</button>)}</div><div className="chat-history">{messages.length === 0 ? <div className="assistant-empty"><Bot size={26} /><p>Ask about the active file or plan your next change.</p><span>Read-only context is shown before each request.</span></div> : messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}><div className="message-label">{message.role === "user" ? "You" : "Mantis"}{message.intent && <small className="intent-label">{assistantIntentLabel(message.intent)}</small>}</div><div className="message-content">{message.content}</div>{message.contextFiles?.length ? <div className="context-chips">{message.contextFiles.map((file) => <span key={file}>@{file}</span>)}</div> : null}{message.model && <div className="message-meta">{message.model} · {Math.round(message.latencyMs ?? 0)} ms</div>}</article>)}</div><div className="chat-composer"><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) void send(); }} placeholder={mode === "plan" ? "Describe the feature to plan..." : "Ask about your code..."} disabled={busy} /><div className="composer-footer"><span>{busy ? "Thinking…" : "Ctrl + Enter to send"}</span><button onClick={() => void send()} disabled={!input.trim() || busy} title="Send"><Send size={16} /></button></div></div><div className="assistant-status"><span className="status-dot online" />GPT-OSS 20B · Groq · {mode === "plan" ? "Plan" : "Ask"} mode</div></aside>;
-}
-
 function AssistantPanel() {
-  const { mode, setMode, messages, addMessage, clearMessages, workspaceId, activePath, tabs } = useMantisStore();
-  const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [assistantWidth, setAssistantWidth] = useState(() => {
-    const saved = Number(localStorage.getItem("mantis-assistant-width"));
-    return Number.isFinite(saved) && saved >= 340 ? Math.min(saved, Math.floor(window.innerWidth * .6)) : 380;
-  });
-  const active = tabs.find((tab) => tab.path === activePath);
-  useEffect(() => { document.querySelector<HTMLElement>(".workspace-layout")?.style.setProperty("--assistant-width", `${assistantWidth}px`); localStorage.setItem("mantis-assistant-width", String(assistantWidth)); }, [assistantWidth]);
-  const resize = (event: React.PointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = assistantWidth;
-    const move = (next: PointerEvent) => setAssistantWidth(Math.max(340, Math.min(Math.floor(window.innerWidth * .6), startWidth - (next.clientX - startX))));
-    const stop = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", stop); };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", stop);
-  };
-  const send = async () => {
-    if (!input.trim() || busy) return;
-    const task = input.trim();
-    setInput("");
-    setBusy(true);
-    const taskId = crypto.randomUUID();
-    const priorMessages = messages.slice(-40).map((message) => ({ role: message.role, content: message.content }));
-    try {
-      await addMessage({ id: taskId, role: "user", content: task });
-      const result = await api.chat({ task_id: taskId, task, mode: mode as "ask" | "plan", workspace_id: workspaceId ?? undefined, current_file: active?.path, context_refs: active ? [`@file:${active.path}`] : [], prior_messages: priorMessages });
-      await addMessage({ id: result.task_id, role: "assistant", content: result.answer, contextFiles: result.context_files, model: result.model_used, latencyMs: result.latency_ms, intent: result.metadata?.intent as ChatMessage["intent"] });
-    } catch (reason) {
-      await addMessage({ id: crypto.randomUUID(), role: "assistant", content: reason instanceof Error ? `Request failed: ${reason.message}` : "Request failed." });
-    } finally { setBusy(false); }
-  };
-  const applyCode = (code: string) => { setMode("edit"); window.dispatchEvent(new CustomEvent("mantis:edit-request", { detail: { code } })); };
-  const insertCode = (code: string) => { const editor = getActiveEditor(); if (editor) editor.executeEdits("mantis-insert", [{ range: editor.getSelection()!, text: code, forceMoveMarkers: true }]); };
-  const suggestions = ["Explain this file", "Plan a small improvement", "Find the next useful test"];
-  if (mode === "edit") return <EditModePanel />;
-  if (mode === "agent") return <AgentModePanel />;
-  return <aside className="assistant-panel"><div className="assistant-resize-handle" onPointerDown={resize} title="Resize assistant panel" /><div className="assistant-header"><div><span>Mantis</span><strong>{mode === "plan" ? "Plan" : "Ask"} · {"Mantis conversation"}</strong></div><div><ConversationControls /><button onClick={() => void clearMessages()} disabled={!messages.length} title="Clear conversation"><RefreshCw size={14} /></button></div></div><div className="mode-tabs">{(["ask", "plan", "edit", "agent"] as MantisMode[]).map((item) => <button key={item} className={mode === item ? "active" : ""} onClick={() => setMode(item)}>{item}</button>)}</div><div className="chat-history">{messages.length === 0 ? <div className="assistant-empty"><Bot size={24} /><p>Ask about your code or plan your next change.</p>{suggestions.map((suggestion) => <button className="suggested-prompt" key={suggestion} onClick={() => setInput(suggestion)}>{suggestion}</button>)}</div> : messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}><div className="message-label">{message.role === "user" ? "You" : "Mantis"}{message.intent && <small className="intent-label">{assistantIntentLabel(message.intent)}</small>}</div><div className="message-content">{message.role === "assistant" ? <MarkdownMessage content={message.content} onApplyCode={applyCode} onInsertCode={insertCode} /> : message.content}</div>{message.contextFiles?.length ? <div className="context-chips">{message.contextFiles.map((file) => <span key={file}>@{file}</span>)}</div> : null}{message.model && <div className="message-meta">{message.model} · {Math.round(message.latencyMs ?? 0)} ms</div>}</article>)}</div><div className="chat-composer"><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) void send(); }} placeholder={mode === "plan" ? "Describe the feature to plan..." : "Ask about your code..."} disabled={busy} /><div className="composer-footer"><span>{busy ? "Thinking…" : "Ctrl + Enter to send"}</span><button onClick={() => void send()} disabled={!input.trim() || busy} title="Send"><Send size={16} /></button></div></div><div className="assistant-status"><span className="status-dot online" />GPT-OSS 20B · Groq · {mode === "plan" ? "Plan" : "Ask"} mode</div></aside>;
+  return <UnifiedAssistantPanel />;
 }
 
-function TerminalPanel({ output, workspaceId, onCommandComplete }: { output: string; workspaceId: string | null; onCommandComplete: () => void }) {
-  const terminalRef = useRef<HTMLDivElement>(null);
-  const terminalInstance = useRef<Terminal | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
-  useEffect(() => {
-    if (!terminalRef.current) return;
-    const terminal = new Terminal({ theme: mantisTerminalTheme, fontSize: 12, disableStdin: false, convertEol: true });
-    const fitAddon = new FitAddon();
-    terminal.loadAddon(fitAddon);
-    terminal.open(terminalRef.current);
-    terminalInstance.current = terminal;
-    let refreshTimer: number | undefined;
-    const scheduleGitRefresh = () => {
-      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
-      refreshTimer = window.setTimeout(onCommandComplete, 300);
-    };
-    const fitAndResize = () => {
-      fitAddon.fit();
-      if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: "resize", cols: terminal.cols, rows: terminal.rows }));
-    };
-    terminal.onData((data) => {
-      if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: "input", data }));
-      if (data.includes("\r") || data.includes("\n")) scheduleGitRefresh();
-    });
-    const observer = new ResizeObserver(fitAndResize);
-    observer.observe(terminalRef.current);
-    requestAnimationFrame(fitAndResize);
-    return () => { if (refreshTimer !== undefined) window.clearTimeout(refreshTimer); observer.disconnect(); socketRef.current?.close(); terminal.dispose(); terminalInstance.current = null; socketRef.current = null; };
-  }, [onCommandComplete]);
-  useEffect(() => {
-    const terminal = terminalInstance.current;
-    if (!terminal) return;
-    terminal.clear();
-    terminal.writeln(output.replace(/\r?\n/g, "\r\n"));
-    if (!workspaceId) return;
-    const backend = import.meta.env.VITE_BACKEND_URL
-      ?? (window.location.protocol === "file:" ? "http://127.0.0.1:8001" : window.location.origin);
-    const socketUrl = backend.replace(/^http/, "ws") + "/api/v1/development/workspaces/" + workspaceId + "/terminal";
-    const socket = new WebSocket(socketUrl, getCachedSessionToken() ?? undefined);
-    socketRef.current = socket;
-    socket.onopen = () => terminal.writeln("\r\nMantis terminal connected.\r\n");
-    socket.onmessage = (event) => { try { const message = JSON.parse(event.data) as { type: string; data?: string }; if (message.type === "output" && message.data) { terminal.write(message.data); onCommandComplete(); } else if (message.type === "error" && message.data) terminal.writeln("\x1b[31m" + message.data.replace(/\x1b/g, "") + "\x1b[0m"); } catch { terminal.writeln("\r\n\x1b[31m[terminal message error]\x1b[0m"); } };
-    socket.onerror = () => terminal.writeln("\r\n\x1b[31m[terminal connection failed]\x1b[0m");
-    return () => { socket.close(); if (socketRef.current === socket) socketRef.current = null; };
-  }, [workspaceId, onCommandComplete]);
-  return <section className="terminal-panel"><div className="terminal-heading"><span><SquareTerminal size={14} />Terminal</span><span className="muted">Interactive PTY · user commands only</span></div><div ref={terminalRef} className="terminal-host" /></section>;
+function TerminalPanel({ output: _output, workspaceId: _workspaceId, onCommandComplete: _onCommandComplete }: { output: string; workspaceId: string | null; onCommandComplete: () => void }) {
+  return null;
 }
+
 function SettingsPanel() {
   const { editorFontSize, setEditorFontSize, editorFontFamily, tabSize, insertSpaces, autoSave, formatOnSave, minimap, wordWrap, renderWhitespace, bracketPairColorization, indentGuides, stickyScroll, terminalFontSize, eol, setEditorSetting } = useMantisStore();
   const [modelState, setModelState] = useState<"idle" | "testing" | "success" | "error">("idle");
@@ -408,13 +345,14 @@ function App() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [commandPalette, setCommandPalette] = useState(false);
   const [terminalVisible, setTerminalVisible] = useState(true);
+  const [sidebarVisible, setSidebarVisible] = useState(true);
   const [closeRequest, setCloseRequest] = useState<{ path: string } | null>(null);
   const { theme, view, setView, workspaceId, workspaceName, activePath, tabs, setWorkspace, openTab, setFiles, clearWorkspace, closeTab, showExcluded, setTabLanguage, renameTabs, removeTabsUnder, setConversation, setMessages, refreshGit } = useMantisStore(); const [assistantOpen, setAssistantOpen] = useState(true); const [error, setError] = useState(""); const [isRunning, setIsRunning] = useState(false); const [runOutput, setRunOutput] = useState("Run a Python or JavaScript file to see output here."); const [connection, setConnection] = useState<"checking" | "online" | "offline">("checking"); const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("mantis-recent-workspaces") ?? "[]") as string[]; } catch { return []; } });
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { if (!workspaceId || !workspaceName) return; let recent: string[] = []; try { recent = JSON.parse(localStorage.getItem("mantis-recent-workspaces") ?? "[]") as string[]; } catch { recent = []; } const path = recent.find((item) => (item.replace(/\\/g, "/").split("/").pop() ?? item) === workspaceName); if (path) setWorkspacePath(path); }, [workspaceId, workspaceName, setWorkspacePath]);
   useEffect(() => { let mounted = true; void api.health().then(() => { if (mounted) setConnection("online"); }).catch(() => { if (mounted) setConnection("offline"); }); return () => { mounted = false; }; }, []);
   useEffect(() => { if (!workspaceId) return; const backend = import.meta.env.VITE_BACKEND_URL ?? (window.location.protocol === "file:" ? "http://127.0.0.1:8001" : window.location.origin); const socket = new WebSocket(backend.replace(/^http/, "ws") + `/api/v1/development/workspaces/${workspaceId}/watch`, getCachedSessionToken() ?? undefined); socket.onmessage = (event) => { try { const message = JSON.parse(event.data) as { type: string; paths?: string[] }; if (message.type !== "changes" || !message.paths) return; const state = useMantisStore.getState(); for (const path of message.paths) { const tab = state.tabs.find((item) => item.path === path); if (tab?.dirty) setError(`File changed on disk: ${path}. Keep your changes or reload it manually.`); else void state.refreshTab(path); } void api.listFiles(workspaceId, showExcluded).then(setFiles).catch(() => undefined); } catch { setError("Workspace watcher returned an invalid message."); } }; return () => socket.close(); }, [workspaceId, showExcluded, setFiles]);
-  useEffect(() => { let mounted = true; void api.listConversations(workspaceId ?? undefined).then(async (items) => { const conversation = items[0] ?? await api.createConversation(workspaceId ? `${workspaceName ?? "Workspace"} conversation` : "Mantis conversation", workspaceId ?? undefined); if (!mounted) return; setConversation(conversation.conversation_id); setMessages(conversation.messages.map((message) => ({ id: message.message_id, role: message.role, content: message.content, model: message.model ?? undefined, latencyMs: message.latency_ms ?? undefined }))); }).catch(() => undefined); return () => { mounted = false; }; }, [workspaceId]);
+  useEffect(() => { let mounted = true; void api.listConversations(workspaceId ?? undefined).then(async (items) => { const conversation = items[0] ?? await api.createConversation(workspaceId ? `${workspaceName ?? "Workspace"} conversation` : `${AGENT_NAME} conversation`, workspaceId ?? undefined); if (!mounted) return; setConversation(conversation.conversation_id); setMessages(conversation.messages.map((message) => ({ id: message.message_id, role: message.role, content: message.content, model: message.model ?? undefined, latencyMs: message.latency_ms ?? undefined }))); }).catch(() => undefined); return () => { mounted = false; }; }, [workspaceId]);
   const rememberWorkspace = (path: string) => { setRecentWorkspaces((current) => { const next = [path, ...current.filter((item) => item !== path)].slice(0, 8); localStorage.setItem("mantis-recent-workspaces", JSON.stringify(next)); return next; }); };
   const openWorkspace = async (requestedPath?: string) => { let path = requestedPath; if (!path && window.mantis) path = await window.mantis.selectWorkspace() ?? undefined; if (!path && !window.mantis) { try { const roots = await api.workspaceRoots(); const hint = roots.policy_configured && roots.roots.length ? `\nConfigured roots:\n${roots.roots.join("\n")}` : ""; path = window.prompt(`Enter the absolute path of a local project folder.${hint}`, recentWorkspaces[0] ?? "") ?? undefined; } catch { path = window.prompt("Enter the absolute path of a local project folder.", recentWorkspaces[0] ?? "") ?? undefined; } } if (!path?.trim()) { setError("Select or enter a project folder to continue."); return; } try { setError(""); const workspace = await api.openWorkspace(path.trim(), showExcluded, true); setWorkspace(workspace.workspace_id, workspace.name, workspace.files); rememberWorkspace(path.trim()); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not open workspace"); } };
   const createFile = async (defaultPath = "main.py") => { if (!workspaceId) { setError("Open a workspace before creating a file."); return; } const path = window.prompt("New file path", defaultPath); if (!path?.trim()) return; try { setError(""); const file = await api.createFile(workspaceId, path.trim()); setFiles(await api.listFiles(workspaceId, showExcluded)); openTab({ path: file.path, content: file.content, language: file.language, dirty: false, kind: "text" }); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create file"); } };
@@ -428,7 +366,7 @@ function App() {
   const closeWorkspace = () => { if (tabs.some((tab) => tab.dirty) && !window.confirm("Unsaved changes will be discarded. Close this workspace?")) return; clearWorkspace(); };
   const newWindow = async () => { if (window.mantis) { await window.mantis.newWindow(); return; } window.open(window.location.href, "_blank", "noopener,noreferrer"); };
   const runCode = async () => { const active = tabs.find((tab) => tab.path === activePath); if (!workspaceId || !active) { setError("Open a workspace and file before running code."); return; } if (![".py", ".js", ".mjs", ".cjs"].some((suffix) => active.path.toLowerCase().endsWith(suffix))) { setError("Run is available for Python and JavaScript files only. TypeScript, HTML and stylesheets are not executed as JavaScript."); return; } setIsRunning(true); setRunOutput(`Running ${active.path}...`); try { const result = await api.runCode(workspaceId, active.path, active.content); setRunOutput(`[${result.status}] ${active.path} · ${result.duration_ms} ms\n\n${result.output}`); useMantisStore.getState().refreshGit(); } catch (reason) { const message = reason instanceof Error ? reason.message : "Could not run code"; setError(message); setRunOutput(`[error]\n\n${message}`); } finally { setIsRunning(false); } };
-  const connectionLabel = connection === "online" ? "Mantis backend online" : connection === "checking" ? "Checking Mantis backend" : "Mantis backend unavailable";
+  const connectionLabel = connection === "online" ? "Backend online" : connection === "checking" ? "Checking backend" : "Backend unavailable";
   const commands = useMemo<Keybinding[]>(() => [
     { id: "quick-open", label: "Quick Open", shortcut: "Ctrl+P", run: () => setQuickOpen(true) },
     { id: "command-palette", label: "Command Palette", shortcut: "Ctrl+Shift+P", run: () => setCommandPalette(true) },
@@ -465,15 +403,35 @@ function PhaseOneApp() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [commandPalette, setCommandPalette] = useState(false);
   const [terminalVisible, setTerminalVisible] = useState(true);
+  const [sidebarVisible, setSidebarVisible] = useState(true);
   const [closeRequest, setCloseRequest] = useState<string | null>(null);
   const runSocketRef = useRef<WebSocket | null>(null);
 
+  useEffect(() => {
+    const openPalette = () => setCommandPalette(true);
+    const toggleSidebar = () => setSidebarVisible((value) => !value);
+    const toggleAssistant = () => setAssistantOpen((value) => !value);
+    const toggleTerminal = () => setTerminalVisible((value) => !value);
+    window.addEventListener("mantis:open-command-palette", openPalette);
+    window.addEventListener("mantis:toggle-sidebar", toggleSidebar);
+    window.addEventListener("mantis:toggle-assistant", toggleAssistant);
+    window.addEventListener("mantis:toggle-terminal", toggleTerminal);
+    return () => {
+      window.removeEventListener("mantis:open-command-palette", openPalette);
+      window.removeEventListener("mantis:toggle-sidebar", toggleSidebar);
+      window.removeEventListener("mantis:toggle-assistant", toggleAssistant);
+      window.removeEventListener("mantis:toggle-terminal", toggleTerminal);
+    };
+  }, []);
+  useEffect(() => { document.querySelector<HTMLElement>(".workspace-layout")?.classList.toggle("sidebar-hidden", !sidebarVisible); }, [sidebarVisible]);
+
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { let mounted = true; void api.health().then(() => { if (mounted) setConnection("online"); }).catch(() => { if (mounted) setConnection("offline"); }); return () => { mounted = false; }; }, []);
-  useEffect(() => { let mounted = true; void api.listConversations(workspaceId ?? undefined).then(async (items) => { const conversation = items[0] ?? await api.createConversation(workspaceName ? `${workspaceName} conversation` : "Mantis conversation", workspaceId ?? undefined); if (!mounted) return; setConversation(conversation.conversation_id); setMessages(conversation.messages.map((message) => ({ id: message.message_id, role: message.role, content: message.content, model: message.model ?? undefined, latencyMs: message.latency_ms ?? undefined }))); }).catch(() => undefined); return () => { mounted = false; }; }, [workspaceId]);
+  useEffect(() => { let mounted = true; void api.listConversations(workspaceId ?? undefined).then(async (items) => { const conversation = items[0] ?? await api.createConversation(workspaceName ?? AGENT_NAME, workspaceId ?? undefined); if (!mounted) return; setConversation(conversation.conversation_id); setMessages(conversation.messages.map((message) => ({ id: message.message_id, role: message.role, content: message.content, model: message.model ?? undefined, latencyMs: message.latency_ms ?? undefined }))); }).catch(() => undefined); return () => { mounted = false; }; }, [workspaceId]);
   useEffect(() => { if (!workspaceId) return; const backend = import.meta.env.VITE_BACKEND_URL ?? (window.location.protocol === "file:" ? "http://127.0.0.1:8001" : window.location.origin); const socket = new WebSocket(backend.replace(/^http/, "ws") + `/api/v1/development/workspaces/${workspaceId}/watch`, getCachedSessionToken() ?? undefined); socket.onmessage = (event) => { try { const message = JSON.parse(event.data) as { type: string; paths?: string[] }; if (message.type !== "changes" || !message.paths) return; for (const path of message.paths) { const tab = useMantisStore.getState().tabs.find((item) => item.path === path); if (tab?.dirty) setError(`File changed on disk: ${path}. Reload it after saving or discarding local changes.`); else void useMantisStore.getState().refreshTab(path); } void api.listFiles(workspaceId, showExcluded).then(setFiles).catch(() => undefined); } catch { setError("Workspace watcher returned an invalid message."); } }; return () => socket.close(); }, [workspaceId, showExcluded]);
   const rememberWorkspace = (path: string) => { setRecentWorkspaces((current) => { const next = [path, ...current.filter((item) => item !== path)].slice(0, 8); localStorage.setItem("mantis-recent-workspaces", JSON.stringify(next)); return next; }); };
   const openWorkspace = async (requestedPath?: string) => { let path = requestedPath; if (!path && window.mantis) path = await window.mantis.selectWorkspace() ?? undefined; if (!path && !window.mantis) path = window.prompt("Enter the absolute path of a local project folder.", recentWorkspaces[0] ?? "") ?? undefined; if (!path?.trim()) { setError("Select or enter a project folder to continue."); return; } const normalizedPath = path.trim(); const trustKey = `mantis-trust:${normalizedPath}`; if (localStorage.getItem(trustKey) !== "trusted" && !window.confirm(`Trust this workspace for local file operations?\n\n${normalizedPath}`)) { setError("Workspace was not trusted."); return; } localStorage.setItem(trustKey, "trusted"); try { const workspace = await api.openWorkspace(normalizedPath, showExcluded, true); setWorkspace(workspace.workspace_id, workspace.name, workspace.files, normalizedPath); rememberWorkspace(normalizedPath); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not open workspace"); } };
+  useEffect(() => { const openFolder = () => void openWorkspace(); window.addEventListener("mantis:open-folder", openFolder); return () => window.removeEventListener("mantis:open-folder", openFolder); }, [openWorkspace]);
   const openFile = async (path: string) => { if (!workspaceId) return; try { const preview = await api.previewFile(workspaceId, path); openTab({ path: preview.path, content: preview.content ?? "", language: preview.language || fileLanguage(preview.path), dirty: false, kind: preview.kind, previewUrl: preview.kind === "image" ? preview.content ?? undefined : undefined, previewMessage: preview.message ?? undefined }); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not read file"); } };
   const createFile = async (defaultPath = "main.py") => { if (!workspaceId) { setError("Open a workspace before creating a file."); return; } const path = window.prompt("New file path", defaultPath); if (!path?.trim()) return; try { const file = await api.createFile(workspaceId, path.trim()); setFiles(await api.listFiles(workspaceId, showExcluded)); openTab({ path: file.path, content: file.content, language: file.language, dirty: false, kind: "text" }); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create file"); } };
   const saveFile = async () => { const active = useMantisStore.getState().tabs.find((tab) => tab.path === useMantisStore.getState().activePath); if (!workspaceId || !active || active.kind === "image" || active.kind === "binary") return; try { if (formatOnSave) await getActiveEditor()?.getAction("editor.action.formatDocument")?.run(); const content = eol === "CRLF" ? active.content.replace(/\r?\n/g, "\r\n") : active.content.replace(/\r\n/g, "\n"); await api.saveFile(workspaceId, active.path, content); await api.recordHistory(workspaceId, active.path, content).catch(() => undefined); useMantisStore.setState((current) => ({ tabs: current.tabs.map((tab) => tab.path === active.path ? { ...tab, content, dirty: false } : tab) })); setFiles(await api.listFiles(workspaceId, showExcluded)); refreshGit(); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not save file"); } };
@@ -501,7 +459,7 @@ function PhaseOneApp() {
   useEffect(() => { const onKeyDown = (event: KeyboardEvent) => { if (event.ctrlKey && event.key.toLowerCase() === "k") { const chord = (nextEvent: KeyboardEvent) => { if (nextEvent.key.toLowerCase() === "s") { nextEvent.preventDefault(); void saveAll(); } if (nextEvent.key.toLowerCase() === "o") { nextEvent.preventDefault(); void openWorkspace(); } window.removeEventListener("keydown", chord, true); }; window.addEventListener("keydown", chord, true); return; } const command = findKeybinding(commands, event); if (!command) return; event.preventDefault(); command.run(); }; window.addEventListener("keydown", onKeyDown); return () => window.removeEventListener("keydown", onKeyDown); }, [commands]);
   const activeTab = tabs.find((tab) => tab.path === activePath);
   const languageOptions = ["plaintext", "python", "javascript", "typescript", "html", "css", "scss", "json", "yaml", "xml", "markdown", "sql", "java", "kotlin", "cpp", "c", "powershell", "shell", "go", "rust", "ini", "dockerfile"];
-  return <div className="app-shell"><ActivityBar view={view} setView={setView} assistantOpen={assistantOpen} setAssistantOpen={setAssistantOpen} /><header className="titlebar"><div className="titlebar-brand"><FileMenu onOpenWorkspace={() => void openWorkspace()} onNewFile={() => void createFile()} onNewTextFile={() => void createFile("untitled.txt")} onNewWindow={() => window.open(window.location.href, "_blank", "noopener,noreferrer")} onOpenRecent={(path) => void openWorkspace(path)} recentWorkspaces={recentWorkspaces} onCloseWorkspace={closeWorkspace} canClose={Boolean(workspaceId)} /><MantisMark /><span className="titlebar-separator">/</span><span className="workspace-title">{workspaceName ?? "No workspace"}</span></div><div className="titlebar-actions"><span className="connection-pill"><span className={`status-dot ${connection === "online" ? "online" : connection === "checking" ? "checking" : "offline"}`} />{connection === "online" ? "Mantis backend online" : connection === "checking" ? "Checking Mantis backend" : "Mantis backend unavailable"}</span><button onClick={() => setAssistantOpen((value) => !value)} title="Toggle Mantis AI"><PanelRight size={16} /></button><button onClick={closeWorkspace} disabled={!workspaceId} title="Close workspace"><X size={16} /></button></div></header><main className={`workspace-layout ${assistantOpen ? "assistant-visible" : ""}`}><div className="left-pane">{view === "explorer" && <ExplorerPanel onOpen={(path) => void openFile(path)} onWorkspace={() => void openWorkspace()} onNewFile={() => void createFile()} onRename={renameTabs} onDelete={removeTabsUnder} />}{view === "search" && <SearchPanel onOpen={(path) => void openFile(path)} />}{view === "source-control" && <GitPanel onOpen={(path) => void openFile(path)} />}{view === "problems" && <ProblemsPanel onOpen={(path) => void openFile(path)} />}{view === "settings" && <SettingsPanel />}</div><EditorArea onSave={saveFile} onSaveAll={saveAll} onRun={runCodeStream} onStop={stopRun} onCloseTab={closeEditorTab} isRunning={isRunning} />{terminalVisible && <TerminalTabsPanel workspaceId={workspaceId} selection={selection} output={runOutput} isRunning={isRunning} onStop={stopRun} onCommandComplete={refreshGit} terminalFontSize={state.terminalFontSize} />}{assistantOpen && <AssistantPanel />}</main><footer className="statusbar"><span><GitBranch size={13} />aniruddh</span><span>{workspaceId ? `Workspace: ${workspaceName}` : "No workspace selected"}</span><span className="statusbar-spacer" />{activeTab && <label className="status-language">Language<select value={activeTab.language} onChange={(event) => setTabLanguage(activeTab.path, event.target.value)}>{languageOptions.map((language) => <option key={language} value={language}>{language}</option>)}</select></label>}<span>Problems: {problems.length}</span>{error && <span className="status-error">{error}<button onClick={() => setError("")}><X size={12} /></button></span>}<span><ShieldCheck size={13} />Local safety boundary</span><span>UTF-8</span></footer>{quickOpen && <QuickOpen onOpen={(path) => void openFile(path)} onClose={() => setQuickOpen(false)} />}{commandPalette && <CommandPalette commands={commands} onClose={() => setCommandPalette(false)} />}{closeRequest && <div className="modal-backdrop"><section className="close-dialog" role="dialog" aria-label="Unsaved changes"><strong>Save changes to {closeRequest}?</strong><p>This file has unsaved changes.</p><div><button onClick={() => void resolveClose("save")}>Save</button><button onClick={() => void resolveClose("discard")}>Don't Save</button><button onClick={() => void resolveClose("cancel")}>Cancel</button></div></section></div>}</div>;
+  return <div className="app-shell"><ActivityBar view={view} setView={setView} assistantOpen={assistantOpen} setAssistantOpen={setAssistantOpen} /><header className="titlebar"><div className="titlebar-brand"><FileMenu onOpenWorkspace={() => void openWorkspace()} onNewFile={() => void createFile()} onNewTextFile={() => void createFile("untitled.txt")} onNewWindow={() => window.open(window.location.href, "_blank", "noopener,noreferrer")} onOpenRecent={(path) => void openWorkspace(path)} recentWorkspaces={recentWorkspaces} onCloseWorkspace={closeWorkspace} canClose={Boolean(workspaceId)} /><span className="workspace-title">{workspaceName ?? "No workspace"}</span></div><div className="titlebar-actions"><span className="connection-pill"><span className={`status-dot ${connection === "online" ? "online" : connection === "checking" ? "checking" : "offline"}`} />{connection === "online" ? "Mantis backend online" : connection === "checking" ? "Checking Mantis backend" : "Mantis backend unavailable"}</span><button onClick={() => setAssistantOpen((value) => !value)} title="Toggle Mantis AI"><PanelRight size={16} /></button><button onClick={closeWorkspace} disabled={!workspaceId} title="Close workspace"><X size={16} /></button></div></header><main className={`workspace-layout ${assistantOpen ? "assistant-visible" : ""}`}><div className="left-pane">{view === "explorer" && <ExplorerPanel onOpen={(path) => void openFile(path)} onWorkspace={() => void openWorkspace()} onNewFile={() => void createFile()} onRename={renameTabs} onDelete={removeTabsUnder} />}{view === "search" && <SearchPanel onOpen={(path) => void openFile(path)} />}{view === "source-control" && <GitPanel onOpen={(path) => void openFile(path)} />}{view === "problems" && <ProblemsPanel onOpen={(path) => void openFile(path)} />}{view === "settings" && <SettingsPanel />}</div><EditorArea onSave={saveFile} onSaveAll={saveAll} onRun={runCodeStream} onStop={stopRun} onCloseTab={closeEditorTab} isRunning={isRunning} />{terminalVisible && <TerminalTabsPanel workspaceId={workspaceId} selection={selection} output={runOutput} isRunning={isRunning} onStop={stopRun} onCommandComplete={refreshGit} terminalFontSize={state.terminalFontSize} />}{assistantOpen && <AssistantPanel />}</main><footer className="statusbar"><span><GitBranch size={13} />aniruddh</span><span>{workspaceId ? `Workspace: ${workspaceName}` : "No workspace selected"}</span><span className="statusbar-spacer" />{activeTab && <label className="status-language">Language<select value={activeTab.language} onChange={(event) => setTabLanguage(activeTab.path, event.target.value)}>{languageOptions.map((language) => <option key={language} value={language}>{language}</option>)}</select></label>}<span>Problems: {problems.length}</span>{error && <span className="status-error">{error}<button onClick={() => setError("")}><X size={12} /></button></span>}<span><ShieldCheck size={13} />Local safety boundary</span><span>UTF-8</span></footer>{quickOpen && <QuickOpen onOpen={(path) => void openFile(path)} onClose={() => setQuickOpen(false)} />}{commandPalette && <CommandPalette commands={commands} onClose={() => setCommandPalette(false)} />}{closeRequest && <div className="modal-backdrop"><section className="close-dialog" role="dialog" aria-label="Unsaved changes"><strong>Save changes to {closeRequest}?</strong><p>This file has unsaved changes.</p><div><button onClick={() => void resolveClose("save")}>Save</button><button onClick={() => void resolveClose("discard")}>Don't Save</button><button onClick={() => void resolveClose("cancel")}>Cancel</button></div></section></div>}</div>;
 }
 
 function ModelHealthPill() {
@@ -512,8 +470,8 @@ function ModelHealthPill() {
     void checkModelHealth().then(setHealth);
     return () => window.removeEventListener("mantis:model-health", onHealth);
   }, []);
-  const label = health.status === "ok" ? "Model: ok" : health.cause === "checking" ? "Model: checking" : `Model: error: ${(health.cause ?? "unavailable").slice(0, 90)}`;
-  return <span className={`model-health-pill ${health.status}`} title={label}><span className={`status-dot ${health.status === "ok" ? "online" : health.cause === "checking" ? "checking" : "offline"}`} />{label}</span>;
+  const label = health.status === "ok" ? "Backend online, Model OK" : health.cause === "checking" ? "Checking backend and model" : `Model error: ${(health.cause ?? "unavailable").slice(0, 120)}`;
+  return <span className={`model-health-pill ${health.status}`} title={label} aria-label={label}><span className={`status-dot ${health.status === "ok" ? "online" : health.cause === "checking" ? "checking" : "offline"}`} /></span>;
 }
 
 function PhaseSixShell() {
@@ -523,9 +481,16 @@ function PhaseSixShell() {
   const showExcluded = useMantisStore((state) => state.showExcluded);
   const setWorkspace = useMantisStore((state) => state.setWorkspace);
   useEffect(() => {
-    const title = `${dirty ? "* " : ""}${workspaceName ?? "No workspace"} — Mantis`;
+  const title = `${dirty ? "* " : ""}${workspaceName ?? "No workspace"} — ${APP_NAME}`;
     document.title = title;
     window.mantis?.setTitle?.(title);
+  }, [workspaceName, dirty]);
+  useEffect(() => {
+    const title = `${dirty ? "* " : ""}${workspaceName ?? "Welcome"}`;
+    document.title = title;
+    window.mantis?.setTitle?.(title);
+    const titleElement = document.querySelector<HTMLElement>(".workspace-title");
+    if (titleElement) titleElement.textContent = workspaceName ?? "Welcome";
   }, [workspaceName, dirty]);
   useEffect(() => {
     const prevent = (event: DragEvent) => event.preventDefault();

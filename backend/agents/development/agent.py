@@ -58,7 +58,8 @@ class DevelopmentAgent(BaseAgent):
         user_content = f"Mode: {mode}\n\nTask:\n{task}"
         if context:
             user_content += f"\n\nAuthorized read-only context:\n{context}"
-        state = await self.workflow.ainvoke(
+        workflow = build_development_graph(self.gateway, request.model_profile or MODEL_PROFILE)
+        state = await workflow.ainvoke(
             {
                 "task_id": request.task_id,
                 "mode": mode,

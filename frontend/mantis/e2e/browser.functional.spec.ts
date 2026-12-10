@@ -10,15 +10,15 @@ const browserDiagnostics = new WeakMap<import("@playwright/test").Page, string[]
 
 async function openProject(page: import("@playwright/test").Page, root: string): Promise<void> {
   const acceptWorkspaceDialogs = async (dialog: import("@playwright/test").Dialog) => {
-    if (dialog.type() === "confirm") { await dialog.accept(); page.once("dialog", acceptWorkspaceDialogs); }
-    else { expect(dialog.type()).toBe("prompt"); await dialog.accept(root); page.once("dialog", acceptWorkspaceDialogs); }
+    if (dialog.type() === "confirm") await dialog.accept();
+    else { expect(dialog.type()).toBe("prompt"); await dialog.accept(root); }
   };
   page.once("dialog", acceptWorkspaceDialogs);
   const response = page.waitForResponse((item) => item.url().includes("/development/workspaces/open"));
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByText("Open Folder...", { exact: true }).click();
   await expect((await response).status()).toBe(200);
-  await expect(page.locator(".workspace-title")).toHaveText(path.basename(root));
+  await expect(page.locator(".workspace-title")).toContainText(path.basename(root));
 }
 
 test.beforeEach(async ({ page }, testInfo) => {
@@ -95,10 +95,10 @@ test("workspace, explorer CRUD, editor save, search, recent and close work in th
 
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByText("Close Folder", { exact: true }).click();
-  await expect(page.locator(".workspace-title")).toHaveText("No workspace");
+  await expect(page.locator(".workspace-title")).toContainText("Welcome");
 
   await openProject(page, projectRoot);
-  await expect(page.locator(".workspace-title")).toHaveText(path.basename(projectRoot));
+  await expect(page.locator(".workspace-title")).toContainText(path.basename(projectRoot));
 });
 
 test("terminal connects over WebSocket and settings controls update", async ({ page }) => {
@@ -172,6 +172,22 @@ test("quick open, command palette, and dirty tab decisions work", async ({ page 
   await expect(page.getByRole("dialog", { name: "Unsaved changes" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("rapid editor switching and disposal stays free of Monaco lifecycle errors", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+  page.on("pageerror", (error) => errors.push(error.message));
+  await openProject(page, projectRoot);
+  await page.locator(".folder-row").filter({ hasText: "src" }).click();
+  for (let index = 0; index < 2; index += 1) {
+    await page.locator('.file-row[title="main.py"]').click();
+    await page.locator('.file-row[title="src/helper.js"]').click();
+    await page.locator('.editor-tab button[title="main.py"]').click();
+    await page.getByLabel("Close src/helper.js").click();
+    await page.locator('.file-row[title="src/helper.js"]').click();
+  }
+  expect(errors).toEqual([]);
 });
 
 test("productivity panel exposes templates, dependencies, TODOs, and compare", async ({ page }) => {

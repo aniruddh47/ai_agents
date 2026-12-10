@@ -157,6 +157,8 @@ export interface AgentTask {
   checklist: Array<{ item: string; status: "pending" | "in_progress" | "done" }>;
   question?: string | null;
   options: string[];
+  model_profile: string;
+  model_used?: string | null;
 }
 
 export interface AgentCommand {

@@ -24,7 +24,7 @@ class IntentDecision(BaseModel):
 class IntentRouter:
     """Classify requests before selecting tools or a write-capable workflow."""
 
-    _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)[!. ]*$", re.I)
+    _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)(\s+(bhai|bro|yaar))?[!. ]*$", re.I)
     _question = re.compile(r"^(what|why|how|where|when|which|who|can you|could you|explain|describe|is |are |does )", re.I)
     _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|generate)\b", re.I)
     _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|full feature|end[- ]to[- ]end|implement .*feature)\b", re.I)
@@ -32,7 +32,7 @@ class IntentRouter:
     def __init__(self, gateway: ModelGateway | None = None):
         self.gateway = gateway
 
-    async def classify(self, message: str, prior_messages: list[dict[str, str]] | None = None, *, use_model: bool = True) -> IntentDecision:
+    async def classify(self, message: str, prior_messages: list[dict[str, str]] | None = None, *, use_model: bool = True, profile: str = "general") -> IntentDecision:
         text = " ".join(message.strip().split())
         if self._chat.fullmatch(text):
             return IntentDecision(intent="chat", reason="social acknowledgement")
@@ -52,7 +52,7 @@ class IntentRouter:
         if self._edit.search(text):
             return IntentDecision(intent="small_edit", reason="request names a concrete change")
         if use_model and self.gateway:
-            return await self._model_classify(text, prior_messages or [])
+            return await self._model_classify(text, prior_messages or [], profile)
         return IntentDecision(
             intent="ambiguous",
             reason="intent could not be determined without guessing",
@@ -73,9 +73,12 @@ class IntentRouter:
             or "private key" in lowered
         ):
             return True
-        return bool(re.search(r"\b(make|do|change|modify|update)\s+(some|a few|it|this)\b", lowered))
+        return bool(
+            re.search(r"\b(make|do|change|modify|update)\s+(some|a few|it|this)\b", lowered)
+            or re.search(r"\b(kuch|thoda|thodi)\b.*\b(badal|change|modify|kar|do)\b", lowered)
+        )
 
-    async def _model_classify(self, text: str, prior_messages: list[dict[str, str]]) -> IntentDecision:
+    async def _model_classify(self, text: str, prior_messages: list[dict[str, str]], profile: str) -> IntentDecision:
         history = prior_messages[-6:]
         messages = [
             {
@@ -92,7 +95,7 @@ class IntentRouter:
         try:
             response = await self.gateway.complete(
                 messages,
-                profile="general",
+                profile=profile,
                 response_format={"type": "json_object"},
                 allow_fallback=False,
             )

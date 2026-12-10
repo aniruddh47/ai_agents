@@ -10,6 +10,7 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   fullyParallel: false,
   workers: 1,
+  globalTeardown: "./e2e/globalTeardown.ts",
   reporter: [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]],
   use: {
     baseURL: "http://127.0.0.1:5180",
@@ -21,19 +22,21 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: ".\\.venv\\Scripts\\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8013",
+      command: "node.exe frontend/mantis/e2e/server-wrapper.cjs backend",
       cwd: root,
       url: "http://127.0.0.1:8013/health",
       timeout: 120_000,
       reuseExistingServer: false,
+      gracefulShutdown: { signal: "SIGINT", timeout: 5_000 },
     },
     {
-      command: "node.exe node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5180",
+      command: "node.exe e2e/server-wrapper.cjs frontend",
       cwd: frontend,
       env: { ...process.env, VITE_BACKEND_URL: "http://127.0.0.1:8013" },
       url: "http://127.0.0.1:5180/",
       timeout: 120_000,
       reuseExistingServer: false,
+      gracefulShutdown: { signal: "SIGINT", timeout: 5_000 },
     },
   ],
 });

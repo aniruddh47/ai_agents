@@ -19,6 +19,14 @@ export type ModelHealth = {
   latencyMs?: number;
 };
 
+export type ModelProfileInfo = {
+  name: string;
+  model_id: string;
+  provider: string;
+  purpose: string;
+  approved: boolean;
+};
+
 export async function getSessionToken(): Promise<string> {
   if (sessionToken) return sessionToken;
   sessionPromise ??= (window.mantis?.sessionToken?.() ?? Promise.resolve(null))
@@ -55,12 +63,41 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTask) => void, signal?: AbortSignal): Promise<void> {
+  const token = await getSessionToken();
+  const response = await fetch(`${API_ROOT}/development/agent/${taskId}/events`, {
+    headers: { Accept: "text/event-stream", "X-Development-Token": token },
+    signal,
+  });
+  if (!response.ok) throw new Error(`Agent event stream failed (${response.status})`);
+  if (!response.body) throw new Error("Agent event stream is unavailable");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+      const records = buffer.split("\n\n");
+      buffer = records.pop() ?? "";
+      for (const record of records) {
+        const line = record.split("\n").find((item) => item.startsWith("data:"));
+        if (line) onEvent(JSON.parse(line.slice(5).trim()) as AgentTask);
+      }
+      if (done) break;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export const api = {
   health: () => request<{ status: string; application: string; agent_id: string; model_id: string }>("/development/health"),
   testModel: (prompt = "Reply with exactly READY.") => request<{ status: string; model_used: string; content: string; latency_ms: number }>("/models/test", {
     method: "POST",
     body: JSON.stringify({ profile: "reasoning", prompt }),
   }),
+  models: () => request<{ profiles: ModelProfileInfo[] }>("/models"),
   openWorkspace: (workspacePath: string, includeExcluded = false, trusted = false) =>
     request<{ workspace_id: string; name: string; workspace_path: string; files: WorkspaceFile[] }>("/development/workspaces/open", {
       method: "POST",
@@ -158,16 +195,17 @@ export const api = {
   applyEdit: (taskId: string, paths: string[] = [], unsavedPaths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths, unsaved_paths: unsavedPaths }) }),
   rejectEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
-  startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[] }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
+  startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[]; model_profile?: string }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
   getAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}`),
   approveAgentPlan: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/plan/approve`, { method: "POST", body: JSON.stringify({}) }),
   answerAgent: (taskId: string, answer: string) => request<AgentTask>(`/development/agent/${taskId}/answer`, { method: "POST", body: JSON.stringify({ answer }) }),
-  approveAgent: (taskId: string, paths: string[] = [], contentByPath: Record<string, string> = {}) => request<AgentTask>(`/development/agent/${taskId}/approve`, { method: "POST", body: JSON.stringify({ paths, content_by_path: contentByPath }) }),
+  approveAgent: (taskId: string, paths: string[] = [], contentByPath: Record<string, string> = {}, unsavedPaths: string[] = []) => request<AgentTask>(`/development/agent/${taskId}/approve`, { method: "POST", body: JSON.stringify({ paths, content_by_path: contentByPath, unsaved_paths: unsavedPaths }) }),
   rejectAgent: (taskId: string, paths: string[] = []) => request<AgentTask>(`/development/agent/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
   approveAgentCommand: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/command/approve`, { method: "POST", body: JSON.stringify({}) }),
   rejectAgentCommand: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/command/reject`, { method: "POST", body: JSON.stringify({}) }),
   agentEventsUrl: (taskId: string) => `${API_ROOT}/development/agent/${taskId}/events`,
+  streamAgentEvents,
   cancelAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/cancel`, { method: "POST", body: JSON.stringify({}) }),
   listConversations: (workspaceId?: string) => request<Conversation[]>(`/development/conversations${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ""}`),
   createConversation: (title = "New conversation", workspaceId?: string) => request<Conversation>("/development/conversations", { method: "POST", body: JSON.stringify({ title, workspace_id: workspaceId ?? null }) }),
@@ -185,6 +223,7 @@ export const api = {
     selection?: string;
     context_refs?: string[];
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
+    model_profile?: string;
   }) =>
     request<{
       task_id: string;

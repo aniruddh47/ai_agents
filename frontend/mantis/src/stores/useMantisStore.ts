@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../services/api";
 import type { ChatMessage, EditorProblem, MantisMode, View } from "../types/models";
+import { AGENT_NAME } from "../brand";
 
 export interface OpenTab {
   path: string;
@@ -267,7 +268,7 @@ export const useMantisStore = create<MantisState>((set, get) => ({
     return enqueuePersistence(async () => {
       let conversationId = get().conversationId;
       if (!conversationId) {
-        const conversation = await api.createConversation("Mantis conversation", get().workspaceId ?? undefined);
+        const conversation = await api.createConversation(`${AGENT_NAME} conversation`, get().workspaceId ?? undefined);
         conversationId = conversation.conversation_id;
         set({ conversationId });
       }

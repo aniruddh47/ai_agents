@@ -9,7 +9,7 @@ from .prompts import SYSTEM_PROMPT
 from .state import DevelopmentState
 
 
-def build_development_graph(gateway: Any) -> Any:
+def build_development_graph(gateway: Any, model_profile: str = MODEL_PROFILE) -> Any:
     graph = StateGraph(DevelopmentState)
 
     def validate(state: DevelopmentState) -> DevelopmentState:
@@ -20,7 +20,7 @@ def build_development_graph(gateway: Any) -> Any:
     async def invoke_model(state: DevelopmentState) -> DevelopmentState:
         response = await gateway.complete(
             state["messages"],
-            profile=MODEL_PROFILE,
+            profile=model_profile,
             allow_fallback=False,
         )
         return {

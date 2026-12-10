@@ -235,6 +235,7 @@ class AgentLoop:
         continuation: str = "",
         allow_edits: bool = True,
         initial_checklist: list[dict[str, str]] | None = None,
+        profile: str = AGENT_PROFILE,
     ) -> LoopResult:
         started = perf_counter()
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
@@ -268,7 +269,7 @@ class AgentLoop:
 
             response = await self.gateway.complete(
                 messages,
-                profile=AGENT_PROFILE,
+                profile=profile,
                 tools=tools,
                 tool_choice="auto",
                 allow_fallback=False,

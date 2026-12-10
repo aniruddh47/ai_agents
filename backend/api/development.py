@@ -729,28 +729,34 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail={"code": "mode_not_available", "message": "Use the approval-based Edit or Agent workflow endpoint for this mode."},
         )
+    selector = getattr(request.app.state.intent_router.gateway, "select_profile", None)
+    if callable(selector):
+        try:
+            selector(payload.model_profile)
+        except FrameworkError as exc:
+            _raise_http(exc)
     decision = await request.app.state.intent_router.classify(
-        payload.task, [message.model_dump() for message in payload.prior_messages[-6:]]
+        payload.task, [message.model_dump() for message in payload.prior_messages[-6:]], profile=payload.model_profile
     )
     if decision.intent == "chat":
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
             answer="You’re welcome — I’m ready to help with your project.", model_used=MODEL_ID,
-            context_files=[], usage={}, latency_ms=0, metadata={"intent": decision.intent},
+            context_files=[], usage={}, latency_ms=0, metadata={"intent": decision.intent, "model_profile": payload.model_profile},
         )
     if decision.intent == "ambiguous":
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
             answer=decision.question or "Could you clarify what you want to do?", model_used=MODEL_ID,
             context_files=[], usage={}, latency_ms=0,
-            metadata={"intent": decision.intent, "options": decision.options},
+            metadata={"intent": decision.intent, "options": decision.options, "model_profile": payload.model_profile},
         )
     if decision.intent in {"small_edit", "multi_step_task"} and payload.mode == "ask":
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
-            answer="I can explain the code here, but Ask mode is read-only. Switch to Agent mode to stage an approved edit.",
+            answer="Open a project folder and I can read the relevant files, prepare the code changes, show you the diff, and apply them only after you approve. I can still draft standalone code here without a workspace.",
             model_used=MODEL_ID, context_files=[], usage={}, latency_ms=0,
-            metadata={"intent": decision.intent, "permission": "read_only"},
+            metadata={"intent": decision.intent, "permission": "workspace_required", "model_profile": payload.model_profile},
         )
     try:
         context, context_files = request.app.state.context_service.build_context(
@@ -772,6 +778,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             progress=["Understanding request", "Reading relevant files"],
             is_cancelled=lambda: False,
             allow_edits=False,
+            profile=payload.model_profile,
         )
         return ChatResult(
             task_id=payload.task_id,
@@ -781,7 +788,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
-            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls},
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": payload.model_profile},
         )
     agent = request.app.state.development_agent
     result = await agent.execute(
@@ -797,6 +804,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             },
             context={"application": "Mantis"},
             priority="normal",
+            model_profile=payload.model_profile,
         )
     )
     if result.status == "error":
@@ -810,14 +818,14 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
-        metadata={"intent": decision.intent},
+        metadata={"intent": decision.intent, "model_profile": payload.model_profile},
     )
 
 
 @router.post("/edit/propose", response_model=ChangeSet)
 async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
     try:
-        decision = await request.app.state.intent_router.classify(payload.task, use_model=False)
+        decision = await request.app.state.intent_router.classify(payload.task, use_model=False, profile=payload.model_profile)
         if decision.intent != "small_edit":
             raise HTTPException(
                 status_code=422,
@@ -845,6 +853,7 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             progress=["Understanding request", "Reading relevant files"],
             is_cancelled=lambda: False,
             allow_edits=True,
+            profile=payload.model_profile,
         )
         if staged.change_set:
             request.app.state.edit_service.proposals[payload.task_id] = staged.change_set
@@ -944,9 +953,11 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
             selection=payload.selection,
             context_refs=payload.context_refs,
         )
-        decision = await request.app.state.intent_router.classify(payload.task)
-        return await request.app.state.agent_service.start(payload.task_id, payload.workspace_id, payload.task, context, decision)
+        decision = await request.app.state.intent_router.classify(payload.task, profile=payload.model_profile)
+        return await request.app.state.agent_service.start(payload.task_id, payload.workspace_id, payload.task, context, decision, payload.model_profile)
     except WorkspaceError as exc:
+        _raise_http(exc)
+    except FrameworkError as exc:
         _raise_http(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail={"code": _model_error_code(exc, "agent_failed"), "message": str(exc)}) from exc
