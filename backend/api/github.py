@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import secrets
+from html import escape
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from backend.integrations.github import GitHubIntegration, GitHubIntegrationError
 
 router = APIRouter(prefix="/api/v1/github", tags=["GitHub"])
+legacy_oauth_router = APIRouter(prefix="/api/github", tags=["GitHub OAuth compatibility"])
 
 
 class RepositoryRequest(BaseModel):
@@ -140,7 +143,9 @@ def _require_access(request: Request) -> None:
     settings = request.app.state.settings
     if settings.app_env != "development":
         token = request.headers.get("x-development-token", "")
-        if not settings.development_api_token or not secrets.compare_digest(token, settings.development_api_token):
+        session_token = getattr(request.app.state, "session_token", "")
+        configured_token = getattr(settings, "development_api_token", "") or ""
+        if not any(candidate and secrets.compare_digest(token, candidate) for candidate in (session_token, configured_token)):
             raise HTTPException(status_code=403, detail="Development access required")
 
 
@@ -161,12 +166,21 @@ def oauth_start(request: Request, response: Response, select_account: bool = Fal
     return {"authorization_url": url}
 
 
-@router.get("/oauth/callback")
-async def oauth_callback(request: Request, code: str, state: str, response: Response) -> dict[str, Any]:
+@router.get("/oauth/callback", response_class=HTMLResponse)
+async def oauth_callback(request: Request, code: str, state: str, response: Response) -> HTMLResponse:
     if not state or not secrets.compare_digest(state, request.cookies.get("github_oauth_state", "")):
         raise HTTPException(status_code=400, detail="Invalid or expired GitHub OAuth state")
-    response.delete_cookie("github_oauth_state")
-    return await _run(_client(request).connect(code))
+    connection = await _run(_client(request).connect(code))
+    username = escape(str(connection.get("username") or "your GitHub account"))
+    page = HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GitHub connected</title><body style="font:16px system-ui;max-width:34rem;margin:15vh auto;padding:1.5rem;color:#202124"><h1>GitHub connected</h1><p>Connected as <strong>{username}</strong>. This window will close and return to the app.</p><button onclick="window.close()">Close window</button><script>setTimeout(() => window.close(), 900)</script></body></html>""")
+    page.delete_cookie("github_oauth_state")
+    return page
+
+
+@legacy_oauth_router.get("/oauth/callback", response_class=HTMLResponse)
+async def legacy_oauth_callback(request: Request, code: str, state: str, response: Response) -> HTMLResponse:
+    """Accept the pre-v1 callback path used by existing local .env files."""
+    return await oauth_callback(request, code, state, response)
 
 
 @router.post("/disconnect")
@@ -234,8 +248,8 @@ async def create_pull_request(payload: PullRequestRequest, request: Request, _: 
 
 
 @router.get("/issues")
-async def issues(repository: str, request: Request, state: str = "open", _: None = Depends(_require_access)) -> list[dict[str, Any]]:
-    return await _run(_client(request).issues(repository, state))
+async def issues(repository: str, request: Request, state: str = "open", search: str = "", _: None = Depends(_require_access)) -> list[dict[str, Any]]:
+    return await _run(_client(request).issues(repository, state, search))
 
 
 @router.post("/issues")

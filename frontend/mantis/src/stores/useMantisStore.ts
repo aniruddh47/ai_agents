@@ -135,6 +135,8 @@ function sessionKey(workspacePath: string): string {
   return `mantis-session:${workspacePath}`;
 }
 
+export const ACTIVE_WORKSPACE_STORAGE_KEY = "mantis-active-workspace";
+
 function saveSettings(state: MantisState, patch: Partial<EditorSettings>): void {
   if (typeof localStorage === "undefined") return;
   localStorage.setItem("mantis-settings", JSON.stringify({
@@ -192,15 +194,17 @@ export const useMantisStore = create<MantisState>((set, get) => ({
   setView: (view) => set({ view }),
   setMode: (mode) => set({ mode }),
   setWorkspace: (workspaceId, workspaceName, files, workspacePath) => {
+    saveSession(get());
     let session: Partial<Pick<MantisState, "tabs" | "activePath" | "secondaryActivePath" | "splitDirection">> = {};
     if (typeof localStorage !== "undefined" && workspacePath) {
       try { session = JSON.parse(localStorage.getItem(sessionKey(workspacePath)) ?? "{}"); } catch { session = {}; }
+      localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, JSON.stringify({ workspace_id: workspaceId, workspace_name: workspaceName, workspace_path: workspacePath }));
     }
     set({ workspaceId, workspaceName, workspacePath: workspacePath ?? null, files, tabs: session.tabs ?? [], activePath: session.activePath ?? null, secondaryActivePath: session.secondaryActivePath ?? null, splitDirection: session.splitDirection ?? null, closedTabs: [], selection: "", messages: [], conversationId: null, problems: [] });
   },
   setWorkspacePath: (workspacePath) => set((state) => { const normalized = workspacePath.trim(); saveSession(state); let session: Partial<Pick<MantisState, "tabs" | "activePath" | "secondaryActivePath" | "splitDirection">> = {}; if (typeof localStorage !== "undefined") { try { session = JSON.parse(localStorage.getItem(sessionKey(normalized)) ?? "{}"); } catch { session = {}; } } return { workspacePath: normalized, tabs: session.tabs ?? state.tabs, activePath: session.activePath ?? state.activePath, secondaryActivePath: session.secondaryActivePath ?? state.secondaryActivePath, splitDirection: session.splitDirection ?? state.splitDirection }; }),
   setFiles: (files) => set({ files }),
-  clearWorkspace: () => set((state) => { saveSession(state); return { workspaceId: null, workspaceName: null, workspacePath: null, files: [], tabs: [], activePath: null, secondaryActivePath: null, splitDirection: null, closedTabs: [], selection: "", messages: [], conversationId: null, problems: [] }; }),
+  clearWorkspace: () => set((state) => { saveSession(state); if (typeof localStorage !== "undefined") localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, "closed"); return { workspaceId: null, workspaceName: null, workspacePath: null, files: [], tabs: [], activePath: null, secondaryActivePath: null, splitDirection: null, closedTabs: [], selection: "", messages: [], conversationId: null, problems: [] }; }),
   openTab: (tab) => {
     const normalized = { ...tab, path: tab.path.replace(/\\/g, "/").replace(/^\.\//, "") };
     const existing = get().tabs.find((item) => item.path === normalized.path);

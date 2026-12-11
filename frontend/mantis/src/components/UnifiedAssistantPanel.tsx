@@ -38,7 +38,7 @@ function changeStats(change: ProposedChange): { additions: number; deletions: nu
   return { additions: change.additions, deletions: change.deletions };
 }
 
-export function UnifiedAssistantPanel() {
+export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: boolean }) {
   const { workspaceId, activePath, tabs, selection, files, messages, conversationId, addMessage, clearMessages, setConversation, setMessages, openTab, setFiles, refreshGit } = useMantisStore();
   const [assistantWidth, setAssistantWidth] = useState(() => {
     let saved = Number.NaN;
@@ -84,7 +84,7 @@ export function UnifiedAssistantPanel() {
     }
   };
 
-  useEffect(() => { void loadConversations().catch(() => undefined); }, [workspaceId]);
+  useEffect(() => { if (historyReady) void loadConversations().catch(() => undefined); }, [historyReady, workspaceId]);
 
   useEffect(() => {
     if (typeof api.models !== "function") return;

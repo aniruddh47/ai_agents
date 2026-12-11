@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, ExternalLink, GitBranch, GitFork, Github, GitPullRequest, LoaderCircle, LockKeyhole, Plus, RefreshCw, Star, UnlockKeyhole } from "lucide-react";
-import { githubApi, type GitHubAccount, type GitHubActions, type GitHubBranch, type GitHubCollaborator, type GitHubCommit, type GitHubCompare, type GitHubIssue, type GitHubIssueComment, type GitHubInsights, type GitHubNotification, type GitHubPullDetails, type GitHubPullRequest, type GitHubRelease, type GitHubRepository } from "../services/api";
+import { api, githubApi, type GitHubAccount, type GitHubActions, type GitHubBranch, type GitHubCollaborator, type GitHubCommit, type GitHubCompare, type GitHubIssue, type GitHubIssueComment, type GitHubInsights, type GitHubNotification, type GitHubPullDetails, type GitHubPullRequest, type GitHubRelease, type GitHubRepository } from "../services/api";
 
 type Tab = "overview" | "branches" | "commits" | "compare" | "issues" | "pulls" | "actions" | "releases" | "team" | "insights" | "notifications" | "context";
 const tabs: Array<{ id: Tab; label: string }> = [
@@ -15,7 +15,7 @@ function ask(label: string, initial = ""): string | null {
   return value?.trim() || null;
 }
 
-export function GitHubPanel() {
+export function GitHubPanel({ onOpenWorkspace }: { onOpenWorkspace?: (path: string) => Promise<void> }) {
   const [account, setAccount] = useState<GitHubAccount | null>(null);
   const [repositories, setRepositories] = useState<GitHubRepository[]>([]);
   const [selected, setSelected] = useState("");
@@ -24,6 +24,7 @@ export function GitHubPanel() {
   const [language, setLanguage] = useState("all");
   const [visibility, setVisibility] = useState("all");
   const [issueState, setIssueState] = useState<"open" | "closed" | "all">("open");
+  const [issueSearch, setIssueSearch] = useState("");
   const [pullState, setPullState] = useState<"open" | "closed" | "all">("open");
   const [branches, setBranches] = useState<GitHubBranch[]>([]);
   const [branch, setBranch] = useState("");
@@ -57,6 +58,7 @@ export function GitHubPanel() {
       setReauthRequired(false); setError(""); setNotice("");
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Could not reach the GitHub API.";
+      setNotice("");
       setError(message);
       if (/authorization expired|was revoked|reconnect the account|credentials cannot be decrypted/i.test(message)) setReauthRequired(true);
     }
@@ -89,7 +91,7 @@ export function GitHubPanel() {
     if (!account?.connected) return;
     if (tab === "branches" || tab === "commits" || tab === "compare" || tab === "pulls") void run(loadBranches);
     if (tab === "commits" && selected) void run(async () => setCommits(await githubApi.commits(selected, branch)));
-    if (tab === "issues" && selected) void run(async () => setIssues(await githubApi.issues(selected, issueState)));
+    if (tab === "issues" && selected) void run(async () => setIssues(await githubApi.issues(selected, issueState, issueSearch)));
     if (tab === "pulls" && selected) void run(async () => setPulls(await githubApi.pulls(selected, pullState)));
     if (tab === "actions" && selected) void run(async () => setActions(await githubApi.actions(selected)));
     if (tab === "releases" && selected) void run(async () => setReleases(await githubApi.releases(selected)));
@@ -97,20 +99,29 @@ export function GitHubPanel() {
     if (tab === "insights" && selected) void run(async () => setInsights(await githubApi.insights(selected)));
     if (tab === "notifications") void run(async () => setNotifications(await githubApi.notifications()));
     if (tab === "context" && selected) void run(async () => setRepoContext((await githubApi.repositoryContext(selected)).context));
-  }, [account?.connected, tab, selected, branch, issueState, pullState, loadBranches, run]);
+  }, [account?.connected, tab, selected, branch, issueState, issueSearch, pullState, loadBranches, run]);
 
   const languages = useMemo(() => [...new Set(repositories.map((repo) => repo.language).filter(Boolean))].sort(), [repositories]);
   const filtered = useMemo(() => repositories.filter((repo) => (language === "all" || repo.language === language) && (visibility === "all" || (visibility === "private") === repo.private)), [repositories, language, visibility]);
 
-  const connect = () => void run(async () => {
-    const { authorization_url } = await githubApi.oauthStart();
-    const popup = window.open(authorization_url, "github-oauth", "popup,width=720,height=760");
-    if (!popup) throw new Error("Allow popups for this local site to connect GitHub.");
-    setNotice("Finish GitHub authorization in the popup, then close it. This panel will refresh automatically.");
+  const connect = () => {
+    // Open synchronously in the click handler so browser popup blockers allow OAuth.
+    const popup = window.open("about:blank", "github-oauth", "popup,width=720,height=760");
+    if (!popup) { setError("Allow popups for this local site to reconnect GitHub."); return; }
+    void run(async () => {
+      try {
+        const { authorization_url } = await githubApi.oauthStart();
+        popup.location.href = authorization_url;
+      } catch (cause) {
+        popup.close();
+        throw cause;
+      }
+      setNotice("Complete GitHub authorization in the popup. It will close and refresh this panel after the callback succeeds.");
     const poll = window.setInterval(() => {
       if (popup.closed) { window.clearInterval(poll); setNotice("Checking the new GitHub connection…"); void refreshAccount(); }
     }, 800);
-  });
+    });
+  };
 
   const createRepository = () => {
     const name = ask("New repository name"); if (!name) return;
@@ -127,7 +138,7 @@ export function GitHubPanel() {
   const closeIssue = (issue: GitHubIssue) => {
     const state = issue.state === "open" ? "closed" : "open";
     if (!confirm(`${state === "closed" ? "Close" : "Reopen"} issue #${issue.number}?`)) return;
-    void run(async () => { await githubApi.updateIssue(selected, issue.number, { state }); setIssues(await githubApi.issues(selected, issueState)); });
+    void run(async () => { await githubApi.updateIssue(selected, issue.number, { state }); setIssues(await githubApi.issues(selected, issueState, issueSearch)); });
   };
   const issueComment = (issue: GitHubIssue) => {
     const body = ask(`Comment on issue #${issue.number}`); if (!body || !confirm(`Post this comment on issue #${issue.number}?`)) return;
@@ -155,7 +166,7 @@ export function GitHubPanel() {
 
   return <section className="side-panel github-panel">
     <div className="panel-heading"><span>GitHub</span><div className="panel-actions"><button onClick={() => void run(refreshAccount)} title="Refresh GitHub"><RefreshCw size={14} /></button><button onClick={() => void run(async () => { await githubApi.disconnect(); setAccount((old) => old ? { ...old, connected: false, username: "" } : null); setRepositories([]); })} title="Disconnect account"><UnlockKeyhole size={14} /></button></div></div>
-    <div className="github-account">{account.avatar_url && <img src={account.avatar_url} alt="" onError={(event) => { event.currentTarget.hidden = true; }} />}<strong>{account.username}</strong><span>Connected</span></div>
+    <div className="github-account">{account.avatar_url && <img src={account.avatar_url} alt="" onError={(event) => { event.currentTarget.hidden = true; }} />}<strong>{account.username}</strong><span className={reauthRequired ? "github-auth-expired" : ""}>{reauthRequired ? "Reauthorization required" : "Connected"}</span></div>
     {error && <p className="error-text">{error}</p>}{reauthRequired && <div className="github-reauth"><p>Your saved connection is no longer accepted by GitHub. Reauthorize to restore repository data.</p><button className="github-primary" disabled={busy} onClick={connect}><Github size={14} /> Reconnect GitHub</button></div>}{notice && <p className="github-notice">{notice}</p>}
     <div className="github-repos-heading"><strong>Repositories</strong><span>{filtered.length}</span><button onClick={() => setTab("notifications")} title="GitHub notifications"><Bell size={13} /></button><button onClick={createRepository} title="Create repository"><Plus size={14} /> New</button></div>
     <input className="github-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search repositories" aria-label="Search repositories" />
@@ -164,11 +175,31 @@ export function GitHubPanel() {
     {!selected && tab === "notifications" && <div className="github-content"><div className="github-content-heading"><strong>GitHub notifications</strong></div>{notifications.map((item) => <div className="github-item" key={item.id}><a href={item.html_url} target="_blank" rel="noreferrer"><strong>{item.unread ? "● " : ""}{item.title}</strong><small>{item.repository} · {item.reason}</small></a>{item.unread && <button className="github-read" onClick={() => void run(async () => { await githubApi.markNotificationRead(item.id); setNotifications((old) => old.map((value) => value.id === item.id ? { ...value, unread: false } : value)); })}>Mark read</button>}</div>)}{!notifications.length && !busy && <p className="github-muted">No notifications.</p>}</div>}
     {selected && <><nav className="github-tabs" aria-label="Repository views">{tabs.map((item) => <button key={item.id} className={tab === item.id ? "active" : ""} onClick={() => setTab(item.id)}>{item.id === "notifications" ? <Bell size={13} /> : item.label}</button>)}</nav>
       <div className="github-content">
-        {tab === "overview" && selectedRepo && <><div className="github-detail-title"><strong>{selectedRepo.full_name}</strong><a href={selectedRepo.html_url} target="_blank" rel="noreferrer" title="Open on GitHub"><ExternalLink size={13} /></a></div><p>{selectedRepo.description || "No description provided."}</p><div className="github-metrics"><span><Star size={13} />{selectedRepo.stars} stars</span><span><GitFork size={13} />{selectedRepo.forks} forks</span><span>{selectedRepo.open_issues} open issues</span></div><p className="github-muted">Default branch: {selectedRepo.default_branch || "unknown"}<br />Updated {selectedRepo.updated_at ? new Date(selectedRepo.updated_at).toLocaleDateString() : "unknown"}</p></>}
+        {tab === "overview" && selectedRepo && <><div className="github-detail-title"><strong>{selectedRepo.full_name}</strong><a href={selectedRepo.html_url} target="_blank" rel="noreferrer" title="Open on GitHub"><ExternalLink size={13} /></a></div><p>{selectedRepo.description || "No description provided."}</p><div className="github-metrics"><span><Star size={13} />{selectedRepo.stars} stars</span><span><GitFork size={13} />{selectedRepo.forks} forks</span><span>{selectedRepo.open_issues} open issues</span></div><p className="github-muted">Default branch: {selectedRepo.default_branch || "unknown"}<br />Updated {selectedRepo.updated_at ? new Date(selectedRepo.updated_at).toLocaleDateString() : "unknown"}</p><button className="github-primary" onClick={() => { const target = ask("Enter an absolute local folder path for the clone"); if (!target || !confirm(`Clone ${selectedRepo.full_name} to ${target}?`)) return; void run(async () => { await api.cloneRepository(selectedRepo.html_url, target); setNotice(`Cloned ${selectedRepo.full_name}. Opening the workspace…`); await onOpenWorkspace?.(target); }); }}><GitBranch size={13} /> Clone and open workspace</button></>}
         {tab === "branches" && <><div className="github-content-heading"><strong>Branches</strong><button onClick={() => { const name = ask("New branch name"); if (!name || !confirm(`Create branch “${name}” from the default branch?`)) return; void run(async () => { await githubApi.createBranch(selected, name); setBranches(await githubApi.branches(selected)); }); }}><Plus size={13} /> Branch</button></div>{branches.map((item) => <div className="github-item" key={item.name}><strong><GitBranch size={12} /> {item.name}</strong><small>{item.protected ? "Protected" : "Unprotected"}{item.name === selectedRepo?.default_branch ? " · default" : ""}</small></div>)}</>}
         {tab === "commits" && <><div className="github-content-heading"><strong>Recent commits</strong><select value={branch} onChange={(event) => setBranch(event.target.value)} aria-label="Commit branch">{branches.map((item) => <option key={item.name}>{item.name}</option>)}</select></div>{commits.map((item) => <a className="github-item" href={item.html_url} target="_blank" rel="noreferrer" key={item.sha}><strong>{item.message}</strong><small>{item.short_sha} · {item.author} · {item.date ? new Date(item.date).toLocaleString() : ""}</small></a>)}</>}
         {tab === "compare" && <><div className="github-content-heading"><strong>Compare branches</strong></div><div className="github-compare-controls"><select value={base} onChange={(event) => setBase(event.target.value)} aria-label="Base branch">{branches.map((item) => <option key={item.name}>{item.name}</option>)}</select><span>into</span><select value={head} onChange={(event) => setHead(event.target.value)} aria-label="Compare branch">{branches.map((item) => <option key={item.name}>{item.name}</option>)}</select><button disabled={!base || !head || base === head} onClick={() => void run(async () => setComparison(await githubApi.compare(selected, base, head)))}>Compare</button></div>{comparison && <><p className="github-muted">{comparison.status} · {comparison.ahead_by} ahead · {comparison.behind_by} behind · {comparison.total_commits} commits</p>{comparison.commits.map((item) => <a className="github-item" href={item.html_url} target="_blank" rel="noreferrer" key={item.sha}><strong>{item.message}</strong><small>{item.sha.slice(0, 7)} · {item.author}</small></a>)}</>}</>}
-        {tab === "issues" && <><div className="github-content-heading"><strong>Issues</strong><select value={issueState} onChange={(event) => setIssueState(event.target.value as "open" | "closed" | "all")} aria-label="Issue state"><option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option></select><button onClick={() => { const title = ask("Issue title"); if (!title) return; const body = window.prompt("Issue description") ?? ""; if (!confirm(`Create issue “${title}” in ${selected}?`)) return; void run(async () => { await githubApi.createIssue(selected, title, body); setIssues(await githubApi.issues(selected, issueState)); setNotice("Issue created."); }); }}><Plus size={13} /> New</button></div>{issues.map((item) => <div className="github-item" key={item.number}><a href={item.html_url} target="_blank" rel="noreferrer"><strong>#{item.number} {item.title}</strong><small>{item.author} · {item.labels.join(", ") || "no labels"}</small></a><div className="github-row-actions"><button onClick={() => closeIssue(item)}>{item.state === "open" ? "Close" : "Reopen"}</button><button onClick={() => { const title = ask("Update issue title", item.title); if (!title) return; const body = window.prompt("Update issue body", item.body) ?? item.body; const labels = window.prompt("Labels separated by commas", item.labels.join(", ")); if (!confirm(`Update issue #${item.number}?`)) return; void run(async () => { await githubApi.updateIssue(selected, item.number, { title, body, labels: labels === null ? undefined : labels.split(",").map((x) => x.trim()).filter(Boolean) }); setIssues(await githubApi.issues(selected, issueState)); }); }}>Edit</button><button onClick={() => issueComment(item)}>Comment</button><button onClick={() => void run(async () => setIssueComments({ number: item.number, values: await githubApi.issueComments(selected, item.number) }))}>Comments</button></div></div>)}{issueComments && <div className="github-details"><strong>Comments on #{issueComments.number}</strong>{issueComments.values.map((item) => <p key={item.id}><b>{item.author}</b>: {item.body}</p>)}</div>}{!issues.length && !busy && <p className="github-muted">No {issueState === "all" ? "" : issueState} issues.</p>}</>}
+        {tab === "issues" && <>
+          <div className="github-content-heading"><strong>Issues</strong><select value={issueState} onChange={(event) => setIssueState(event.target.value as "open" | "closed" | "all")} aria-label="Issue state"><option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option></select><button onClick={() => {
+            const title = ask("Issue title"); if (!title) return;
+            const body = window.prompt("Issue description") ?? "";
+            const labels = window.prompt("Labels separated by commas", "") ?? "";
+            const assignees = window.prompt("GitHub usernames to assign, separated by commas", "") ?? "";
+            if (!confirm(`Create issue \"${title}\" in ${selected}?`)) return;
+            void run(async () => { await githubApi.createIssue(selected, title, body, labels.split(",").map((value) => value.trim()).filter(Boolean), assignees.split(",").map((value) => value.trim()).filter(Boolean)); setIssues(await githubApi.issues(selected, issueState, issueSearch)); setNotice("Issue created."); });
+          }}><Plus size={13} /> New</button></div>
+          <input className="github-search" value={issueSearch} onChange={(event) => setIssueSearch(event.target.value)} placeholder="Search issues by title, body, number, or author" aria-label="Search issues" />
+          {issues.map((item) => <div className="github-item" key={item.number}><a href={item.html_url} target="_blank" rel="noreferrer"><strong>#{item.number} {item.title}</strong><small>{item.author} · {item.labels.join(", ") || "no labels"}</small></a><div className="github-row-actions"><button onClick={() => closeIssue(item)}>{item.state === "open" ? "Close" : "Reopen"}</button><button onClick={() => {
+            const title = ask("Update issue title", item.title); if (!title) return;
+            const body = window.prompt("Update issue body", item.body) ?? item.body;
+            const labels = window.prompt("Labels separated by commas", item.labels.join(", "));
+            const assignees = window.prompt("GitHub usernames assigned, separated by commas", "") ?? "";
+            if (!confirm(`Update issue #${item.number}?`)) return;
+            void run(async () => { await githubApi.updateIssue(selected, item.number, { title, body, labels: labels === null ? undefined : labels.split(",").map((value) => value.trim()).filter(Boolean), assignees: assignees.split(",").map((value) => value.trim()).filter(Boolean) }); setIssues(await githubApi.issues(selected, issueState, issueSearch)); });
+          }}>Edit</button><button onClick={() => issueComment(item)}>Comment</button><button onClick={() => void run(async () => setIssueComments({ number: item.number, values: await githubApi.issueComments(selected, item.number) }))}>Comments</button></div></div>)}
+          {issueComments && <div className="github-details"><strong>Comments on #{issueComments.number}</strong>{issueComments.values.map((item) => <p key={item.id}><b>{item.author}</b>: {item.body}</p>)}</div>}
+          {!issues.length && !busy && <p className="github-muted">No {issueState === "all" ? "matching" : issueState} issues.</p>}
+        </>}
         {tab === "pulls" && <><div className="github-content-heading"><strong>Pull requests</strong><select value={pullState} onChange={(event) => setPullState(event.target.value as "open" | "closed" | "all")} aria-label="Pull request state"><option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option></select><button onClick={createPull}><Plus size={13} /> New</button></div>{pulls.map((item) => <div className="github-item" key={item.number}><a href={item.html_url} target="_blank" rel="noreferrer"><strong>#{item.number} {item.title}{item.draft ? " · Draft" : ""}</strong><small>{item.author} · {item.head} → {item.base}</small></a><div className="github-row-actions"><button onClick={() => performPull(item, "details")}>Details</button><button onClick={() => performPull(item, "review")}>Review</button><button onClick={() => performPull(item, "comment")}>Comment</button>{item.state === "open" && <button onClick={() => performPull(item, "merge")}>Merge</button>}<button onClick={() => performPull(item, "close")}>{item.state === "open" ? "Close" : "Reopen"}</button></div></div>)}{pullDetails && <div className="github-details"><strong>#{pullDetails.number} {pullDetails.title}</strong><p>{pullDetails.body || "No description."}</p><p>{pullDetails.files.length} changed files · mergeable: {String(pullDetails.mergeable)}</p>{pullDetails.files.map((file) => <div key={file.path}><small>{file.status} · +{file.additions} / −{file.deletions} · {file.path}</small><pre>{file.patch}</pre></div>)}<strong>Reviews</strong>{pullDetails.reviews.map((review, i) => <p key={`${review.author}-${i}`}><b>{review.author}</b> · {review.state}: {review.body}</p>)}</div>}{!pulls.length && !busy && <p className="github-muted">No {pullState === "all" ? "" : pullState} pull requests.</p>}</>}
         {tab === "pulls" && pullDetails && issueComments?.number === pullDetails.number && <div className="github-details"><strong>Comments</strong>{issueComments.values.map((item) => <p key={item.id}><b>{item.author}</b>: {item.body}</p>)}{!issueComments.values.length && <p className="github-muted">No comments yet.</p>}</div>}
         {tab === "actions" && <><div className="github-content-heading"><strong>Workflow runs</strong><button onClick={() => { const workflow = ask(`Workflow ID or filename (${(actions?.workflows ?? []).map((item) => item.name).join(", ")})`); if (!workflow) return; const ref = ask("Branch/ref to run", selectedRepo?.default_branch ?? "main"); if (!ref || !confirm(`Dispatch workflow ${workflow} on ${ref}?`)) return; const raw = window.prompt("Workflow inputs as key=value pairs, separated by commas", "") ?? ""; const inputs = Object.fromEntries(raw.split(",").map((part) => part.split("=").map((v) => v.trim())).filter((pair) => pair.length === 2 && pair[0])); void run(async () => { await githubApi.dispatchWorkflow(selected, workflow, ref, inputs); setActions(await githubApi.actions(selected)); }); }}><Plus size={13} /> Run workflow</button></div>{actions?.workflows.map((workflow) => <div className="github-item" key={workflow.id}><strong>{workflow.name}</strong><small>{workflow.state} · {workflow.path}</small></div>)}{actions?.runs.map((item) => <div className="github-item" key={item.id}><a href={item.html_url} target="_blank" rel="noreferrer"><strong>{item.name || item.event} · {item.conclusion || item.status}</strong><small>{item.branch} · {new Date(item.created_at).toLocaleString()}</small></a><div className="github-row-actions"><button onClick={() => loadJobs(item.id)}>Jobs</button><button onClick={() => loadLogs(item.id)}>Logs</button><button onClick={() => { const action = item.status === "in_progress" || item.status === "queued" ? "cancel" : "rerun-failed-jobs"; if (!confirm(`${action === "cancel" ? "Cancel" : "Rerun failed jobs for"} workflow run ${item.id}?`)) return; void run(async () => { await githubApi.updateWorkflowRun(selected, item.id, action); setActions(await githubApi.actions(selected)); }); }}>{item.status === "in_progress" || item.status === "queued" ? "Cancel" : "Rerun failed"}</button></div>{jobs[item.id]?.map((job) => <p key={job.id} className="github-muted">{job.name}: {job.status} · {job.conclusion}</p>)}{logs[item.id] && <pre className="github-log">{logs[item.id]}</pre>}</div>)}{actions && !actions.runs.length && <p className="github-muted">No workflow runs found.</p>}</>}

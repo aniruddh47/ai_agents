@@ -7,6 +7,8 @@ import base64
 import os
 import re
 import sqlite3
+import asyncio
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -28,9 +30,16 @@ class GitHubIntegration:
     def __init__(self, settings: Any | None = None) -> None:
         self.client_id = (getattr(settings, "github_client_id", "") or os.getenv("GITHUB_CLIENT_ID", "")).strip()
         self.client_secret = (getattr(settings, "github_client_secret", "") or os.getenv("GITHUB_CLIENT_SECRET", "")).strip()
-        self.redirect_uri = (getattr(settings, "github_callback_url", "") or os.getenv("GITHUB_CALLBACK_URL") or os.getenv("GITHUB_OAUTH_REDIRECT_URI") or "http://127.0.0.1:8000/api/v1/github/oauth/callback").strip()
+        self.redirect_uri = (
+            getattr(settings, "github_callback_url", "")
+            or getattr(settings, "github_oauth_redirect_uri", "")
+            or os.getenv("GITHUB_CALLBACK_URL")
+            or os.getenv("GITHUB_OAUTH_REDIRECT_URI")
+            or "http://127.0.0.1:8001/api/v1/github/oauth/callback"
+        ).strip()
         self.encryption_key = (getattr(settings, "github_token_encryption_key", "") or os.getenv("GITHUB_TOKEN_ENCRYPTION_KEY", "")).strip()
         self.database = Path(getattr(settings, "github_token_db_path", "") or os.getenv("GITHUB_TOKEN_DB_PATH", "instance/github.sqlite3")).expanduser().resolve()
+        self._refresh_lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
@@ -59,6 +68,11 @@ class GitHubIntegration:
             except OSError:
                 pass
         connection.execute("CREATE TABLE IF NOT EXISTS github_connection (id INTEGER PRIMARY KEY CHECK (id = 1), username TEXT NOT NULL, avatar_url TEXT NOT NULL, token BLOB NOT NULL, connected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(github_connection)")}
+        if "refresh_token" not in columns:
+            connection.execute("ALTER TABLE github_connection ADD COLUMN refresh_token BLOB")
+        if "expires_at" not in columns:
+            connection.execute("ALTER TABLE github_connection ADD COLUMN expires_at REAL")
         connection.commit()
         return connection
 
@@ -86,7 +100,7 @@ class GitHubIntegration:
     def authorization_url(self, state: str, *, select_account: bool = False) -> str:
         if not self.configured:
             raise GitHubIntegrationError("Configure GitHub OAuth credentials and a token encryption key on the server")
-        parameters = {"client_id": self.client_id, "redirect_uri": self.redirect_uri, "scope": "repo read:user workflow notifications", "state": state}
+        parameters = {"client_id": self.client_id, "redirect_uri": self.redirect_uri, "scope": "repo read:user workflow notifications offline_access", "state": state}
         if select_account:
             parameters["prompt"] = "select_account"
         return self.AUTHORIZE + "?" + urlencode(parameters)
@@ -112,8 +126,12 @@ class GitHubIntegration:
         if not username:
             raise GitHubIntegrationError("GitHub profile response did not include a username")
         encrypted = self._cipher().encrypt(token.encode("utf-8"))
+        refresh_token = token_data.get("refresh_token")
+        encrypted_refresh = self._cipher().encrypt(str(refresh_token).encode("utf-8")) if refresh_token else None
+        expires_in = token_data.get("expires_in")
+        expires_at = time.time() + int(expires_in) if expires_in else None
         with self._connection() as connection:
-            connection.execute("INSERT INTO github_connection (id, username, avatar_url, token) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET username=excluded.username, avatar_url=excluded.avatar_url, token=excluded.token, connected_at=CURRENT_TIMESTAMP", (username, str(profile.get("avatar_url", "")), encrypted))
+            connection.execute("INSERT INTO github_connection (id, username, avatar_url, token, refresh_token, expires_at) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET username=excluded.username, avatar_url=excluded.avatar_url, token=excluded.token, refresh_token=excluded.refresh_token, expires_at=excluded.expires_at, connected_at=CURRENT_TIMESTAMP", (username, str(profile.get("avatar_url", "")), encrypted, encrypted_refresh, expires_at))
         return self.account()
 
     async def disconnect(self) -> bool:
@@ -140,15 +158,51 @@ class GitHubIntegration:
         except (InvalidToken, UnicodeDecodeError):
             raise GitHubIntegrationError("Stored GitHub credentials cannot be decrypted; reconnect the account") from None
 
+    async def _refresh_access_token(self, failed_token: str) -> str:
+        async with self._refresh_lock:
+            with self._connection() as connection:
+                row = connection.execute("SELECT token, refresh_token FROM github_connection WHERE id=1").fetchone()
+            if not row:
+                raise GitHubIntegrationError("Connect a GitHub account first")
+            try:
+                current = self._cipher().decrypt(row[0]).decode("utf-8")
+                if current != failed_token:
+                    return current
+                refresh_token = self._cipher().decrypt(row[1]).decode("utf-8") if row[1] else ""
+            except (InvalidToken, UnicodeDecodeError):
+                raise GitHubIntegrationError("Stored GitHub credentials cannot be decrypted; reconnect the account") from None
+            if not refresh_token:
+                raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
+            try:
+                async with httpx.AsyncClient(timeout=20) as client:
+                    response = await client.post(self.TOKEN, headers={"Accept": "application/json"}, data={"client_id": self.client_id, "client_secret": self.client_secret, "grant_type": "refresh_token", "refresh_token": refresh_token})
+                    response.raise_for_status()
+                    data = response.json()
+            except httpx.HTTPError:
+                raise GitHubIntegrationError("Could not refresh GitHub authorization; reconnect the account") from None
+            new_token = data.get("access_token")
+            new_refresh = data.get("refresh_token")
+            if not new_token or not new_refresh:
+                raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
+            cipher = self._cipher()
+            expires_in = data.get("expires_in")
+            expires_at = time.time() + int(expires_in) if expires_in else None
+            with self._connection() as connection:
+                connection.execute("UPDATE github_connection SET token=?, refresh_token=?, expires_at=? WHERE id=1", (cipher.encrypt(str(new_token).encode()), cipher.encrypt(str(new_refresh).encode()), expires_at))
+            return str(new_token)
+
     async def api(self, method: str, path: str, **kwargs: Any) -> Any:
         token = self._token()
         headers = kwargs.pop("headers", {})
-        headers.update({"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+        headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
         try:
             async with httpx.AsyncClient(timeout=25) as client:
-                response = await client.request(method, f"{self.API}{path}", headers=headers, **kwargs)
+                response = await client.request(method, f"{self.API}{path}", headers={**headers, "Authorization": f"Bearer {token}"}, **kwargs)
                 if response.status_code == 401:
-                    raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
+                    token = await self._refresh_access_token(token)
+                    response = await client.request(method, f"{self.API}{path}", headers={**headers, "Authorization": f"Bearer {token}"}, **kwargs)
+                    if response.status_code == 401:
+                        raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
                 response.raise_for_status()
                 return response.json() if response.content else {}
         except httpx.HTTPStatusError as exc:
@@ -323,9 +377,10 @@ class GitHubIntegration:
             raise GitHubIntegrationError("Merge method must be merge, squash, or rebase")
         return await self.api("PUT", self._repo_path(repository) + f"/pulls/{number}/merge", json={"merge_method": method})
 
-    async def issues(self, repository: str, state: str = "open") -> list[dict[str, Any]]:
+    async def issues(self, repository: str, state: str = "open", search: str = "") -> list[dict[str, Any]]:
         values = await self.api("GET", self._repo_path(repository) + "/issues", params={"state": state, "sort": "updated", "direction": "desc", "per_page": 100})
-        return [{"number": item["number"], "title": item["title"], "body": item.get("body") or "", "state": item["state"], "author": item.get("user", {}).get("login", ""), "labels": [label.get("name", "") for label in item.get("labels", [])], "updated_at": item.get("updated_at", ""), "html_url": item.get("html_url", "")} for item in values if "pull_request" not in item]
+        search = search.casefold().strip()
+        return [{"number": item["number"], "title": item["title"], "body": item.get("body") or "", "state": item["state"], "author": item.get("user", {}).get("login", ""), "labels": [label.get("name", "") for label in item.get("labels", [])], "updated_at": item.get("updated_at", ""), "html_url": item.get("html_url", "")} for item in values if "pull_request" not in item and (not search or search in f"{item.get('number', '')} {item.get('title', '')} {item.get('body', '')} {item.get('user', {}).get('login', '')}".casefold())]
 
     async def create_issue(self, repository: str, title: str, body: str, labels: list[str], assignees: list[str]) -> dict[str, Any]:
         item = await self.api("POST", self._repo_path(repository) + "/issues", json={"title": title, "body": body, "labels": labels, "assignees": assignees})
@@ -363,12 +418,15 @@ class GitHubIntegration:
     async def workflow_run_logs(self, repository: str, run_id: int) -> str:
         token = self._token()
         url = f"{self.API}{self._repo_path(repository)}/actions/runs/{run_id}/logs"
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         try:
             async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-                response = await client.get(url, headers=headers)
+                response = await client.get(url, headers={**headers, "Authorization": f"Bearer {token}"})
                 if response.status_code == 401:
-                    raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
+                    token = await self._refresh_access_token(token)
+                    response = await client.get(url, headers={**headers, "Authorization": f"Bearer {token}"})
+                    if response.status_code == 401:
+                        raise GitHubIntegrationError("GitHub authorization expired or was revoked; reconnect the account")
                 if response.status_code == 403 and response.headers.get("x-ratelimit-remaining") == "0":
                     raise GitHubIntegrationError("GitHub API rate limit reached while reading workflow logs")
                 if response.status_code not in {200, 302}:

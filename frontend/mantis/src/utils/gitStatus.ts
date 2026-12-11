@@ -10,7 +10,7 @@ export interface GitStatusGroups {
 export function groupGitFiles(status: GitStatus | null): GitStatusGroups {
   return {
     staged: status?.staged ?? [],
-    changes: status?.changes?.filter((item) => item.section !== "staged_and_changed") ?? [],
+    changes: status?.changes ?? [],
     untracked: status?.untracked ?? [],
     conflicts: status?.conflicts ?? [],
   };

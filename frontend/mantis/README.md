@@ -23,25 +23,25 @@ Then from `frontend/mantis`, start Vite:
 ```
 
 Open `http://127.0.0.1:5173/`. Vite proxies `/api` to `http://127.0.0.1:8000`.
-The current branch backend exposes the GitHub integration API; other Mantis IDE
-views require the separate development backend endpoints and will report offline
-until those endpoints are available.
+The backend serves the Mantis workspace, Git source control, and GitHub integration
+APIs used by the frontend.
 
 To enable GitHub OAuth, set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
 `GITHUB_CALLBACK_URL` (the registered callback URL, defaulting to
 `http://127.0.0.1:8000/api/v1/github/oauth/callback`) and a valid Fernet
 `GITHUB_TOKEN_ENCRYPTION_KEY` in the repository root `.env`, then restart the
 backend. Open the GitHub view in the activity bar and refresh the connection
-after completing OAuth.
+after completing OAuth. If the panel reports that authorization expired or was
+revoked, choose **Reconnect GitHub** and complete the popup flow. GitHub tokens
+are stored encrypted in the local SQLite database and are refreshed by reconnecting.
 
 In a browser, `Open Folder...` asks for an absolute local path because browser
 security does not expose the native Windows folder picker. Set
 `MANTIS_WORKSPACE_ROOTS` in `.env` to a semicolon-separated allowlist for a
 restricted deployment.
 
-The Electron shell and its TypeScript files are included. Its existing launcher
-expects the Mantis development backend health and session endpoints on port 8001;
-those endpoints are not present in this branch's GitHub-only backend yet.
+The Electron shell and its TypeScript files are included. Its launcher starts the
+Mantis backend on port 8001.
 
 Use one command from `frontend/mantis`. It builds the renderer, starts FastAPI with the repository `.venv` on `127.0.0.1:8001`, waits for `/health`, and then opens the Electron desktop window:
 

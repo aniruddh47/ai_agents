@@ -71,6 +71,7 @@ export interface GitFileStatus {
   index: string;
   worktree: string;
   path: string;
+  original_path?: string | null;
   section?: "staged" | "changes" | "untracked" | "conflicts" | "staged_and_changed";
   conflict?: boolean;
 }
@@ -78,6 +79,7 @@ export interface GitFileStatus {
 export interface GitStatus {
   is_repository: boolean;
   branch: string | null;
+  upstream?: string | null;
   ahead?: number;
   behind?: number;
   files: GitFileStatus[];
@@ -89,8 +91,12 @@ export interface GitStatus {
 
 export interface GitCommit {
   hash: string;
+  short_hash?: string;
+  author?: string;
   date: string;
   message: string;
+  parents?: string;
+  graph?: string;
 }
 
 export interface ChatMessage {
