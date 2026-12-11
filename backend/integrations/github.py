@@ -238,6 +238,32 @@ class GitHubIntegration:
         values = await self.api("GET", self._repo_path(repository) + "/branches", params={"per_page": 100})
         return [{"name": item["name"], "protected": bool(item.get("protected"))} for item in values]
 
+    async def commits(self, repository: str, branch: str = "") -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"per_page": 50}
+        if branch:
+            params["sha"] = branch
+        values = await self.api("GET", self._repo_path(repository) + "/commits", params=params)
+        return [{"sha": item.get("sha", ""), "short_sha": str(item.get("sha", ""))[:7], "message": (item.get("commit", {}).get("message", "").splitlines() or [""])[0], "author": (item.get("author") or {}).get("login") or item.get("commit", {}).get("author", {}).get("name", ""), "date": item.get("commit", {}).get("author", {}).get("date", ""), "html_url": item.get("html_url", "")} for item in values]
+
+    async def compare_branches(self, repository: str, base: str, head: str) -> dict[str, Any]:
+        compare_path = f"{self._repo_path(repository)}/compare/{quote(base, safe='')}...{quote(head, safe='')}"
+        value = await self.api("GET", compare_path)
+        commits = value.get("commits", [])
+        return {"status": value.get("status", "unknown"), "ahead_by": value.get("ahead_by", 0), "behind_by": value.get("behind_by", 0), "total_commits": value.get("total_commits", len(commits)), "commits": [{"sha": item.get("sha", ""), "message": (item.get("commit", {}).get("message", "").splitlines() or [""])[0], "author": (item.get("author") or {}).get("login") or item.get("commit", {}).get("author", {}).get("name", ""), "html_url": item.get("html_url", "")} for item in commits[:50]]}
+
+    async def collaborators(self, repository: str) -> list[dict[str, Any]]:
+        values = await self.api("GET", self._repo_path(repository) + "/collaborators", params={"per_page": 100})
+        return [{"login": item.get("login", ""), "avatar_url": item.get("avatar_url", ""), "html_url": item.get("html_url", ""), "permission": item.get("role_name") or item.get("permissions", {}).get("admin") and "admin" or item.get("permissions", {}).get("push") and "write" or item.get("permissions", {}).get("triage") and "triage" or item.get("permissions", {}).get("pull") and "read" or "unknown"} for item in values]
+
+    async def repository_insights(self, repository: str) -> dict[str, Any]:
+        root = self._repo_path(repository)
+        metadata, contributors, commits = await asyncio.gather(
+            self.api("GET", root),
+            self.api("GET", root + "/contributors", params={"per_page": 100}),
+            self.api("GET", root + "/commits", params={"per_page": 30}),
+        )
+        return {"stars": int(metadata.get("stargazers_count") or 0), "forks": int(metadata.get("forks_count") or 0), "watchers": int(metadata.get("subscribers_count") or metadata.get("watchers_count") or 0), "open_issues": int(metadata.get("open_issues_count") or 0), "contributors": len(contributors), "top_contributors": [{"login": item.get("login", ""), "contributions": item.get("contributions", 0), "html_url": item.get("html_url", "")} for item in contributors[:10]], "recent_commit_count": len(commits), "recent_commits": [{"sha": item.get("sha", ""), "message": (item.get("commit", {}).get("message", "").splitlines() or [""])[0], "date": item.get("commit", {}).get("author", {}).get("date", "")} for item in commits[:10]]}
+
     async def create_branch(self, repository: str, name: str) -> dict[str, str]:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", name) or name.endswith(("/", ".")) or ".." in name or "//" in name or "@{" in name:
             raise GitHubIntegrationError("Enter a valid branch name")

@@ -48,6 +48,16 @@ class GitHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
         path = request.url.path
         if path == "/user/repos":
             return httpx.Response(200, json=[{"id": 4, "name": "demo", "full_name": "owner/demo", "private": True, "default_branch": "main", "permissions": {"admin": True}}])
+        if path == "/repos/owner/demo" and request.method == "GET":
+            return httpx.Response(200, json={"stargazers_count": 12, "forks_count": 3, "watchers_count": 12, "subscribers_count": 5, "open_issues_count": 2})
+        if path == "/repos/owner/demo/commits":
+            return httpx.Response(200, json=[{"sha": "abcdef1234567", "commit": {"message": "Add feature\nDetails", "author": {"name": "Contributor", "date": "2025-01-02T00:00:00Z"}}, "author": None, "html_url": "https://github.com/owner/demo/commit/abcdef1234567"}])
+        if path == "/repos/owner/demo/compare/main...feature":
+            return httpx.Response(200, json={"status": "ahead", "ahead_by": 1, "behind_by": 0, "total_commits": 1, "commits": [{"sha": "abcdef1234567", "commit": {"message": "Add feature", "author": {"name": "Contributor"}}, "author": None, "html_url": "https://github.com/owner/demo/commit/abcdef1234567"}]})
+        if path == "/repos/owner/demo/collaborators":
+            return httpx.Response(200, json=[{"login": "teammate", "role_name": "write", "permissions": {"push": True}, "html_url": "https://github.com/teammate"}])
+        if path == "/repos/owner/demo/contributors":
+            return httpx.Response(200, json=[{"login": "teammate", "contributions": 6, "html_url": "https://github.com/teammate"}])
         if path == "/repos/owner/demo/pulls/7":
             return httpx.Response(200, json={"number": 7, "title": "Example PR", "body": "description", "state": "open", "head": {"ref": "feature"}, "base": {"ref": "main"}, "user": {"login": "contributor"}, "mergeable": True})
         if path == "/repos/owner/demo/pulls/7/files":
@@ -76,6 +86,17 @@ class GitHubIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_rest_views_updates_and_notifications_use_authenticated_api_client(self) -> None:
         repositories = await self.integration.repositories("demo")
         self.assertEqual(repositories[0]["full_name"], "owner/demo")
+
+        commits = await self.integration.commits("owner/demo", "feature")
+        self.assertEqual(commits[0]["short_sha"], "abcdef1")
+        self.assertEqual(commits[0]["author"], "Contributor")
+        comparison = await self.integration.compare_branches("owner/demo", "main", "feature")
+        self.assertEqual(comparison["ahead_by"], 1)
+        collaborators = await self.integration.collaborators("owner/demo")
+        self.assertEqual(collaborators[0]["permission"], "write")
+        insights = await self.integration.repository_insights("owner/demo")
+        self.assertEqual(insights["stars"], 12)
+        self.assertEqual(insights["contributors"], 1)
 
         pull = await self.integration.pull_request_details("owner/demo", 7)
         self.assertEqual(pull["files"][0]["path"], "src/app.py")

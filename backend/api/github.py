@@ -196,6 +196,26 @@ async def branches(repository: str, request: Request, _: None = Depends(_require
     return await _run(_client(request).branches(repository))
 
 
+@router.get("/commits")
+async def commits(repository: str, request: Request, branch: str = "", _: None = Depends(_require_access)) -> list[dict[str, Any]]:
+    return await _run(_client(request).commits(repository, branch))
+
+
+@router.get("/compare")
+async def compare_branches(repository: str, base: str, head: str, request: Request, _: None = Depends(_require_access)) -> dict[str, Any]:
+    return await _run(_client(request).compare_branches(repository, base, head))
+
+
+@router.get("/collaborators")
+async def collaborators(repository: str, request: Request, _: None = Depends(_require_access)) -> list[dict[str, Any]]:
+    return await _run(_client(request).collaborators(repository))
+
+
+@router.get("/insights")
+async def repository_insights(repository: str, request: Request, _: None = Depends(_require_access)) -> dict[str, Any]:
+    return await _run(_client(request).repository_insights(repository))
+
+
 @router.post("/branches")
 async def create_branch(payload: BranchRequest, request: Request, _: None = Depends(_require_access)) -> dict[str, Any]:
     _confirmed(payload.confirmed)
