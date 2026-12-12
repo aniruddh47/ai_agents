@@ -3,7 +3,7 @@ import { DiffEditor } from "@monaco-editor/react";
 import { Check, Clock3, Copy, Ellipsis, FilePlus2, Pencil, Plus, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
 import { api } from "../services/api";
 import { useMantisStore } from "../stores/useMantisStore";
-import type { AgentTask, ChatMessage, Conversation, ProposedChange } from "../types/models";
+import type { AgentTask, ChatMessage, Conversation, MemoryState, ProposedChange } from "../types/models";
 import { AGENT_NAME } from "../brand";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { fileLanguage } from "../utils/fileLanguage";
@@ -62,6 +62,7 @@ export function UnifiedAssistantPanel() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [originals, setOriginals] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  const [memory, setMemory] = useState<MemoryState | null>(null);
   const reportedTask = useRef<string | null>(null);
   const active = tabs.find((tab) => tab.path === activePath);
   const running = Boolean(task && ["running", "pending_command"].includes(task.status));
@@ -83,7 +84,16 @@ export function UnifiedAssistantPanel() {
     }
   };
 
+  const loadMemory = async () => {
+    if (!workspaceId || typeof api.memory !== "function") {
+      setMemory(null);
+      return;
+    }
+    setMemory(await api.memory(workspaceId));
+  };
+
   useEffect(() => { void loadConversations().catch(() => undefined); }, [workspaceId]);
+  useEffect(() => { void loadMemory().catch((reason) => setError(reason instanceof Error ? reason.message : "Project memory could not be loaded")); }, [workspaceId]);
 
   useEffect(() => {
     if (typeof api.models !== "function") return;
@@ -146,6 +156,7 @@ export function UnifiedAssistantPanel() {
     const content = task.status === "failed" ? task.error ?? "The task failed." : task.status === "cancelled" ? "The task was cancelled." : task.status === "rejected" ? task.error ?? "The request was rejected." : task.changes ? `Changes are ready: ${task.changes.summary}` : task.plan || "Done.";
     void addMessage({ id: `${task.task_id}-result`, role: "assistant", content, intent: task.changes ? "small_edit" : undefined });
     void loadConversations().catch(() => undefined);
+    void loadMemory().catch(() => undefined);
   }, [task]);
 
   const resize = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -277,6 +288,27 @@ export function UnifiedAssistantPanel() {
   };
 
   const stop = async () => { if (task) setTask(await api.cancelAgent(task.task_id)); };
+  const approveMemory = async (proposalId: string) => {
+    if (!workspaceId) return;
+    try {
+      await api.approveMemory(workspaceId, proposalId);
+      await loadMemory();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "The memory proposal could not be approved"); }
+  };
+  const rejectMemory = async (proposalId: string) => {
+    if (!workspaceId) return;
+    try {
+      await api.rejectMemory(workspaceId, proposalId);
+      await loadMemory();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "The memory proposal could not be rejected"); }
+  };
+  const forgetMemory = async (fact: string) => {
+    if (!workspaceId) return;
+    try {
+      await api.proposeMemory(workspaceId, { action: "remove", fact, existing_fact: fact, reason: "Requested by the user from the project memory panel." });
+      await loadMemory();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "The memory removal could not be proposed"); }
+  };
   const approveCommand = async () => {
     if (!task) return;
     if (alwaysAllowCommand && task.pending_command) localStorage.setItem(`mantis-command:${workspaceId}`, task.pending_command.command.join(" "));
@@ -312,6 +344,17 @@ export function UnifiedAssistantPanel() {
         {moreOpen && <div className="assistant-more-menu"><button onClick={() => { void clearMessages(); setMoreOpen(false); }}>Clear conversation</button><button onClick={() => { setInput("/plan "); setMoreOpen(false); }}>Start with a plan</button></div>}
       </header>
       <div className="chat-history codex-history">
+        {memory && (memory.entries.length > 0 || memory.proposals.length > 0) && <details className="memory-panel">
+          <summary>Project memory <span>{memory.proposals.length} pending</span></summary>
+          {memory.proposals.map((proposal) => <section className="memory-proposal" key={proposal.proposal_id}>
+            <strong>{proposal.action === "add" ? "Remember" : proposal.action === "update" ? "Update" : "Forget"}</strong>
+            <p>{proposal.fact}</p>
+            {proposal.existing_fact && <small>Replaces: {proposal.existing_fact}</small>}
+            <small>{proposal.reason}</small>
+            <div className="change-actions"><button onClick={() => void approveMemory(proposal.proposal_id)}><Check size={13} />Approve</button><button onClick={() => void rejectMemory(proposal.proposal_id)}><X size={13} />Reject</button></div>
+          </section>)}
+          {memory.entries.length > 0 && <section className="memory-entries"><strong>Current facts</strong>{memory.entries.map((fact) => <div key={fact}><span>{fact}</span><button onClick={() => void forgetMemory(fact)} title={`Forget ${fact}`}>Forget</button></div>)}</section>}
+        </details>}
         {messages.map((message, index) => <article key={message.id} className={`chat-message ${message.role}`}><div className="message-label">{message.role === "assistant" && (index === 0 || messages[index - 1]?.role !== "assistant") ? AGENT_NAME : message.role === "user" ? "You" : ""}</div><div className="message-content">{message.role === "assistant" ? <MarkdownMessage content={message.content} onApplyCode={applyCode} /> : message.content}</div><div className="message-actions">{message.role === "assistant" && index === messages.length - 1 && <><button onClick={() => void navigator.clipboard?.writeText(message.content)} title="Copy message"><Copy size={13} /></button><button onClick={retry}>Regenerate</button></>}{message.role === "user" && index === messages.length - 1 && <button onClick={() => setInput(message.content)}>Edit and resend</button>}</div></article>)}
         {task && <>
           <details className="assistant-activity" open={running}><summary>{running ? "Working…" : "Activity"}</summary>{task.progress.map((item, index) => <div key={`${item}-${index}`}>{item}</div>)}{task.changes?.changes.map((change) => <button className="activity-file" key={`activity-${change.change_id}`} onClick={() => void openFile(change.path)}>Read {change.path}</button>)}</details>

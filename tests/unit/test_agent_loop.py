@@ -10,6 +10,7 @@ from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop, MAX_STEPS
 from backend.services.agent_service import AgentService
+from backend.services.agent_task_store import AgentTaskStore
 from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
 
@@ -60,7 +61,7 @@ async def test_agent_stages_edit_and_reaches_pending_approval(tmp_path):
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace), task_store=AgentTaskStore(tmp_path / "tasks.sqlite3"))
 
     started = await service.start("agent-test", workspace_id, "Update the answer", "")
     assert started.status == "running"
@@ -181,7 +182,7 @@ async def test_agent_stages_changes_and_pauses_for_explicit_command_approval(tmp
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace), task_store=AgentTaskStore(tmp_path / "tasks.sqlite3"))
     started = await service.start("command-agent", workspace_id, "Update and validate", "")
     assert started.status == "running"
     result = await wait_for_status(service, "command-agent", "pending_command")
@@ -221,7 +222,7 @@ async def test_cancel_during_run_sets_cancelled_status(tmp_path):
     )
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace), task_store=AgentTaskStore(tmp_path / "tasks.sqlite3"))
 
     started = await service.start("cancel-test", workspace_id, "Wait", "")
     assert started.status == "running"
@@ -242,7 +243,7 @@ async def test_agent_can_pause_for_user_and_resume(tmp_path):
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace), task_store=AgentTaskStore(tmp_path / "tasks.sqlite3"))
     await service.start("question-task", workspace_id, "Wait", "")
     # The deterministic test request is treated as a concrete task and the model asks for clarification.
     result = await wait_for_status(service, "question-task", "awaiting_user")
@@ -257,7 +258,7 @@ async def test_multi_step_task_waits_for_plan_approval(tmp_path):
     gateway, _ = gateway_for([{"content": "done"}])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = AgentService(gateway, workspace, EditService(gateway, workspace), task_store=AgentTaskStore(tmp_path / "tasks.sqlite3"))
     started = await service.start("plan-task", workspace_id, "Build a todo CLI app", "")
     assert started.status == "pending_plan"
     assert started.checklist

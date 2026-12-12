@@ -59,6 +59,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .panel-heading > span:first-child { color: var(--text); font-weight: 600; }
 .panel-actions { display: flex; gap: 2px; }
 .panel-actions button, .panel-heading button { display: grid; place-items: center; padding: 5px; border-radius: var(--radius); color: var(--text-muted); }
+.index-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 8px 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-muted); font-size: 10px; }
+.index-status span { color: var(--text); font-weight: 600; }
+.index-status small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel-actions button:hover, .panel-heading button:hover { color: var(--text); background: var(--hover); }
 .workspace-picker { display: flex; align-items: center; gap: 7px; width: 100%; padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--text); text-align: left; }
 .workspace-picker span { flex: 1; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -236,6 +239,18 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .assistant-activity summary { padding: 3px 8px; cursor: pointer; color: var(--text); }
 .assistant-activity > div, .assistant-activity .activity-file { display: block; width: 100%; padding: 3px 8px; color: var(--text-muted); text-align: left; font-size: 10px; }
 .activity-file:hover { color: var(--text); text-decoration: underline; }
+.memory-panel { margin: 0 0 14px; border: 1px solid var(--border); border-radius: var(--radius); font-size: 11px; }
+.memory-panel > summary { display: flex; justify-content: space-between; padding: 8px; cursor: pointer; color: var(--text); font-weight: 600; list-style: none; }
+.memory-panel > summary::-webkit-details-marker { display: none; }
+.memory-panel > summary span { color: var(--text-muted); font-weight: 400; }
+.memory-proposal, .memory-entries { padding: 8px; border-top: 1px solid var(--border); }
+.memory-proposal p { margin: 5px 0; color: var(--text); }
+.memory-proposal small { display: block; margin-top: 3px; color: var(--text-muted); overflow-wrap: anywhere; }
+.memory-entries > strong { display: block; margin-bottom: 4px; }
+.memory-entries > div { display: flex; align-items: flex-start; gap: 6px; padding: 4px 0; }
+.memory-entries > div span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.memory-entries > div button { flex: none; color: var(--text-muted); font-size: 10px; }
+.memory-entries > div button:hover { color: var(--error); }
 .codex-plan, .codex-question, .codex-command, .codex-changes { margin: 8px 0 12px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--white); font-size: 11px; }
 .codex-plan pre { max-height: 160px; overflow: auto; margin: 8px 0; white-space: pre-wrap; font: 11px/1.45 var(--font-code); }
 .codex-question textarea, .codex-change-row textarea { width: 100%; min-height: 48px; margin-top: 8px; resize: vertical; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); background: var(--white); font: 11px/1.4 var(--font-code); }

@@ -1,5 +1,7 @@
 """Pydantic contracts for Mantis development requests."""
 
+from __future__ import annotations
+
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -124,6 +126,26 @@ class SearchResult(BaseModel):
     path: str
     line: int
     preview: str
+
+
+class CodeSymbol(BaseModel):
+    path: str
+    name: str
+    kind: str
+    line: int
+    column: int
+    signature: str
+    container: str = ""
+
+
+class CodeIndexStatus(BaseModel):
+    status: Literal["not_indexed", "indexing", "ready", "error"]
+    workspace_root: str
+    indexed_at: str | None = None
+    file_count: int = 0
+    symbol_count: int = 0
+    chunk_count: int = 0
+    error: str | None = None
 
 
 class ReplaceRequest(SearchRequest):
@@ -290,6 +312,8 @@ class AgentTaskResponse(BaseModel):
     options: list[str] = Field(default_factory=list)
     model_profile: str = "general"
     model_used: str | None = None
+    memory_proposals: list[MemoryProposal] = Field(default_factory=list)
+    memory_error: str | None = None
 
 
 class GitFileStatus(BaseModel):
@@ -382,3 +406,32 @@ class ChatResult(BaseModel):
     usage: dict[str, int]
     latency_ms: float
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+MemoryAction = Literal["add", "update", "remove"]
+MemoryProposalStatus = Literal["pending", "approved", "rejected"]
+
+
+class MemoryProposalRequest(BaseModel):
+    action: MemoryAction
+    fact: str = Field(min_length=1, max_length=500)
+    reason: str = Field(min_length=1, max_length=2_000)
+    existing_fact: str | None = Field(default=None, max_length=500)
+
+
+class MemoryProposal(BaseModel):
+    proposal_id: str
+    workspace_key: str
+    action: MemoryAction
+    fact: str
+    reason: str
+    existing_fact: str | None = None
+    status: MemoryProposalStatus
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class MemoryState(BaseModel):
+    content: str
+    entries: list[str] = Field(default_factory=list)
+    proposals: list[MemoryProposal] = Field(default_factory=list)

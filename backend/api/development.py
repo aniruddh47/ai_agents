@@ -53,6 +53,11 @@ from backend.agents.development.schemas import (
     TodoItem,
     HistoryRecord,
     HistoryRecordRequest,
+    MemoryProposal,
+    MemoryProposalRequest,
+    MemoryState,
+    CodeIndexStatus,
+    CodeSymbol,
 )
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import TaskRequest
@@ -62,6 +67,8 @@ from backend.services.task_service import TaskService
 from backend.services.git_service import GitServiceError
 from backend.services.workspace_service import WorkspaceError
 from backend.services.checkpoint_service import content_hash
+from backend.services.memory_service import MemoryError
+from backend.services.code_index_service import CodeIndexError
 
 try:
     from watchfiles import awatch
@@ -82,6 +89,36 @@ def _model_error_code(exc: Exception, default: str) -> str:
     if "all_approved_models_unavailable" in message:
         return "all_approved_models_unavailable"
     return getattr(exc, "code", default)
+
+
+def _memory_http(exc: MemoryError) -> None:
+    status_code = status.HTTP_409_CONFLICT if exc.code in {"memory_duplicate", "memory_proposal_resolved", "memory_fact_not_found"} else status.HTTP_400_BAD_REQUEST
+    raise HTTPException(status_code=status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+async def _memory_metadata(
+    request: Request,
+    *,
+    workspace_id: str | None,
+    task: str,
+    answer: str,
+    context: str,
+    profile: str,
+) -> dict:
+    if not workspace_id:
+        return {}
+    proposals, error = await request.app.state.memory_service.extract(
+        request.app.state.gateway,
+        workspace_id,
+        task=task,
+        answer=answer,
+        context=context,
+        profile=profile,
+    )
+    metadata = {"memory_proposals": [proposal.model_dump(mode="json") for proposal in proposals]}
+    if error:
+        metadata["memory_error"] = error
+    return metadata
 
 
 @router.get("/health", response_model=DevelopmentHealth)
@@ -168,6 +205,52 @@ async def diagnostics(request: Request) -> list[dict]:
     return request.app.state.diagnostics_service.recent()
 
 
+@router.get("/workspaces/{workspace_id}/memory", response_model=MemoryState)
+async def memory_state(workspace_id: str, request: Request) -> MemoryState:
+    try:
+        content, entries = request.app.state.memory_service.read(workspace_id)
+        proposals = request.app.state.memory_service.list_proposals(workspace_id)
+        return MemoryState(content=content, entries=entries, proposals=proposals)
+    except (WorkspaceError, MemoryError) as exc:
+        if isinstance(exc, MemoryError):
+            _memory_http(exc)
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals", response_model=MemoryProposal)
+async def propose_memory(workspace_id: str, payload: MemoryProposalRequest, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.propose(workspace_id, payload)
+    except (WorkspaceError, MemoryError) as exc:
+        if isinstance(exc, MemoryError):
+            _memory_http(exc)
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals/{proposal_id}/approve", response_model=MemoryProposal)
+async def approve_memory(workspace_id: str, proposal_id: str, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.approve(workspace_id, proposal_id)
+    except (WorkspaceError, MemoryError) as exc:
+        if isinstance(exc, MemoryError):
+            _memory_http(exc)
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals/{proposal_id}/reject", response_model=MemoryProposal)
+async def reject_memory(workspace_id: str, proposal_id: str, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.reject(workspace_id, proposal_id)
+    except (WorkspaceError, MemoryError) as exc:
+        if isinstance(exc, MemoryError):
+            _memory_http(exc)
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
 @router.post("/git/clone")
 async def git_clone(payload: GitCloneRequest, request: Request) -> dict[str, str]:
     try:
@@ -184,16 +267,49 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
         if not service.authorized_roots and not payload.trusted:
             raise WorkspaceError("A workspace trust confirmation is required", code="workspace_trust_required")
         workspace_id, root = service.open_workspace(payload.workspace_path, trusted=payload.trusted)
+        request.app.state.code_index.refresh(workspace_id)
         return WorkspaceResponse(
             workspace_id=workspace_id,
             name=root.name or root.anchor,
             workspace_path=str(root),
             files=service.list_files(workspace_id, include_excluded=payload.include_excluded),
         )
+    except CodeIndexError as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
     except (OSError, WorkspaceError) as exc:
         if isinstance(exc, WorkspaceError):
             _raise_http(exc)
         raise HTTPException(status_code=400, detail={"code": "invalid_workspace", "message": "Workspace could not be opened"}) from exc
+
+
+@router.get("/workspaces/{workspace_id}/index", response_model=CodeIndexStatus)
+async def code_index_status(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index.status(workspace_id))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/index/refresh", response_model=CodeIndexStatus)
+async def refresh_code_index(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index.refresh(workspace_id))
+    except (WorkspaceError, CodeIndexError) as exc:
+        if isinstance(exc, CodeIndexError):
+            raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/index/symbols", response_model=list[CodeSymbol])
+async def code_index_symbols(workspace_id: str, request: Request, query: str = "", limit: int = 100) -> list[CodeSymbol]:
+    try:
+        symbols = request.app.state.code_index.symbols(workspace_id, query, limit=min(max(limit, 1), 500))
+        return [CodeSymbol.model_validate(item) for item in symbols]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
 
 
 @router.get("/workspaces/{workspace_id}/files", response_model=list)
@@ -230,6 +346,7 @@ async def preview_file(workspace_id: str, path: str, request: Request) -> FilePr
 async def save_file(workspace_id: str, payload: SaveFileRequest, request: Request) -> FileContentResponse:
     try:
         size = request.app.state.workspace_service.save_file(workspace_id, payload.path, payload.content)
+        request.app.state.code_index.refresh_file(workspace_id, payload.path)
         from backend.agents.development.utils import language_for_path
 
         return FileContentResponse(path=payload.path, content=payload.content, language=language_for_path(payload.path), size=size)
@@ -242,6 +359,7 @@ async def save_file(workspace_id: str, payload: SaveFileRequest, request: Reques
 async def create_file(workspace_id: str, payload: SaveFileRequest, request: Request) -> FileContentResponse:
     try:
         size = request.app.state.workspace_service.create_file(workspace_id, payload.path, payload.content)
+        request.app.state.code_index.refresh_file(workspace_id, payload.path)
         from backend.agents.development.utils import language_for_path
 
         return FileContentResponse(path=payload.path, content=payload.content, language=language_for_path(payload.path), size=size)
@@ -265,6 +383,8 @@ async def rename_path(workspace_id: str, payload: MoveWorkspacePathRequest, requ
     try:
         new_name = payload.destination.rsplit("/", 1)[-1]
         path = request.app.state.workspace_service.rename(workspace_id, payload.source, new_name)
+        request.app.state.code_index.remove_path(workspace_id, payload.source)
+        request.app.state.code_index.refresh_file(workspace_id, path)
         return {"status": "renamed", "path": path}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -275,6 +395,7 @@ async def rename_path(workspace_id: str, payload: MoveWorkspacePathRequest, requ
 async def delete_path(workspace_id: str, payload: WorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.delete(workspace_id, payload.path)
+        request.app.state.code_index.remove_path(workspace_id, payload.path)
         return {"status": "deleted", "path": payload.path}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -285,6 +406,7 @@ async def delete_path(workspace_id: str, payload: WorkspacePathRequest, request:
 async def copy_path(workspace_id: str, payload: MoveWorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.copy(workspace_id, payload.source, payload.destination)
+        request.app.state.code_index.refresh(workspace_id)
         return {"status": "copied", "path": payload.destination}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -295,6 +417,8 @@ async def copy_path(workspace_id: str, payload: MoveWorkspacePathRequest, reques
 async def move_path(workspace_id: str, payload: MoveWorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.move(workspace_id, payload.source, payload.destination)
+        request.app.state.code_index.remove_path(workspace_id, payload.source)
+        request.app.state.code_index.refresh_file(workspace_id, payload.destination)
         return {"status": "moved", "path": payload.destination}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -508,7 +632,11 @@ async def terminal(websocket: WebSocket, workspace_id: str, shell: str = "powers
 @router.post("/workspaces/{workspace_id}/search", response_model=list[SearchResult])
 async def search_workspace(workspace_id: str, payload: SearchRequest, request: Request) -> list[SearchResult]:
     try:
-        return request.app.state.workspace_service.search(workspace_id, payload)
+        if payload.use_regex or payload.path or payload.include_globs or payload.exclude_globs or payload.case_sensitive or payload.whole_word:
+            return request.app.state.workspace_service.search(workspace_id, payload)
+        return request.app.state.code_index.search(workspace_id, payload.query, limit=payload.max_results)
+    except CodeIndexError as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
     except WorkspaceError as exc:
         _raise_http(exc)
     return []
@@ -534,6 +662,7 @@ async def replace_workspace(workspace_id: str, payload: ReplaceRequest, request:
         if changes:
             checkpoint = request.app.state.checkpoint_service.apply(workspace_id, changes, task_id="global-search-replace")
             checkpoint_id = checkpoint.checkpoint_id
+            request.app.state.code_index.refresh(workspace_id)
         return ReplaceResponse(
             files=[ReplaceFileResult(path=path, replacements=count) for path, _, _, count in replacements],
             total_replacements=sum(item[3] for item in replacements),
@@ -582,6 +711,11 @@ async def watch_workspace(websocket: WebSocket, workspace_id: str) -> None:
                     paths.append(relative.as_posix())
                 if paths:
                     websocket.app.state.context_service.invalidate(workspace_id)
+                    for relative in sorted(set(paths)):
+                        try:
+                            await asyncio.to_thread(websocket.app.state.code_index.refresh_file, workspace_id, relative)
+                        except CodeIndexError as exc:
+                            await websocket.send_json({"type": "index_error", "code": exc.code, "message": str(exc)})
                     await websocket.send_json({"type": "changes", "paths": sorted(set(paths))})
     except asyncio.CancelledError:
         raise
@@ -765,7 +899,10 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             selection=payload.selection,
             context_refs=payload.context_refs,
             terminal_output=payload.terminal_output,
+            query=payload.task,
         )
+    except CodeIndexError as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
     except WorkspaceError as exc:
         _raise_http(exc)
         raise AssertionError("unreachable")
@@ -780,6 +917,14 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             allow_edits=False,
             profile=payload.model_profile,
         )
+        memory_metadata = await _memory_metadata(
+            request,
+            workspace_id=payload.workspace_id,
+            task=payload.task,
+            answer=readonly.summary,
+            context=context,
+            profile=payload.model_profile,
+        )
         return ChatResult(
             task_id=payload.task_id,
             mode=payload.mode,
@@ -788,7 +933,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
-            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": payload.model_profile},
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": payload.model_profile, **memory_metadata},
         )
     agent = request.app.state.development_agent
     result = await agent.execute(
@@ -810,6 +955,14 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     if result.status == "error":
         raise HTTPException(status_code=503, detail=result.model_dump())
     data = result.result
+    memory_metadata = await _memory_metadata(
+        request,
+        workspace_id=payload.workspace_id,
+        task=payload.task,
+        answer=data["answer"],
+        context=context,
+        profile=payload.model_profile,
+    )
     return ChatResult(
         task_id=payload.task_id,
         mode=payload.mode,
@@ -818,7 +971,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
-        metadata={"intent": decision.intent, "model_profile": payload.model_profile},
+        metadata={"intent": decision.intent, "model_profile": payload.model_profile, **memory_metadata},
     )
 
 
@@ -1044,6 +1197,7 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
     state["progress"] = [*state.get("progress", []), "Applying approved changes"]
     if not pending:
         state["progress"].append("Completed")
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 
@@ -1062,6 +1216,7 @@ async def reject_agent(task_id: str, payload: ChangeDecisionRequest, request: Re
     proposal.status = "pending" if remaining else "partial" if any(change.status == "applied" for change in proposal.changes) else "rejected"
     state["status"] = "pending_approval" if remaining else "rejected"
     state["progress"] = [*state.get("progress", []), "Changes rejected"]
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 
@@ -1082,6 +1237,7 @@ async def undo_agent(task_id: str, request: Request) -> AgentTaskResponse:
     proposal.checkpoint_id = None
     state["status"] = "pending_approval" if proposal.status == "pending" else "rejected"
     state["progress"] = [*state.get("progress", []), "AI checkpoint restored"]
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 

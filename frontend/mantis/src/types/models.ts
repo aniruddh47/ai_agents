@@ -58,6 +58,26 @@ export interface SearchResult {
   preview: string;
 }
 
+export interface CodeSymbol {
+  path: string;
+  name: string;
+  kind: string;
+  line: number;
+  column: number;
+  signature: string;
+  container: string;
+}
+
+export interface CodeIndexStatus {
+  status: "not_indexed" | "indexing" | "ready" | "error";
+  workspace_root: string;
+  indexed_at: string | null;
+  file_count: number;
+  symbol_count: number;
+  chunk_count: number;
+  error: string | null;
+}
+
 export interface EditorProblem {
   path: string;
   line: number;
@@ -159,6 +179,8 @@ export interface AgentTask {
   options: string[];
   model_profile: string;
   model_used?: string | null;
+  memory_proposals: MemoryProposal[];
+  memory_error?: string | null;
 }
 
 export interface AgentCommand {
@@ -175,5 +197,23 @@ export interface AgentCommandResult {
   stderr: string;
   duration_ms: number;
   truncated: boolean;
+}
+
+export interface MemoryProposal {
+  proposal_id: string;
+  workspace_key: string;
+  action: "add" | "update" | "remove";
+  fact: string;
+  reason: string;
+  existing_fact?: string | null;
+  status: "pending" | "approved" | "rejected";
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface MemoryState {
+  content: string;
+  entries: string[];
+  proposals: MemoryProposal[];
 }
 

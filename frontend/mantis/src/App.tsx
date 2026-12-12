@@ -17,7 +17,7 @@ import { UnifiedAssistantPanel } from "./components/UnifiedAssistantPanel";
 import { TerminalTabsPanel } from "./components/TerminalTabsPanel";
 import { GitPanel } from "./components/GitPanel";
 import { ProductivityPanel } from "./components/ProductivityPanel";
-import type { EditorProblem, GitStatus, SearchResult, View, WorkspaceFile } from "./types/models";
+import type { CodeIndexStatus, CodeSymbol, EditorProblem, GitStatus, SearchResult, View, WorkspaceFile } from "./types/models";
 import { fileLanguage } from "./utils/fileLanguage";
 import { rankFuzzy } from "./utils/fuzzy";
 import { findKeybinding, type Keybinding } from "./utils/keybindings";
@@ -162,14 +162,31 @@ function ExplorerPanel({ onOpen, onWorkspace, onNewFile, onRename, onDelete }: {
 }
 
 function QuickOpen({ onOpen, onClose }: { onOpen: (path: string) => void; onClose: () => void }) {
-  const { files, tabs } = useMantisStore();
+  const { files, tabs, workspaceId } = useMantisStore();
   const [query, setQuery] = useState("");
+  const [symbols, setSymbols] = useState<CodeSymbol[]>([]);
   const candidates = useMemo(() => {
     const paths = files.filter((file) => file.kind === "file").map((file) => file.path);
     const recent = tabs.map((tab) => tab.path);
     return [...new Set([...recent, ...paths])];
   }, [files, tabs]);
   const results = useMemo(() => rankFuzzy(candidates, query.replace(/^[:@]/, ""), (path) => path).slice(0, 50), [candidates, query]);
+  const openSymbol = (symbol: CodeSymbol) => {
+    onOpen(symbol.path);
+    window.setTimeout(() => getActiveEditor()?.setPosition({ lineNumber: symbol.line, column: symbol.column }), 0);
+    onClose();
+  };
+  useEffect(() => {
+    if (!workspaceId || !query.startsWith("@")) {
+      setSymbols([]);
+      return;
+    }
+    const token = query.slice(1).trim();
+    const timeout = window.setTimeout(() => {
+      void api.codeSymbols(workspaceId, token, 50).then(setSymbols).catch(() => setSymbols([]));
+    }, 120);
+    return () => window.clearTimeout(timeout);
+  }, [workspaceId, query]);
   const submit = () => {
     if (query.startsWith(":")) {
       const line = Number.parseInt(query.slice(1), 10);
@@ -178,13 +195,17 @@ function QuickOpen({ onOpen, onClose }: { onOpen: (path: string) => void; onClos
       return;
     }
     if (query.startsWith("@")) {
-      getActiveEditor()?.trigger("mantis", "editor.action.quickOutline", null);
-      onClose();
+      const symbol = symbols[0];
+      if (symbol) openSymbol(symbol);
+      else {
+        getActiveEditor()?.trigger("mantis", "editor.action.quickOutline", null);
+        onClose();
+      }
       return;
     }
     if (results[0]) { onOpen(results[0]); onClose(); }
   };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className="quick-open-modal" role="dialog" aria-label="Quick Open"><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submit(); if (event.key === "Escape") onClose(); }} placeholder="Search files, :line, or @symbol" /><div className="quick-open-results">{query.startsWith(":") ? <div className="palette-hint">Go to line {query.slice(1) || "…"}</div> : query.startsWith("@") ? <div className="palette-hint">Press Enter to open the current file symbol outline</div> : results.map((path) => <button key={path} onClick={() => { onOpen(path); onClose(); }}>{path}</button>)}</div></section></div>;
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className="quick-open-modal" role="dialog" aria-label="Quick Open"><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submit(); if (event.key === "Escape") onClose(); }} placeholder="Search files, :line, or @symbol" /><div className="quick-open-results">{query.startsWith(":") ? <div className="palette-hint">Go to line {query.slice(1) || "…"}</div> : query.startsWith("@") ? symbols.length ? symbols.map((symbol) => <button key={`${symbol.path}:${symbol.line}:${symbol.name}`} onClick={() => openSymbol(symbol)}><span>{symbol.name} <small>{symbol.kind}</small></span><small>{symbol.path}:{symbol.line}</small></button>) : <div className="palette-hint">No indexed symbols found</div> : results.map((path) => <button key={path} onClick={() => { onOpen(path); onClose(); }}>{path}</button>)}</div></section></div>;
 }
 
 function CommandPalette({ commands, onClose }: { commands: Keybinding[]; onClose: () => void }) {
@@ -195,11 +216,13 @@ function CommandPalette({ commands, onClose }: { commands: Keybinding[]; onClose
 }
 
 function SearchPanel({ onOpen }: { onOpen: (path: string) => void }) {
-  const workspaceId = useMantisStore((state) => state.workspaceId); const refreshGit = useMantisStore((state) => state.refreshGit); const [query, setQuery] = useState(""); const [replacement, setReplacement] = useState(""); const [results, setResults] = useState<SearchResult[]>([]); const [error, setError] = useState(""); const [useRegex, setUseRegex] = useState(false); const [caseSensitive, setCaseSensitive] = useState(false); const [wholeWord, setWholeWord] = useState(false); const [include, setInclude] = useState(""); const [exclude, setExclude] = useState("node_modules/**,.git/**"); const [replaceStatus, setReplaceStatus] = useState("");
+  const workspaceId = useMantisStore((state) => state.workspaceId); const refreshGit = useMantisStore((state) => state.refreshGit); const [query, setQuery] = useState(""); const [replacement, setReplacement] = useState(""); const [results, setResults] = useState<SearchResult[]>([]); const [indexStatus, setIndexStatus] = useState<CodeIndexStatus | null>(null); const [error, setError] = useState(""); const [useRegex, setUseRegex] = useState(false); const [caseSensitive, setCaseSensitive] = useState(false); const [wholeWord, setWholeWord] = useState(false); const [include, setInclude] = useState(""); const [exclude, setExclude] = useState("node_modules/**,.git/**"); const [replaceStatus, setReplaceStatus] = useState("");
   const options = { useRegex, caseSensitive, wholeWord, includeGlobs: include.split(",").map((item) => item.trim()).filter(Boolean), excludeGlobs: exclude.split(",").map((item) => item.trim()).filter(Boolean) };
+  useEffect(() => { if (!workspaceId) { setIndexStatus(null); return; } void api.codeIndexStatus(workspaceId).then(setIndexStatus).catch((reason) => setError(reason instanceof Error ? reason.message : "Index status failed")); }, [workspaceId]);
   const search = async () => { if (!workspaceId || !query.trim()) return; try { setError(""); setReplaceStatus(""); setResults(await api.search(workspaceId, query.trim(), options)); } catch (reason) { setError(reason instanceof Error ? reason.message : "Search failed"); } };
   const replaceAll = async () => { if (!workspaceId || !query.trim() || !window.confirm("Apply this replacement to all matching files? A checkpoint will be created.")) return; try { setError(""); const result = await api.replaceSearch(workspaceId, { query: query.trim(), replacement, ...options }); setReplaceStatus(`${result.total_replacements} replacement(s) applied; checkpoint ${result.checkpoint_id ?? "not needed"}.`); refreshGit(); } catch (reason) { setError(reason instanceof Error ? reason.message : "Replace failed"); } };
-  return <section className="side-panel"><div className="panel-heading"><span>Search</span></div><div className="search-box"><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void search()} placeholder="Search workspace" /><Search size={15} /></div><div className="search-options"><label><input type="checkbox" checked={useRegex} onChange={(event) => setUseRegex(event.target.checked)} />Regex</label><label><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} />Case</label><label><input type="checkbox" checked={wholeWord} onChange={(event) => setWholeWord(event.target.checked)} />Word</label><input value={include} onChange={(event) => setInclude(event.target.value)} placeholder="Include globs" /><input value={exclude} onChange={(event) => setExclude(event.target.value)} placeholder="Exclude globs" /></div><div className="replace-box"><input value={replacement} onChange={(event) => setReplacement(event.target.value)} placeholder="Replace with" /><button onClick={() => void replaceAll()} disabled={!query.trim() || !workspaceId}>Replace all</button></div>{error && <p className="error-text">{error}</p>}{replaceStatus && <p className="settings-result">{replaceStatus}</p>}<div className="search-results">{results.map((result) => <button key={`${result.path}:${result.line}`} onClick={() => onOpen(result.path)}><span>{result.path}:{result.line}</span><small>{result.preview}</small></button>)}</div></section>;
+  const refreshIndex = async () => { if (!workspaceId) return; try { setError(""); setIndexStatus(await api.refreshCodeIndex(workspaceId)); } catch (reason) { setError(reason instanceof Error ? reason.message : "Index refresh failed"); } };
+  return <section className="side-panel"><div className="panel-heading"><span>Search</span><button onClick={() => void refreshIndex()} title="Refresh code index" disabled={!workspaceId}><RefreshCw size={14} /></button></div>{indexStatus && <div className="index-status"><span>{indexStatus.status === "ready" ? "Indexed" : indexStatus.status}</span><small>{indexStatus.file_count} files · {indexStatus.symbol_count} symbols · {indexStatus.chunk_count} chunks</small></div>}<div className="search-box"><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void search()} placeholder="Search workspace" /><Search size={15} /></div><div className="search-options"><label><input type="checkbox" checked={useRegex} onChange={(event) => setUseRegex(event.target.checked)} />Regex</label><label><input type="checkbox" checked={caseSensitive} onChange={(event) => setCaseSensitive(event.target.checked)} />Case</label><label><input type="checkbox" checked={wholeWord} onChange={(event) => setWholeWord(event.target.checked)} />Word</label><input value={include} onChange={(event) => setInclude(event.target.value)} placeholder="Include globs" /><input value={exclude} onChange={(event) => setExclude(event.target.value)} placeholder="Exclude globs" /></div><div className="replace-box"><input value={replacement} onChange={(event) => setReplacement(event.target.value)} placeholder="Replace with" /><button onClick={() => void replaceAll()} disabled={!query.trim() || !workspaceId}>Replace all</button></div>{error && <p className="error-text">{error}</p>}{replaceStatus && <p className="settings-result">{replaceStatus}</p>}<div className="search-results">{results.map((result) => <button key={`${result.path}:${result.line}`} onClick={() => onOpen(result.path)}><span>{result.path}:{result.line}</span><small>{result.preview}</small></button>)}</div></section>;
 }
 
 function LegacyGitPanel({ onOpen }: { onOpen: (path: string) => void }) {

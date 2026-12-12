@@ -11,7 +11,7 @@ from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
-from backend.core.config import PROJECT_ROOT, Settings, get_settings
+from backend.core.config import PROJECT_ROOT, Settings, get_database_settings, get_settings
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
@@ -30,8 +30,21 @@ from backend.services.workspace_service import WorkspaceService
 from backend.services.lsp_service import LspService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
+from backend.services.memory_service import MemoryService
+from backend.services.agent_task_store import AgentTaskStore
+from backend.services.code_index_service import CodeIndexService
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
+from backend.services.postgres_database import PostgresDatabase
+from backend.services.postgres_services import (
+    PostgresAgentTaskStore,
+    PostgresCheckpointService,
+    PostgresCodeIndexService,
+    PostgresConversationService,
+    PostgresDiagnosticsService,
+    PostgresHistoryService,
+    PostgresMemoryService,
+)
 
 
 def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
@@ -82,9 +95,20 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
+    database_config = get_database_settings()
+    synchronization = (
+        runtime_settings.database_synchronization
+        if runtime_settings.database_synchronization is not None
+        else database_config.synchronization
+    )
+    postgres = (
+        PostgresDatabase(database_config, runtime_settings.database_url)
+        if synchronization and database_config.backend == "postgresql"
+        else None
+    )
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
     configured_roots = None
     if runtime_settings.mantis_workspace_roots:
@@ -115,17 +139,51 @@ def create_app(
     app.state.code_runner = CodeRunner(workspace_service)
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
-    app.state.checkpoint_service = CheckpointService(workspace_service)
+    app.state.checkpoint_service = (
+        PostgresCheckpointService(workspace_service, postgres)
+        if postgres
+        else CheckpointService(workspace_service)
+    )
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
-    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service)
+    app.state.memory_service = (
+        PostgresMemoryService(workspace_service, postgres)
+        if postgres
+        else MemoryService(workspace_service, memory_db_path)
+    )
+    app.state.code_index = (
+        PostgresCodeIndexService(workspace_service, postgres)
+        if postgres
+        else CodeIndexService(workspace_service, code_index_db_path)
+    )
+    app.state.agent_service = AgentService(
+        runtime_gateway,
+        workspace_service,
+        app.state.edit_service,
+        app.state.git_service,
+        app.state.memory_service,
+        PostgresAgentTaskStore(postgres) if postgres else AgentTaskStore(agent_task_db_path),
+        app.state.code_index,
+    )
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
-    app.state.context_service = ContextService(workspace_service)
+    app.state.context_service = ContextService(workspace_service, app.state.code_index)
     app.state.productivity_service = ProductivityService(workspace_service)
-    app.state.history_service = HistoryService(workspace_service, history_storage_path)
-    app.state.diagnostics_service = DiagnosticsService(diagnostics_path)
-    app.state.conversation_service = ConversationService(conversation_db_path)
+    app.state.history_service = (
+        PostgresHistoryService(workspace_service, postgres)
+        if postgres
+        else HistoryService(workspace_service, history_storage_path)
+    )
+    app.state.diagnostics_service = (
+        PostgresDiagnosticsService(postgres)
+        if postgres
+        else DiagnosticsService(diagnostics_path)
+    )
+    app.state.conversation_service = (
+        PostgresConversationService(postgres)
+        if postgres
+        else ConversationService(conversation_db_path)
+    )
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
     app.include_router(development_router)

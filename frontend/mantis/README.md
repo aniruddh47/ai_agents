@@ -64,6 +64,8 @@ the backend port outside the local machine.
 - Ask and Plan modes routed through the A06 Development Agent and the centralized model gateway.
 - Edit Mode is available from the assistant panel and requires approval before any disk change. Agent Mode remains marked pending and does not execute autonomous commands.
 - Edit proposals support active/selected code context, multiple file changes, new files, real diff counts, reject/accept per file, accept/reject all, stale-file checks, unsaved-buffer protection and checkpoint undo.
+- Project memory appears in the assistant panel. The agent proposes verified facts, and the user approves or rejects each proposal before `.mantis/memory.md` changes. Existing facts can be marked for removal through the same approval flow.
+- The Search panel displays persistent code-index status and supports manual refresh. `@symbol` Quick Open searches indexed classes/functions/methods, while ordinary workspace search uses SQLite FTS5.
 - Conversations are persisted locally by the backend; API credentials are never stored in history.
 - The terminal accepts direct user commands in the authorized workspace; AI-initiated commands, autonomous Git mutations, frontend dashboard, LSP, debugger, and production packaging are not included.
 

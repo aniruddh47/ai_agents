@@ -1,6 +1,6 @@
 param(
     [switch]$NoBrowser,
-    [int]$BackendPort = 8001,
+    [int]$BackendPort = 0,
     [int]$FrontendPort = 5173
 )
 
@@ -18,6 +18,17 @@ $frontendErrorLog = Join-Path $env:TEMP "mantis-frontend-error.log"
 if (-not (Test-Path $python)) { throw "Python 3.12 virtual environment not found at $python. Run: py -3.12 -m venv .venv" }
 if (-not (Test-Path (Join-Path $frontend "node_modules"))) { throw "Frontend dependencies are missing. Run: npm.cmd --prefix frontend/mantis install" }
 if (-not $node) { throw "Node.js is required to run the Mantis web frontend." }
+if ($BackendPort -eq 0) {
+    Push-Location $root
+    try {
+        $configuredPort = & $python -c "from backend.core.config import get_settings; print(get_settings().port)"
+        if ($LASTEXITCODE -ne 0 -or $configuredPort -notmatch '^\d+$') {
+            throw "Could not read PORT from the application environment configuration."
+        }
+        $BackendPort = [int]$configuredPort
+    }
+    finally { Pop-Location }
+}
 function Test-ListeningPort([int]$port) { return @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -gt 0 }
 if (Test-ListeningPort $BackendPort) { throw "Port $BackendPort is already in use. Inspect it before starting Mantis; no process was stopped." }
 if (Test-ListeningPort $FrontendPort) { throw "Port $FrontendPort is already in use. Inspect it before starting Mantis; no process was stopped." }
