@@ -1,12 +1,13 @@
 """Environment and YAML-backed configuration."""
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .exceptions import ConfigurationError, UnauthorizedModelError
@@ -94,6 +95,37 @@ class Settings(BaseSettings):
     # directory; deployments should set this explicitly.
     mantis_workspace_roots: str | None = Field(default=None, repr=False)
     mantis_allowed_origins: str | None = Field(default=None, repr=False)
+    database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "database_backend"))
+    database_url: str | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_URL", "database_url"))
+    database_host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("DATABASE_HOST", "database_host"))
+    database_port: int = Field(default=5432, validation_alias=AliasChoices("DATABASE_PORT", "database_port"))
+    database_name: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_NAME", "database_name"))
+    database_user: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_USER", "database_user"))
+    database_password: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_PASSWORD", "DB_PASS", "database_password"))
+    database_schema: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_SCHEMA", "database_schema"))
+
+    @field_validator("database_backend")
+    @classmethod
+    def normalize_database_backend(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in {"postgres", "postgresql"}:
+            return "postgresql"
+        if normalized != "sqlite":
+            raise ValueError("DATABASE_BACKEND must be 'sqlite' or 'postgresql'")
+        return normalized
+
+    @field_validator("database_schema")
+    @classmethod
+    def validate_database_schema(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", normalized):
+            raise ValueError("DATABASE_SCHEMA must be a valid PostgreSQL identifier")
+        return normalized
+
+    @field_validator("database_password", mode="before")
+    @classmethod
+    def normalize_database_password(cls, value: object) -> object:
+        return None if value is None or str(value).strip() == "" else value
 
     @property
     def is_live_provider_configured(self) -> bool:

@@ -22,6 +22,7 @@ from backend.services.agent_command_service import AgentCommandError, AgentComma
 from backend.core.security import redact_secrets
 from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
+from backend.services.code_index_service import CodeIndexService
 from backend.services.checkpoint_service import content_hash
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 
@@ -225,6 +226,7 @@ class AgentLoop:
         command_service: AgentCommandService | None = None,
         git_service: Any | None = None,
         run_store: Any | None = None,
+        code_index: CodeIndexService | None = None,
     ):
         self.gateway = gateway
         self.workspace_service = workspace_service
@@ -232,6 +234,7 @@ class AgentLoop:
         self.command_service = command_service or AgentCommandService(workspace_service)
         self.git_service = git_service
         self.run_store = run_store
+        self.code_index = code_index
 
     async def run(
         self,
@@ -512,7 +515,12 @@ class AgentLoop:
                 if not query:
                     return {"error": "query is required"}
                 progress.append(f"Searching for '{query[:60]}'")
-                results = self.workspace_service.search(workspace_id, SearchRequest(query=query, max_results=40))
+                try:
+                    results = self.code_index.search(workspace_id, query, limit=40) if self.code_index else None
+                except Exception:
+                    results = None
+                if results is None:
+                    results = self.workspace_service.search(workspace_id, SearchRequest(query=query, max_results=40))
                 return {"results": [item.model_dump() for item in results]}
 
             path = self._normalize(str(args.get("path", "")))

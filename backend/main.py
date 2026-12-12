@@ -18,6 +18,7 @@ from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
 from backend.services.context_service import ContextService
+from backend.services.code_index_service import CodeIndexService
 from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
@@ -36,6 +37,9 @@ from backend.services.lsp_service import LspService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.diagnostics_service import DiagnosticsService
+from backend.services.memory_service import MemoryService
+from backend.services.postgres_database import PostgresDatabase
+from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 
 
@@ -87,10 +91,11 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, worker_mode: bool | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
+    postgres = PostgresDatabase(runtime_settings) if runtime_settings.database_backend == "postgresql" else None
     configured_roots = None
     if runtime_settings.mantis_workspace_roots:
         configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
@@ -123,6 +128,8 @@ def create_app(
     app.state.checkpoint_service = CheckpointService(workspace_service, checkpoint_storage_path)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
+    code_index = PostgresCodeIndexService(workspace_service, postgres) if postgres else CodeIndexService(workspace_service, code_index_db_path)
+    memory_service = PostgresMemoryService(workspace_service, postgres) if postgres else MemoryService(workspace_service, memory_db_path)
     # Injected gateways are used by deterministic tests. Keep their run
     # journals isolated unless a test explicitly supplies a database path;
     # production uses the durable default below.
@@ -141,10 +148,14 @@ def create_app(
         RunStore(run_db_path),
         worker_mode=worker_mode,
         run_workspace_manager=run_workspace_manager,
+        code_index=code_index,
+        memory_service=memory_service,
     )
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
-    app.state.context_service = ContextService(workspace_service)
+    app.state.code_index = code_index
+    app.state.memory_service = memory_service
+    app.state.context_service = ContextService(workspace_service, app.state.code_index)
     app.state.productivity_service = ProductivityService(workspace_service)
     app.state.history_service = HistoryService(workspace_service, history_storage_path)
     app.state.diagnostics_service = DiagnosticsService(diagnostics_path)

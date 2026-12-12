@@ -8,11 +8,13 @@ from pathlib import Path
 from backend.agents.development.config import MAX_CONTEXT_CHARS
 from backend.core.security import redact_secrets
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
+from backend.services.code_index_service import CodeIndexService
 
 
 class ContextService:
-    def __init__(self, workspace_service: WorkspaceService):
+    def __init__(self, workspace_service: WorkspaceService, code_index: CodeIndexService | None = None):
         self.workspace_service = workspace_service
+        self.code_index = code_index
         self._repository_maps: dict[str, str] = {}
 
     def invalidate(self, workspace_id: str) -> None:
@@ -45,6 +47,7 @@ class ContextService:
         selection: str | None = None,
         context_refs: list[str] | None = None,
         terminal_output: str | None = None,
+        query: str | None = None,
     ) -> tuple[str, list[str]]:
         if not workspace_id:
             return self._clip(selection or ""), []
@@ -75,6 +78,18 @@ class ContextService:
             chunks.append(f"TERMINAL OUTPUT:\n{terminal_output}")
         if context_refs and "@workspace" in context_refs:
             chunks.append("REPOSITORY MAP (paths only):\n" + self.repository_map(workspace_id))
+        if self.code_index and query and ("@workspace" in (context_refs or []) or "@index" in (context_refs or [])):
+            try:
+                indexed = self.code_index.context_chunks(workspace_id, query, limit=8)
+            except Exception:
+                indexed = []
+            for item in indexed:
+                content = item["content"]
+                if content in seen_content:
+                    continue
+                chunks.append(f"INDEXED CODE: {item['path']}:{item['line_start']}-{item['line_end']}\n{content}")
+                files.append(item["path"])
+                seen_content.add(content)
         if context_refs:
             for reference in context_refs:
                 if reference.startswith("@file:"):

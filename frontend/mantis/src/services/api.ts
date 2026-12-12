@@ -1,4 +1,4 @@
-import type { AgentTask, ChangeSet, Conversation, DependencyManifest, FileContent, FilePreview, GitCommit, GitStatus, HistoryRecord, ProjectTemplate, SearchResult, TodoItem, WorkspaceFile } from "../types/models";
+import type { AgentTask, ChangeSet, CodeIndexStatus, CodeSymbol, Conversation, DependencyManifest, FileContent, FilePreview, GitCommit, GitStatus, HistoryRecord, MemoryProposal, MemoryState, ProjectTemplate, SearchResult, TodoItem, WorkspaceFile } from "../types/models";
 
 // Vite proxies relative calls in development. The absolute default is used
 // when Electron loads the production bundle from a file:// origin.
@@ -104,6 +104,9 @@ export const api = {
       body: JSON.stringify({ workspace_path: workspacePath, include_excluded: includeExcluded, trusted }),
     }),
   workspaceRoots: () => request<{ roots: string[]; policy_configured: boolean }>("/development/workspaces/roots"),
+  codeIndexStatus: (workspaceId: string) => request<CodeIndexStatus>("/development/workspaces/" + workspaceId + "/index"),
+  refreshCodeIndex: (workspaceId: string) => request<CodeIndexStatus>("/development/workspaces/" + workspaceId + "/index/refresh", { method: "POST", body: JSON.stringify({}) }),
+  codeSymbols: (workspaceId: string, query = "", limit = 100) => request<CodeSymbol[]>("/development/workspaces/" + workspaceId + "/index/symbols?query=" + encodeURIComponent(query) + "&limit=" + limit),
   templates: () => request<ProjectTemplate[]>("/development/templates"),
   createTemplate: (workspaceId: string, templateId: string, targetPath: string) => request<{ template_id: string; target_path: string; files: string[] }>(`/development/workspaces/${workspaceId}/templates/create`, { method: "POST", body: JSON.stringify({ template_id: templateId, target_path: targetPath }) }),
   dependencies: (workspaceId: string) => request<DependencyManifest[]>(`/development/workspaces/${workspaceId}/dependencies`),
@@ -112,6 +115,10 @@ export const api = {
   recordHistory: (workspaceId: string, path: string, content: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history`, { method: "POST", body: JSON.stringify({ path, content }) }),
   restoreHistory: (workspaceId: string, versionId: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history/${versionId}/restore`, { method: "POST", body: JSON.stringify({}) }),
   diagnostics: () => request<Array<{ created_at: string; level: string; message: string }>>("/development/diagnostics"),
+  memory: (workspaceId: string) => request<MemoryState>("/development/workspaces/" + workspaceId + "/memory"),
+  proposeMemory: (workspaceId: string, payload: { action: "add" | "update" | "remove"; fact: string; reason: string; existing_fact?: string }) => request<MemoryProposal>("/development/workspaces/" + workspaceId + "/memory/proposals", { method: "POST", body: JSON.stringify(payload) }),
+  approveMemory: (workspaceId: string, proposalId: string) => request<MemoryProposal>("/development/workspaces/" + workspaceId + "/memory/proposals/" + proposalId + "/approve", { method: "POST", body: JSON.stringify({}) }),
+  rejectMemory: (workspaceId: string, proposalId: string) => request<MemoryProposal>("/development/workspaces/" + workspaceId + "/memory/proposals/" + proposalId + "/reject", { method: "POST", body: JSON.stringify({}) }),
   listFiles: (workspaceId: string, includeExcluded = false) => request<WorkspaceFile[]>(`/development/workspaces/${workspaceId}/files?include_excluded=${includeExcluded}`),
   readFile: (workspaceId: string, filePath: string) =>
     request<FileContent>(`/development/workspaces/${workspaceId}/file?path=${encodeURIComponent(filePath)}`),
@@ -239,7 +246,7 @@ export const api = {
       context_files: string[];
       usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
       latency_ms: number;
-      metadata?: { intent?: string; options?: string[]; permission?: string };
+      metadata?: { intent?: string; options?: string[]; permission?: string; memory_proposals?: MemoryProposal[]; memory_error?: string };
     }>("/development/chat", { method: "POST", body: JSON.stringify(payload) }),
 };
 

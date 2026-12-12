@@ -19,7 +19,9 @@ from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.agent_supervisor import AgentWorkerSupervisor
+from backend.services.code_index_service import CodeIndexService
 from backend.services.edit_service import EditService
+from backend.services.memory_service import MemoryService
 from backend.services.run_store import RunStore
 from backend.services.run_workspace import RunWorkspaceManager
 from backend.services.workspace_service import WorkspaceService
@@ -27,16 +29,18 @@ from backend.tools.repository import RepositoryTools
 
 
 class AgentService:
-    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, edit_service: EditService, git_service: Any | None = None, task_store: AgentTaskStore | None = None, run_store: RunStore | None = None, worker_mode: bool = False, run_workspace_manager: RunWorkspaceManager | None = None):
+    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, edit_service: EditService, git_service: Any | None = None, task_store: AgentTaskStore | None = None, run_store: RunStore | None = None, worker_mode: bool = False, run_workspace_manager: RunWorkspaceManager | None = None, code_index: CodeIndexService | None = None, memory_service: MemoryService | None = None):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.tools = RepositoryTools(workspace_service)
         self.run_store = run_store or RunStore()
-        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, run_store=self.run_store)
+        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, run_store=self.run_store, code_index=code_index)
         self.router = IntentRouter(gateway)
         self.task_store = task_store or AgentTaskStore()
         self.run_workspace_manager = run_workspace_manager or RunWorkspaceManager(self.run_store.db_path.parent / "runs")
+        self.code_index = code_index
+        self.memory_service = memory_service
         # Kept compatible with the approve route: it reads status, workspace_id,
         # change_set, plan and progress from these state dicts.
         self.tasks: dict[str, dict[str, Any]] = {}

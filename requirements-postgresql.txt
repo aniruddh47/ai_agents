@@ -1,0 +1,2 @@
+# Optional only. The default Mantis installation uses SQLite/local services.
+psycopg[binary]==3.2.9
