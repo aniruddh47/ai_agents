@@ -1,7 +1,7 @@
 import pytest
 
 from backend.core.exceptions import ConfigurationError, ModelTimeoutError, ProviderError, RateLimitError, UnauthorizedModelError
-from backend.core.config import ModelProfile
+from backend.core.config import ModelCatalog, ModelProfile
 from backend.core.schemas import ProviderRequest, ProviderResponse
 from backend.providers.base_provider import BaseProvider
 from backend.providers.groq_provider import GroqProvider
@@ -53,6 +53,22 @@ def test_gateway_rejects_non_groq_provider(settings, catalog):
     settings = settings.model_copy(update={"model_provider": "openrouter"})
     with pytest.raises(ConfigurationError):
         ModelGateway(MockProvider(), settings=settings, catalog=catalog).select_profile("general")
+
+
+@pytest.mark.asyncio
+async def test_gateway_runs_agent_contract_with_non_groq_mock_profile(settings, catalog):
+    catalog.profiles["mock"] = ModelProfile(
+        name="mock", model_id="mock/model", provider="mock", purpose="offline compatibility test"
+    )
+    catalog.approved_models.append("mock/model")
+    settings = settings.model_copy(update={"model_provider": "mock", "default_model_profile": "mock"})
+    gateway = ModelGateway(MockProvider(response_text="provider-neutral"), settings=settings, catalog=catalog)
+
+    response = await gateway.complete([{"role": "user", "content": "offline"}], profile="mock", allow_fallback=False)
+
+    assert gateway.provider_name == "mock"
+    assert response.content == "provider-neutral"
+    assert response.model_used == "mock/model"
 
 
 @pytest.mark.asyncio
@@ -118,6 +134,7 @@ async def test_gateway_standardizes_timeout(settings, catalog):
         (ProviderError("Groq model not found", code="model_not_found"), "model_not_found"),
         (ModelTimeoutError("request timed out"), "timeout"),
         (ProviderError("Groq request rejected: invalid response format", code="bad_request"), "bad_request"),
+        (ProviderError("Groq network unavailable: all connection attempts failed", code="network_unavailable"), "network_unavailable"),
     ],
 )
 async def test_gateway_surfaces_approved_model_failure_cause(settings, catalog, failure, cause):

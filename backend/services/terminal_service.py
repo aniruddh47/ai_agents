@@ -169,6 +169,7 @@ class TerminalService:
             await session.stop()
 
     async def _start_process(self, root: Path, shell_choice: str = "powershell") -> _WindowsPtySession | _UnixPtySession:
+        # Do not pass provider credentials into user-owned terminal sessions.
         environment = {
             key: value
             for key, value in os.environ.items()

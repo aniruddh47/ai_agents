@@ -192,6 +192,14 @@ class ChangeSet(BaseModel):
     progress: list[str] = Field(default_factory=list)
 
 
+class TaskIntake(BaseModel):
+    allowed_scope: list[str] = Field(default_factory=list, max_length=100)
+    base_branch: str | None = Field(default=None, max_length=200)
+    acceptance_criteria: list[str] = Field(default_factory=list, max_length=30)
+    repro_steps: list[str] = Field(default_factory=list, max_length=50)
+    logs: str | None = Field(default=None, max_length=50_000)
+
+
 class EditRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=128)
     workspace_id: str = Field(min_length=1, max_length=128)
@@ -201,6 +209,7 @@ class EditRequest(BaseModel):
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
     model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
+    intake: TaskIntake | None = None
 
 
 class EditorFileContext(BaseModel):
@@ -269,7 +278,7 @@ class PlanItem(BaseModel):
 
 
 class AgentStartRequest(EditRequest):
-    pass
+    conversation_id: str | None = Field(default=None, max_length=128)
 
 
 class AgentAnswerRequest(BaseModel):
@@ -278,7 +287,8 @@ class AgentAnswerRequest(BaseModel):
 
 class AgentTaskResponse(BaseModel):
     task_id: str
-    status: Literal["running", "pending_plan", "awaiting_user", "pending_command", "pending_approval", "applied", "completed", "rejected", "cancelled", "failed"]
+    conversation_id: str | None = None
+    status: Literal["queued", "running", "waiting_for_provider", "waiting_for_user", "waiting_for_approval", "paused", "pending_plan", "awaiting_user", "pending_command", "pending_approval", "applied", "completed", "rejected", "cancelled", "failed"]
     progress: list[str] = Field(default_factory=list)
     plan: str = ""
     changes: ChangeSet | None = None
@@ -290,6 +300,8 @@ class AgentTaskResponse(BaseModel):
     options: list[str] = Field(default_factory=list)
     model_profile: str = "general"
     model_used: str | None = None
+    next_retry_at: float | None = None
+    acceptance_record: list[dict[str, str]] = Field(default_factory=list)
 
 
 class GitFileStatus(BaseModel):
@@ -364,6 +376,7 @@ class DevelopmentCapabilities(BaseModel):
     read_only_context: bool = True
     autonomous_editing: bool = False
     terminal_execution: bool = False
+    provider_health: dict[str, Any] = Field(default_factory=dict)
 
 
 class DevelopmentHealth(BaseModel):
@@ -371,6 +384,7 @@ class DevelopmentHealth(BaseModel):
     application: str = "Mantis"
     agent_id: str = "A06"
     model_id: str
+    provider: str = "configured"
 
 
 class ChatResult(BaseModel):

@@ -3,22 +3,25 @@
 import asyncio
 from typing import Any
 
-from backend.core.exceptions import ModelTimeoutError, ProviderError, RateLimitError
+from backend.core.exceptions import ModelTimeoutError, ProviderError
 from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.core.security import redact_secrets
+from .errors import classify_provider_error
 
 from .base_provider import BaseProvider
 
 
 class GroqProvider(BaseProvider):
+    name = "groq"
+
     def __init__(self, api_key: str | None):
         self.api_key = api_key
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
         if not self.api_key:
-            raise ProviderError("GROQ_API_KEY is not configured", code="missing_api_key")
+            raise ProviderError("GROQ_API_KEY is not configured", code="missing_api_key", category="auth")
         try:
-            from litellm import acompletion
+            from litellm import completion
         except ImportError as exc:
             raise ProviderError("LiteLLM is not installed", code="missing_dependency") from exc
 
@@ -36,21 +39,27 @@ class GroqProvider(BaseProvider):
             kwargs["tool_choice"] = request.tool_choice
 
         try:
-            response = await asyncio.wait_for(acompletion(**kwargs), timeout=request.timeout)
+            # LiteLLM's async transport is unreliable under Uvicorn's Windows
+            # event loop (it can report "All connection attempts failed" even
+            # when the same request succeeds from a normal Python process).
+            # Keep the provider async for callers while isolating the blocking
+            # OpenAI-compatible request in a worker thread.
+            response = await asyncio.wait_for(
+                asyncio.to_thread(completion, **kwargs),
+                timeout=request.timeout,
+            )
         except asyncio.TimeoutError as exc:
-            raise ModelTimeoutError(f"Model request exceeded {request.timeout:.1f}s") from exc
+            raise ModelTimeoutError(f"Model request exceeded {request.timeout:.1f}s", code="timeout", category="timeout") from exc
         except Exception as exc:
-            message = str(exc).lower()
-            if "rate limit" in message or "429" in message:
-                raise RateLimitError("Groq rate limit reached") from exc
-            if "401" in message or "403" in message or "authentication" in message or "invalid api key" in message:
-                raise ProviderError("Groq authentication failed", code="invalid_api_key") from exc
-            reason = " ".join(redact_secrets(str(exc)).split())[:240]
-            if "404" in message or "model not found" in message or "does not exist" in message:
-                raise ProviderError(f"Groq model not found: {reason}", code="model_not_found") from exc
-            if "400" in message or "bad request" in message or "invalid request" in message:
-                raise ProviderError(f"Groq request rejected: {reason}", code="bad_request") from exc
-            raise ProviderError(f"Groq request failed: {reason}", code="provider_request_failed") from exc
+            normalized = classify_provider_error(exc)
+            raise ProviderError(
+                f"Groq {normalized.category}: {redact_secrets(str(normalized))}",
+                code=normalized.category,
+                category=normalized.category,
+                retry_after_seconds=normalized.retry_after_seconds,
+                status_code=normalized.status_code,
+                body=normalized.body,
+            ) from exc
 
         choice = response.choices[0]
         message = getattr(choice, "message", None)
@@ -65,4 +74,22 @@ class GroqProvider(BaseProvider):
             total_tokens=getattr(raw_usage, "total_tokens", 0) or 0,
         )
         return ProviderResponse(content=content, model=request.model_id, usage=usage, tool_calls=tool_calls, raw=response)
+
+    async def list_models(self) -> list[str]:
+        """Validate configured IDs through Groq's OpenAI-compatible models endpoint."""
+        if not self.api_key:
+            raise ProviderError("GROQ_API_KEY is not configured", code="missing_api_key", category="auth")
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.get(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            return [str(item.get("id")) for item in payload.get("data", []) if item.get("id")]
+        except Exception as exc:
+            raise classify_provider_error(exc) from exc
 

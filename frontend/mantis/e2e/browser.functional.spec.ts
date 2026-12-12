@@ -13,12 +13,16 @@ async function openProject(page: import("@playwright/test").Page, root: string):
     if (dialog.type() === "confirm") await dialog.accept();
     else { expect(dialog.type()).toBe("prompt"); await dialog.accept(root); }
   };
-  page.once("dialog", acceptWorkspaceDialogs);
-  const response = page.waitForResponse((item) => item.url().includes("/development/workspaces/open"));
-  await page.getByRole("button", { name: "File", exact: true }).click();
-  await page.getByText("Open Folder...", { exact: true }).click();
-  await expect((await response).status()).toBe(200);
-  await expect(page.locator(".workspace-title")).toContainText(path.basename(root));
+  page.on("dialog", acceptWorkspaceDialogs);
+  try {
+    const response = page.waitForResponse((item) => item.url().includes("/development/workspaces/open"));
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await page.getByText("Open Folder...", { exact: true }).click();
+    await expect((await response).status()).toBe(200);
+    await expect(page.locator(".workspace-title")).toContainText(path.basename(root));
+  } finally {
+    page.off("dialog", acceptWorkspaceDialogs);
+  }
 }
 
 test.beforeEach(async ({ page }, testInfo) => {
@@ -95,7 +99,7 @@ test("workspace, explorer CRUD, editor save, search, recent and close work in th
 
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByText("Close Folder", { exact: true }).click();
-  await expect(page.locator(".workspace-title")).toContainText("Welcome");
+  await expect(page.locator(".workspace-title")).toContainText("No workspace");
 
   await openProject(page, projectRoot);
   await expect(page.locator(".workspace-title")).toContainText(path.basename(projectRoot));
@@ -126,11 +130,8 @@ test("source control and no-workspace assistant controls are visible and truthfu
   await expect(page.getByText("No workspace", { exact: true })).toBeVisible();
   await page.locator('button[title="Source control"]').click();
   await expect(page.getByText("Open a workspace to inspect Git.")).toBeVisible();
-  await page.locator('button[title="AI assistant"]').click();
-  await expect(page.getByText("GPT-OSS 20B").last()).toBeVisible();
-  await expect(page.getByRole("button", { name: /agent/i })).toBeEnabled();
-  await page.getByRole("button", { name: /agent/i }).click();
-  await expect(page.getByText("The agent reads your code, stages edits, and waits for your approval before anything is written.")).toBeVisible();
+  await expect(page.getByPlaceholder(/Message Mantis/)).toBeVisible();
+  await expect(page.getByLabel("Model profile")).toBeEnabled();
 });
 
 test("source control stages, commits, and displays history", async ({ page }) => {

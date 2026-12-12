@@ -10,7 +10,9 @@ from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop, MAX_STEPS
 from backend.services.agent_service import AgentService
+from backend.services.agent_task_store import AgentTaskStore
 from backend.services.edit_service import EditService
+from backend.services.run_store import RunStore
 from backend.services.workspace_service import WorkspaceService
 
 
@@ -41,6 +43,16 @@ async def wait_for_status(service: AgentService, task_id: str, status: str) -> o
     raise AssertionError(f"Agent did not reach {status}: {service.get(task_id)}")
 
 
+def agent_service_for(tmp_path, gateway: ModelGateway, workspace: WorkspaceService) -> AgentService:
+    return AgentService(
+        gateway,
+        workspace,
+        EditService(gateway, workspace),
+        task_store=AgentTaskStore(tmp_path / "agent-tasks.sqlite3"),
+        run_store=RunStore(tmp_path / "runs.sqlite3"),
+    )
+
+
 @pytest.mark.asyncio
 async def test_agent_stages_edit_and_reaches_pending_approval(tmp_path):
     file_path = tmp_path / "main.py"
@@ -60,7 +72,7 @@ async def test_agent_stages_edit_and_reaches_pending_approval(tmp_path):
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = agent_service_for(tmp_path, gateway, workspace)
 
     started = await service.start("agent-test", workspace_id, "Update the answer", "")
     assert started.status == "running"
@@ -148,7 +160,7 @@ async def test_unsafe_paths_are_rejected_without_staging(tmp_path):
 @pytest.mark.asyncio
 async def test_agent_stops_at_max_steps_without_finish(tmp_path):
     gateway, provider = gateway_for([
-        {"tool_calls": [tool_call(f"list-{index}", "list_files", {})]}
+        {"tool_calls": [tool_call(f"search-{index}", "search_code", {"query": f"unique-{index}"})]}
         for index in range(MAX_STEPS)
     ])
     workspace = WorkspaceService()
@@ -171,6 +183,104 @@ async def test_agent_stops_at_max_steps_without_finish(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_agent_stops_at_persisted_budget(tmp_path):
+    gateway, provider = gateway_for([
+        {"tool_calls": [tool_call(f"list-{index}", "list_files", {})]}
+        for index in range(5)
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+    progress: list[str] = []
+
+    result = await loop.run(
+        task_id="budget-limit",
+        workspace_id=workspace_id,
+        task="Explore",
+        context="",
+        progress=progress,
+        is_cancelled=lambda: False,
+        budgets={"max_steps": 2, "max_tool_calls": 10},
+    )
+
+    assert len(provider.calls) == 2
+    assert result.budget_reason == "Maximum step budget reached (2)."
+    assert any("Budget stopped" in item for item in progress)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budgets", "responses", "expected"),
+    [
+        ({"max_steps": 1}, [{"tool_calls": [tool_call("list-1", "list_files", {})]}], "step"),
+        ({"max_tokens": 1}, [{"tool_calls": [tool_call("list-1", "list_files", {})]}], "token"),
+        ({"max_wall_time_seconds": 0}, [{"tool_calls": [tool_call("list-1", "list_files", {})]}], "wall"),
+        ({"max_tool_calls": 1}, [{"tool_calls": [tool_call("list-1", "list_files", {}), tool_call("list-2", "list_files", {})]}], "tool-call"),
+        ({"max_repeated_failures": 1}, [{"tool_calls": [tool_call("edit-1", "edit_file", {"path": "main.py", "old_str": "missing", "new_str": "x"})]}], "repeated-failure"),
+    ],
+)
+async def test_each_agent_budget_stops_with_a_clear_reason(tmp_path, budgets, responses, expected):
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    gateway, _ = gateway_for(responses)
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    progress: list[str] = []
+    result = await AgentLoop(gateway, workspace, EditService(gateway, workspace)).run(
+        task_id=f"budget-{expected}", workspace_id=workspace_id, task="test budget", context="",
+        progress=progress, is_cancelled=lambda: False, budgets=budgets,
+    )
+    assert result.budget_reason is not None
+    assert expected in result.budget_reason.lower()
+    assert any("Budget stopped" in item for item in progress)
+
+
+def test_interrupted_staged_action_is_replayed_without_duplicate_staging(tmp_path):
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    gateway, _ = gateway_for([])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    store = RunStore(tmp_path / "runs.sqlite3")
+    store.save_state({"task_id": "crash-after-edit", "workspace_id": workspace_id, "workspace_path": str(tmp_path), "task": "edit", "status": "running"})
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), run_store=store)
+    staged: dict[str, dict[str, str]] = {}
+    first = loop._dispatch(
+        workspace_id, staged, "edit_file",
+        {"path": "main.py", "old_str": "print(1)", "new_str": "print(2)"}, [],
+        task_id="crash-after-edit", action_id="crash-after-edit:edit-1",
+    )
+    assert first["ok"] is True
+    store.checkpoint("crash-after-edit", "tool:edit_file", 3, staged)
+
+    replayed = loop._dispatch(
+        workspace_id, dict(staged), "edit_file",
+        {"path": "main.py", "old_str": "print(1)", "new_str": "print(2)"}, [],
+        task_id="crash-after-edit", action_id="crash-after-edit:edit-1",
+    )
+    assert replayed["reconciled"] is True
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print(1)\n"
+
+
+def test_interrupted_write_without_reconciliation_is_not_repeated(tmp_path):
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    gateway, _ = gateway_for([])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    store = RunStore(tmp_path / "runs.sqlite3")
+    store.save_state({"task_id": "crash-before-result", "workspace_id": workspace_id, "workspace_path": str(tmp_path), "task": "edit", "status": "running"})
+    store.start_action("crash-before-result:edit-1", "crash-before-result", "edit_file", {"path": "main.py", "old_str": "print(1)", "new_str": "print(2)"})
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), run_store=store)
+    staged: dict[str, dict[str, str]] = {}
+    result = loop._dispatch(
+        workspace_id, staged, "edit_file",
+        {"path": "main.py", "old_str": "print(1)", "new_str": "print(2)"}, [],
+        task_id="crash-before-result", action_id="crash-before-result:edit-1",
+    )
+    assert "could not be reconciled" in result["error"]
+    assert staged == {}
+    assert store.actions("crash-before-result")[0]["status"] == "unknown"
+
+
+@pytest.mark.asyncio
 async def test_agent_stages_changes_and_pauses_for_explicit_command_approval(tmp_path):
     file_path = tmp_path / "main.py"
     original = "print('before')\n"
@@ -181,7 +291,7 @@ async def test_agent_stages_changes_and_pauses_for_explicit_command_approval(tmp
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = agent_service_for(tmp_path, gateway, workspace)
     started = await service.start("command-agent", workspace_id, "Update and validate", "")
     assert started.status == "running"
     result = await wait_for_status(service, "command-agent", "pending_command")
@@ -221,7 +331,7 @@ async def test_cancel_during_run_sets_cancelled_status(tmp_path):
     )
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = agent_service_for(tmp_path, gateway, workspace)
 
     started = await service.start("cancel-test", workspace_id, "Wait", "")
     assert started.status == "running"
@@ -242,7 +352,7 @@ async def test_agent_can_pause_for_user_and_resume(tmp_path):
     ])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = agent_service_for(tmp_path, gateway, workspace)
     await service.start("question-task", workspace_id, "Wait", "")
     # The deterministic test request is treated as a concrete task and the model asks for clarification.
     result = await wait_for_status(service, "question-task", "awaiting_user")
@@ -257,7 +367,7 @@ async def test_multi_step_task_waits_for_plan_approval(tmp_path):
     gateway, _ = gateway_for([{"content": "done"}])
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = AgentService(gateway, workspace, EditService(gateway, workspace))
+    service = agent_service_for(tmp_path, gateway, workspace)
     started = await service.start("plan-task", workspace_id, "Build a todo CLI app", "")
     assert started.status == "pending_plan"
     assert started.checklist

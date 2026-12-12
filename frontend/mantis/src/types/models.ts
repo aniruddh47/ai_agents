@@ -147,7 +147,8 @@ export interface ChangeSet {
 
 export interface AgentTask {
   task_id: string;
-  status: "running" | "pending_plan" | "awaiting_user" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
+  conversation_id?: string | null;
+  status: "queued" | "running" | "waiting_for_provider" | "waiting_for_user" | "waiting_for_approval" | "paused" | "pending_plan" | "awaiting_user" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
   progress: string[];
   plan: string;
   changes: ChangeSet | null;
@@ -159,6 +160,8 @@ export interface AgentTask {
   options: string[];
   model_profile: string;
   model_used?: string | null;
+  next_retry_at?: number | null;
+  acceptance_record?: Array<{ criterion: string; status: string; evidence: string }>;
 }
 
 export interface AgentCommand {

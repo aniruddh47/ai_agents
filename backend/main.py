@@ -6,6 +6,8 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import secrets
 import hmac
+import tempfile
+import os
 
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
@@ -24,6 +26,9 @@ from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
 from backend.services.agent_service import AgentService
+from backend.services.agent_task_store import AgentTaskStore
+from backend.services.run_store import RunStore
+from backend.services.run_workspace import RunWorkspaceManager
 from backend.services.git_service import GitService
 from backend.services.terminal_service import TerminalService
 from backend.services.workspace_service import WorkspaceService
@@ -82,7 +87,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
@@ -115,10 +120,28 @@ def create_app(
     app.state.code_runner = CodeRunner(workspace_service)
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
-    app.state.checkpoint_service = CheckpointService(workspace_service)
+    app.state.checkpoint_service = CheckpointService(workspace_service, checkpoint_storage_path)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
-    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service)
+    # Injected gateways are used by deterministic tests. Keep their run
+    # journals isolated unless a test explicitly supplies a database path;
+    # production uses the durable default below.
+    if gateway is not None and run_db_path is None:
+        run_db_path = Path(tempfile.gettempdir()) / f"mantis-test-runs-{secrets.token_hex(8)}.sqlite3"
+    worker_mode = bool(getattr(runtime_gateway, "is_live_provider", False)) if worker_mode is None else worker_mode
+    run_workspace_manager = RunWorkspaceManager(
+        (Path(str(run_db_path) + ".runs")) if run_db_path is not None else None
+    )
+    app.state.agent_service = AgentService(
+        runtime_gateway,
+        workspace_service,
+        app.state.edit_service,
+        app.state.git_service,
+        AgentTaskStore(agent_task_db_path),
+        RunStore(run_db_path),
+        worker_mode=worker_mode,
+        run_workspace_manager=run_workspace_manager,
+    )
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
     app.state.context_service = ContextService(workspace_service)
@@ -129,6 +152,18 @@ def create_app(
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
     app.include_router(development_router)
+
+    @app.on_event("startup")
+    async def start_agent_supervisor() -> None:
+        app.state.agent_service.startup()
+        # Health checks are network operations. Keep automated/offline startup
+        # deterministic; production launchers can opt in explicitly.
+        if os.environ.get("MANTIS_STARTUP_HEALTH_CHECK") == "1" and runtime_gateway.is_live_provider and runtime_settings.is_live_provider_configured:
+            app.state.model_health = await runtime_gateway.health_check(force=True)
+
+    @app.on_event("shutdown")
+    async def stop_agent_supervisor() -> None:
+        await app.state.agent_service.shutdown()
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:

@@ -2,12 +2,12 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
 
-from backend.agents.development.config import MODEL_ID
 from backend.agents.development.schemas import (
     ChatResult,
     Conversation,
@@ -55,6 +55,7 @@ from backend.agents.development.schemas import (
     HistoryRecordRequest,
 )
 from backend.core.exceptions import FrameworkError
+from backend.core.config import get_model_catalog
 from backend.core.schemas import TaskRequest
 from backend.services.code_runner import CodeRunnerError
 from backend.services.execution_service import ExecutionError
@@ -71,6 +72,27 @@ except ImportError:  # pragma: no cover - optional only for stripped deployments
 router = APIRouter(prefix="/api/v1/development", tags=["Mantis Development Agent"])
 
 
+def _configured_model_id(request: Request) -> str:
+    gateway_model = getattr(request.app.state.gateway, "model_id", None)
+    if gateway_model:
+        return str(gateway_model)
+    try:
+        return get_model_catalog().profile(request.app.state.settings.default_model_profile).model_id
+    except Exception:
+        return "configured"
+
+
+def _chat_greeting(message: str) -> str:
+    text = " ".join(message.strip().lower().split())
+    if re.fullmatch(r"(?:hi|hello|hey)(?:\s+(?:bhai|bro|yaar))?[!.]?", text):
+        return "Hi! How can I help you today?"
+    if re.fullmatch(r"(?:thanks|thank you|thx)(?:\s+(?:bhai|bro|yaar))?[!.]?", text):
+        return "You’re welcome! Tell me what you’d like to build or change."
+    if text in {"good", "great", "nice", "cool", "ok", "okay"}:
+        return "Great! Tell me what you’d like to build or change."
+    return "Hi! I’m ready to help with your project."
+
+
 def _raise_http(exc: FrameworkError) -> None:
     code = getattr(exc, "code", "workspace_error")
     error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized", "workspace_trust_required"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch"} else status.HTTP_400_BAD_REQUEST
@@ -85,16 +107,24 @@ def _model_error_code(exc: Exception, default: str) -> str:
 
 
 @router.get("/health", response_model=DevelopmentHealth)
-async def development_health() -> DevelopmentHealth:
-    return DevelopmentHealth(model_id=MODEL_ID)
+async def development_health(request: Request) -> DevelopmentHealth:
+    return DevelopmentHealth(model_id=_configured_model_id(request), provider=str(getattr(request.app.state.gateway, "provider_name", "configured")))
 
 
 @router.get("/capabilities", response_model=DevelopmentCapabilities)
-async def capabilities() -> DevelopmentCapabilities:
+async def capabilities(request: Request) -> DevelopmentCapabilities:
+    health = await request.app.state.gateway.health_check()
+    model_id = _configured_model_id(request)
     return DevelopmentCapabilities(
-        model_id=MODEL_ID,
+        model_id=model_id,
         modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "approval_required"},
+        provider_health=health,
     )
+
+
+@router.get("/model-health")
+async def model_health(request: Request, force: bool = False) -> dict:
+    return await request.app.state.gateway.health_check(force=force)
 
 
 @router.get("/workspaces/roots", response_model=WorkspaceRootsResponse)
@@ -741,13 +771,13 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     if decision.intent == "chat":
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
-            answer="You’re welcome — I’m ready to help with your project.", model_used=MODEL_ID,
+            answer=_chat_greeting(payload.task), model_used=_configured_model_id(request),
             context_files=[], usage={}, latency_ms=0, metadata={"intent": decision.intent, "model_profile": payload.model_profile},
         )
     if decision.intent == "ambiguous":
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
-            answer=decision.question or "Could you clarify what you want to do?", model_used=MODEL_ID,
+            answer=decision.question or "Could you clarify what you want to do?", model_used=_configured_model_id(request),
             context_files=[], usage={}, latency_ms=0,
             metadata={"intent": decision.intent, "options": decision.options, "model_profile": payload.model_profile},
         )
@@ -755,7 +785,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
             answer="Open a project folder and I can read the relevant files, prepare the code changes, show you the diff, and apply them only after you approve. I can still draft standalone code here without a workspace.",
-            model_used=MODEL_ID, context_files=[], usage={}, latency_ms=0,
+            model_used=_configured_model_id(request), context_files=[], usage={}, latency_ms=0,
             metadata={"intent": decision.intent, "permission": "workspace_required", "model_profile": payload.model_profile},
         )
     try:
@@ -784,7 +814,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             task_id=payload.task_id,
             mode=payload.mode,
             answer=readonly.summary,
-            model_used=readonly.model_used or MODEL_ID,
+            model_used=readonly.model_used or _configured_model_id(request),
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
@@ -814,7 +844,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         task_id=payload.task_id,
         mode=payload.mode,
         answer=data["answer"],
-        model_used=result.model_used or MODEL_ID,
+        model_used=result.model_used or _configured_model_id(request),
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
@@ -954,13 +984,86 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
             context_refs=payload.context_refs,
         )
         decision = await request.app.state.intent_router.classify(payload.task, profile=payload.model_profile)
-        return await request.app.state.agent_service.start(payload.task_id, payload.workspace_id, payload.task, context, decision, payload.model_profile)
+        return await request.app.state.agent_service.start(
+            payload.task_id,
+            payload.workspace_id,
+            payload.task,
+            context,
+            decision,
+            payload.model_profile,
+            payload.conversation_id,
+            payload.intake.model_dump(mode="json") if payload.intake else None,
+        )
     except WorkspaceError as exc:
         _raise_http(exc)
     except FrameworkError as exc:
         _raise_http(exc)
     except Exception as exc:
         raise HTTPException(status_code=502, detail={"code": _model_error_code(exc, "agent_failed"), "message": str(exc)}) from exc
+
+
+@router.get("/agent/history", response_model=list[AgentTaskResponse])
+async def agent_history(request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[AgentTaskResponse]:
+    return request.app.state.agent_service.list_tasks(workspace_id, conversation_id)
+
+
+@router.get("/agent/runs", response_model=list[AgentTaskResponse])
+async def list_agent_runs(request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[AgentTaskResponse]:
+    return request.app.state.agent_service.list_runs(workspace_id, conversation_id)
+
+
+@router.get("/agent/runs/{run_id}", response_model=AgentTaskResponse)
+async def get_agent_run(run_id: str, request: Request) -> AgentTaskResponse:
+    result = request.app.state.agent_service.get(run_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_run", "message": "Agent run was not found"})
+    return result
+
+
+@router.post("/agent/runs/{run_id}/pause", response_model=AgentTaskResponse)
+async def pause_agent_run(run_id: str, request: Request) -> AgentTaskResponse:
+    try:
+        return request.app.state.agent_service.pause(run_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/agent/runs/{run_id}/resume", response_model=AgentTaskResponse)
+async def resume_agent_run(run_id: str, request: Request) -> AgentTaskResponse:
+    try:
+        return request.app.state.agent_service.resume(run_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/agent/runs/{run_id}/cancel", response_model=AgentTaskResponse)
+async def cancel_agent_run(run_id: str, request: Request) -> AgentTaskResponse:
+    return request.app.state.agent_service.cancel(run_id)
+
+
+@router.get("/agent/runs/{run_id}/events")
+async def agent_run_events(run_id: str, request: Request, after: int = 0) -> StreamingResponse:
+    if request.app.state.agent_service.get(run_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_run", "message": "Agent run was not found"})
+
+    async def stream():
+        cursor = max(after, 0)
+        while True:
+            events = request.app.state.agent_service.run_store.events(run_id, cursor)
+            for event in events:
+                cursor = int(event["seq"])
+                yield f"id: {cursor}\ndata: {json.dumps(event, default=str)}\n\n"
+            result = request.app.state.agent_service.get(run_id)
+            if result is None or result.status in {
+                "waiting_for_user", "waiting_for_approval", "paused", "pending_plan", "awaiting_user",
+                "pending_command", "pending_approval", "completed", "applied", "rejected", "cancelled", "failed",
+            }:
+                break
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 
 
 @router.get("/agent/{task_id}", response_model=AgentTaskResponse)
@@ -1010,11 +1113,27 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
         blocked = [change.path for change in selected if change.path in unsaved]
         if blocked:
             raise HTTPException(status_code=409, detail={"code": "unsaved_changes", "message": f"Save or discard unsaved editor changes first: {', '.join(blocked)}"})
+    expected_hashes = {
+        change.path: state.get("read_hashes", {}).get(change.path) or change.original_hash
+        for change in selected
+        if change.change_type == "modify"
+    }
     candidates = [
         change.model_copy(update={"proposed_content": payload.content_by_path[change.path]})
         if change.path in payload.content_by_path else change.model_copy()
         for change in selected
     ]
+    for change in selected:
+        expected_hash = expected_hashes.get(change.path)
+        if change.change_type != "modify" or not expected_hash:
+            continue
+        try:
+            current, _ = request.app.state.workspace_service.read_file(state["workspace_id"], change.path)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+        if content_hash(current) != expected_hash:
+            request.app.state.agent_service.run_store.append_event(task_id, "stale_file", {"path": change.path})
+            raise HTTPException(status_code=409, detail={"code": "stale_change", "message": f"{change.path} changed after the model read it; reload the file and regenerate the proposal."})
     validated, _ = request.app.state.edit_service._validate_changes(state["workspace_id"], candidates)
     invalid = [change.path for change in validated if change.validation_errors]
     if invalid:
@@ -1114,7 +1233,7 @@ async def agent_events(task_id: str, request: Request) -> StreamingResponse:
             if result is None:
                 break
             yield f"data: {json.dumps(result.model_dump(), default=str)}\n\n"
-            if result.status not in {"running", "pending_command"}:
+            if result.status not in {"queued", "running", "waiting_for_provider"}:
                 break
             await asyncio.sleep(0.25)
 

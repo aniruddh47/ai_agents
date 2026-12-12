@@ -31,7 +31,11 @@ function conversationGroup(value: string): "Today" | "Yesterday" | "Earlier" {
 }
 
 function taskTerminal(status: AgentTask["status"]): boolean {
-  return ["completed", "applied", "rejected", "cancelled", "failed"].includes(status);
+  return ["completed", "applied", "rejected", "cancelled", "failed", "paused"].includes(status);
+}
+
+function taskStatusLabel(status: AgentTask["status"]): string {
+  return ({ queued: "Queued", running: "Working", waiting_for_provider: "Waiting for provider", waiting_for_user: "Waiting for your answer", waiting_for_approval: "Needs your approval", pending_plan: "Plan approval needed", awaiting_user: "Waiting for your answer", pending_command: "Needs command approval", pending_approval: "Needs your approval", paused: "Paused", completed: "Completed", applied: "Completed", rejected: "Rejected", cancelled: "Cancelled", failed: "Failed" } as Record<AgentTask["status"], string>)[status];
 }
 
 function changeStats(change: ProposedChange): { additions: number; deletions: number } {
@@ -54,18 +58,22 @@ export function UnifiedAssistantPanel() {
   const [input, setInput] = useState("");
   const [attached, setAttached] = useState<string[]>([]);
   const [removedContext, setRemovedContext] = useState<string[]>([]);
-  const [profile, setProfile] = useState("general");
+  const [profile, setProfile] = useState("reasoning");
   const [modelProfiles, setModelProfiles] = useState<Array<{ name: string; model_id: string; purpose: string; approved: boolean }>>([]);
   const [task, setTask] = useState<AgentTask | null>(null);
+  const [runHistory, setRunHistory] = useState<AgentTask[]>([]);
   const [questionReply, setQuestionReply] = useState("");
   const [alwaysAllowCommand, setAlwaysAllowCommand] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [originals, setOriginals] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  const [taskDetailsOpen, setTaskDetailsOpen] = useState(false);
+  const [allowedScope, setAllowedScope] = useState("");
+  const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const reportedTask = useRef<string | null>(null);
   const active = tabs.find((tab) => tab.path === activePath);
-  const running = Boolean(task && ["running", "pending_command"].includes(task.status));
-  const busy = running || task?.status === "pending_plan" || task?.status === "awaiting_user";
+  const running = Boolean(task && ["queued", "running", "waiting_for_provider"].includes(task.status));
+  const busy = running || ["pending_command", "pending_plan", "awaiting_user"].includes(task?.status ?? "");
 
   useEffect(() => {
     document.querySelector<HTMLElement>(".workspace-layout")?.style.setProperty("--assistant-width", `${assistantWidth}px`);
@@ -84,6 +92,15 @@ export function UnifiedAssistantPanel() {
   };
 
   useEffect(() => { void loadConversations().catch(() => undefined); }, [workspaceId]);
+
+  useEffect(() => {
+    if (!conversationId) return;
+    void api.listAgentTasks(workspaceId ?? undefined, conversationId).then((items) => {
+      const restorable = items.find((item) => ["queued", "running", "waiting_for_provider", "waiting_for_user", "waiting_for_approval", "paused", "pending_plan", "awaiting_user", "pending_command", "pending_approval", "applied"].includes(item.status));
+      setTask(restorable ?? null);
+    }).catch(() => undefined);
+    if (typeof api.listAgentRuns === "function") void api.listAgentRuns(workspaceId ?? undefined, conversationId).then(setRunHistory).catch(() => undefined);
+  }, [workspaceId, conversationId]);
 
   useEffect(() => {
     if (typeof api.models !== "function") return;
@@ -138,7 +155,7 @@ export function UnifiedAssistantPanel() {
       fallback();
     }
     return () => { stopped = true; controller.abort(); };
-  }, [task?.task_id]);
+  }, [task?.task_id, task?.status]);
 
   useEffect(() => {
     if (!task || !taskTerminal(task.status) || reportedTask.current === task.task_id) return;
@@ -226,7 +243,7 @@ export function UnifiedAssistantPanel() {
         await addMessage({ id: result.task_id, role: "assistant", content: result.answer, model: result.model_used, latencyMs: result.latency_ms, contextFiles: result.context_files, intent: result.metadata?.intent as ChatMessage["intent"] });
         return;
       }
-      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, task: taskText, model_profile: profile, current_file: active?.path, selection: selection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"] });
+      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, task: taskText, conversation_id: useMantisStore.getState().conversationId ?? undefined, model_profile: profile, current_file: active?.path, selection: selection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"], intake: { allowed_scope: allowedScope.split(/[,\n]/).map((item) => item.trim()).filter(Boolean), acceptance_criteria: acceptanceCriteria.split(/\n/).map((item) => item.trim()).filter(Boolean) } });
       setTask(next);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "Request failed.";
@@ -312,6 +329,8 @@ export function UnifiedAssistantPanel() {
         {moreOpen && <div className="assistant-more-menu"><button onClick={() => { void clearMessages(); setMoreOpen(false); }}>Clear conversation</button><button onClick={() => { setInput("/plan "); setMoreOpen(false); }}>Start with a plan</button></div>}
       </header>
       <div className="chat-history codex-history">
+        {runHistory.length > 0 && !task && <details className="assistant-activity run-history"><summary>Previous runs</summary>{runHistory.slice(0, 8).map((run) => <button key={run.task_id} onClick={() => setTask(run)}>{taskStatusLabel(run.status)} · {run.task_id.slice(0, 8)}</button>)}</details>}
+        {task && <div className="run-status-line"><span>{taskStatusLabel(task.status)}</span><div>{running && <button onClick={() => void api.pauseAgentRun(task.task_id).then(setTask)}>Pause</button>}{task.status === "paused" && <button onClick={() => void api.resumeAgentRun(task.task_id).then(setTask)}>Resume</button>}{running && <button onClick={() => void stop()}>Cancel</button>}</div></div>}
         {messages.map((message, index) => <article key={message.id} className={`chat-message ${message.role}`}><div className="message-label">{message.role === "assistant" && (index === 0 || messages[index - 1]?.role !== "assistant") ? AGENT_NAME : message.role === "user" ? "You" : ""}</div><div className="message-content">{message.role === "assistant" ? <MarkdownMessage content={message.content} onApplyCode={applyCode} /> : message.content}</div><div className="message-actions">{message.role === "assistant" && index === messages.length - 1 && <><button onClick={() => void navigator.clipboard?.writeText(message.content)} title="Copy message"><Copy size={13} /></button><button onClick={retry}>Regenerate</button></>}{message.role === "user" && index === messages.length - 1 && <button onClick={() => setInput(message.content)}>Edit and resend</button>}</div></article>)}
         {task && <>
           <details className="assistant-activity" open={running}><summary>{running ? "Working…" : "Activity"}</summary>{task.progress.map((item, index) => <div key={`${item}-${index}`}>{item}</div>)}{task.changes?.changes.map((change) => <button className="activity-file" key={`activity-${change.change_id}`} onClick={() => void openFile(change.path)}>Read {change.path}</button>)}</details>
@@ -322,6 +341,11 @@ export function UnifiedAssistantPanel() {
           {task.error && <div className="codex-error"><p>{task.error}</p><button onClick={retry}>Retry</button></div>}
         </>}
       </div>
+      <details className="task-details" open={taskDetailsOpen} onToggle={(event) => setTaskDetailsOpen((event.currentTarget as HTMLDetailsElement).open)}>
+        <summary>Task details</summary>
+        <label>Allowed scope<input aria-label="Allowed scope" value={allowedScope} onChange={(event) => setAllowedScope(event.target.value)} placeholder="src/**, tests/**" /></label>
+        <label>Acceptance criteria<textarea aria-label="Acceptance criteria" value={acceptanceCriteria} onChange={(event) => setAcceptanceCriteria(event.target.value)} placeholder="One criterion per line" rows={3} /></label>
+      </details>
       <div className="codex-composer"><div className="context-chips">{currentContext.map((item) => <button key={item} onClick={() => setRemovedContext((items) => [...items, item])}>{item.replace(/^@(?:file:)?/, "@")} ×</button>)}</div>{mentionOptions.length > 0 && <div className="mention-popover">{mentionOptions.map((file) => <button key={file.path} onClick={() => attachMention(file.path)}>{file.path}</button>)}</div>}<textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${AGENT_NAME}…`} disabled={busy} rows={1} /><div className="codex-composer-footer"><button onClick={() => setInput((value) => `${value}@`)} title="Attach context"><Plus size={15} /></button><select aria-label="Model profile" value={profile} onChange={(event) => setProfile(event.target.value)}>{(modelProfiles.length ? modelProfiles : [{ name: "general", model_id: "", purpose: "", approved: true }, { name: "coding", model_id: "", purpose: "", approved: true }, { name: "reasoning", model_id: "", purpose: "", approved: true }, { name: "planning", model_id: "", purpose: "", approved: true }]).map((item) => <option key={item.name} value={item.name} disabled={!item.approved} title={item.approved ? item.model_id : `Unavailable: ${item.model_id || "not approved"}`}>{item.name[0].toUpperCase() + item.name.slice(1)}{item.approved ? "" : " (unavailable)"}</option>)}</select><span className="context-usage">{currentContext.length} context item{currentContext.length === 1 ? "" : "s"}</span>{running ? <button onClick={() => void stop()} title="Stop"><Square size={15} /></button> : <button onClick={send} disabled={!input.trim()} title="Send"><Send size={15} /></button>}</div></div>
     </aside>
   );

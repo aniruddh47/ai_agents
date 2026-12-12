@@ -1,5 +1,6 @@
 """Environment and YAML-backed configuration."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,36 @@ class ModelCatalog(BaseModel):
         if (
             not selected.approved
             or selected.model_id not in self.approved_models
-            or selected.provider.lower() != "groq"
         ):
             raise UnauthorizedModelError(f"Model profile is not approved: {name}")
         return selected
+
+
+class ProviderConfig(BaseModel):
+    name: str
+    base_url: str = ""
+    api_key_env: str
+    models: list[str] = Field(default_factory=list)
+    supports_tools: bool = False
+    approved_for_repo_code: bool = False
+    priority: int = 100
+
+
+class ProviderCatalog(BaseModel):
+    providers: list[ProviderConfig] = Field(default_factory=list)
+
+    def config_for(self, model_id: str) -> ProviderConfig | None:
+        candidates = [provider for provider in self.providers if model_id in provider.models]
+        return sorted(candidates, key=lambda item: item.priority)[0] if candidates else None
+
+    def eligible(self, model_id: str, *, require_tools: bool = False) -> ProviderConfig | None:
+        candidates = [
+            provider for provider in self.providers
+            if model_id in provider.models
+            and provider.approved_for_repo_code
+            and (not require_tools or provider.supports_tools)
+        ]
+        return sorted(candidates, key=lambda item: item.priority)[0] if candidates else None
 
 
 class Settings(BaseSettings):
@@ -70,7 +97,10 @@ class Settings(BaseSettings):
 
     @property
     def is_live_provider_configured(self) -> bool:
-        return self.model_provider.lower() == "groq" and bool(self.groq_api_key)
+        provider = self.model_provider.strip().lower()
+        if provider == "groq":
+            return bool(self.groq_api_key)
+        return bool(os.environ.get(f"{provider.upper()}_API_KEY"))
 
 
 @lru_cache(maxsize=1)
@@ -87,4 +117,15 @@ def get_model_catalog() -> ModelCatalog:
         return ModelCatalog.model_validate(raw)
     except (OSError, yaml.YAMLError, ValueError) as exc:
         raise ConfigurationError(f"Unable to load model configuration: {path}") from exc
+
+
+@lru_cache(maxsize=1)
+def get_provider_catalog() -> ProviderCatalog:
+    path = PROJECT_ROOT / "configs" / "providers.yaml"
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            raw: dict[str, Any] = yaml.safe_load(stream) or {}
+        return ProviderCatalog.model_validate(raw)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        raise ConfigurationError(f"Unable to load provider configuration: {path}") from exc
 

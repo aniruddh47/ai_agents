@@ -19,7 +19,7 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     assert client.get("/api/v1/development/health").json()["agent_id"] == "A06"
     capabilities = client.get("/api/v1/development/capabilities").json()
-    assert capabilities["model_id"] == "openai/gpt-oss-20b"
+    assert capabilities["model_id"] == mock_gateway.model_id
     assert capabilities["autonomous_editing"] is False
 
     workspace = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)})
@@ -97,6 +97,25 @@ def test_mantis_stream_run_returns_live_output_and_exit(mock_gateway, tmp_path):
             if event.get("type") == "exit":
                 break
     assert any(event.get("type") == "output" and "run-stream-ok" in event.get("data", "") for event in events)
+    assert events[-1]["type"] == "exit"
+    assert events[-1]["status"] == "success"
+
+
+def test_mantis_stream_run_accepts_stdin(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    (tmp_path / "main.py").write_text("value = input('Value: ')\nprint(f'got={value}', flush=True)\n", encoding="utf-8")
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    with client.websocket_connect(f"/api/v1/development/workspaces/{workspace_id}/run/stream") as socket:
+        socket.send_text(json.dumps({"path": "main.py", "content": "value = input('Value: ')\nprint(f'got={value}', flush=True)\n"}))
+        events = []
+        for _ in range(10):
+            event = json.loads(socket.receive_text())
+            events.append(event)
+            if event.get("type") == "output" and "Value:" in event.get("data", ""):
+                socket.send_text(json.dumps({"type": "input", "data": "42\n"}))
+            if event.get("type") == "exit":
+                break
+    assert any(event.get("type") == "output" and "got=42" in event.get("data", "") for event in events)
     assert events[-1]["type"] == "exit"
     assert events[-1]["status"] == "success"
 
@@ -360,6 +379,25 @@ def test_mantis_agent_mode_inspects_and_waits_for_approval(tmp_path):
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('edited')"
 
 
+def test_mantis_agent_rejects_stale_real_workspace_before_apply(tmp_path):
+    (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
+    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway())) as client:
+        workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+        started = client.post("/api/v1/development/agent/start", json={"task_id": "agent-stale", "workspace_id": workspace_id, "task": "Update output", "current_file": "main.py"})
+        assert started.status_code == 200
+        for _ in range(100):
+            state = client.get("/api/v1/development/agent/agent-stale").json()
+            if state["status"] == "pending_approval":
+                break
+            time.sleep(0.01)
+        assert state["status"] == "pending_approval"
+        (tmp_path / "main.py").write_text("print('external change')", encoding="utf-8")
+        conflict = client.post("/api/v1/development/agent/agent-stale/approve", json={"paths": []})
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "stale_change"
+        assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('external change')"
+
+
 def test_mantis_agent_partial_approval_rejection_and_undo(tmp_path):
     (tmp_path / "main.py").write_text("print('original')\n", encoding="utf-8")
     with TestClient(create_app(settings=Settings(), gateway=MultiChangeAgentGateway())) as client:
@@ -380,7 +418,6 @@ def test_mantis_agent_partial_approval_rejection_and_undo(tmp_path):
         assert applied.json()["status"] == "pending_approval"
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('edited before apply')\n"
         assert not (tmp_path / "helper.py").exists()
-
         rejected = client.post("/api/v1/development/agent/agent-partial/reject", json={"paths": ["helper.py"]})
         assert rejected.status_code == 200
         assert rejected.json()["status"] == "rejected"
@@ -389,6 +426,33 @@ def test_mantis_agent_partial_approval_rejection_and_undo(tmp_path):
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('original')\n"
         assert not (tmp_path / "helper.py").exists()
 
+
+def test_agent_history_and_undo_survive_backend_restart(tmp_path):
+    (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
+    task_db = tmp_path / "agent-tasks.sqlite3"
+    checkpoint_db = tmp_path / "checkpoints.json"
+    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway(), agent_task_db_path=task_db, checkpoint_storage_path=checkpoint_db)) as client:
+        workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+        started = client.post("/api/v1/development/agent/start", json={"task_id": "persistent-agent", "conversation_id": "conversation-1", "workspace_id": workspace_id, "task": "Update output", "current_file": "main.py"})
+        assert started.status_code == 200
+        for _ in range(100):
+            state = client.get("/api/v1/development/agent/persistent-agent").json()
+            if state["status"] == "pending_approval":
+                break
+            time.sleep(0.01)
+        assert state["status"] == "pending_approval"
+        applied = client.post("/api/v1/development/agent/persistent-agent/approve", json={"paths": []})
+        assert applied.json()["status"] == "applied"
+
+    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway(), agent_task_db_path=task_db, checkpoint_storage_path=checkpoint_db)) as reopened:
+        new_workspace_id = reopened.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+        history = reopened.get(f"/api/v1/development/agent/history?workspace_id={new_workspace_id}&conversation_id=conversation-1")
+        assert history.status_code == 200
+        assert history.json()[0]["status"] == "applied"
+        assert history.json()[0]["changes"]["checkpoint_id"]
+        undone = reopened.post("/api/v1/development/agent/persistent-agent/undo", json={})
+        assert undone.status_code == 200
+        assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('original')"
 
 def test_mantis_edit_workflow_supports_reject_create_partial_apply_and_undo(tmp_path):
     (tmp_path / "main.py").write_text("print('original')\n", encoding="utf-8")

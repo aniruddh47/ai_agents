@@ -135,7 +135,7 @@ class EditService:
                     else:
                         return {"errors": [f"Model request failed: {exc}"], "model_calls": calls, "progress": [*state.get("progress", []), "Model request failed"]}
                 return {"response": response, "model_calls": calls, "progress": [*state.get("progress", []), "Collecting context", "Generating proposed code"]}
-            return {"errors": ["GPT-OSS returned invalid structured output after corrective retries."], "model_calls": calls, "progress": [*state.get("progress", []), "Model request failed"]}
+            return {"errors": ["Configured model returned invalid structured output after corrective retries."], "model_calls": calls, "progress": [*state.get("progress", []), "Model request failed"]}
 
         def validate_changes(state: EditState) -> EditState:
             if state.get("errors"):
@@ -145,7 +145,7 @@ class EditService:
                 raw = response.structured_data if response.structured_data is not None else json.loads(response.content)
                 model_set = ModelChangeSet.model_validate(raw)
             except Exception:
-                return {"errors": ["GPT-OSS returned an invalid structured change set."], "progress": [*state.get("progress", []), "Invalid model output"]}
+                return {"errors": ["Configured model returned an invalid structured change set."], "progress": [*state.get("progress", []), "Invalid model output"]}
 
             changes, validation_results = self._validate_changes(state["workspace_id"], model_set.changes)
             if not changes:
