@@ -151,8 +151,12 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
+.venv-py311/
+.python312/
 env/
 venv/
 ENV/
@@ -208,8 +212,21 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
+# Mantis desktop build outputs and dependencies
+frontend/mantis/node_modules/
+frontend/mantis/dist/
+frontend/mantis/dist-electron/
+frontend/mantis/.vite/
+
 # Ruff stuff:
 .ruff_cache/
+
+# AI model artifacts and local benchmark output
+models/
+model_cache/
+*.gguf
+*.pem
+*.key
 
 # PyPI configuration file
 .pypirc

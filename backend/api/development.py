@@ -59,6 +59,11 @@ from backend.agents.development.schemas import (
     TodoItem,
     HistoryRecord,
     HistoryRecordRequest,
+    CodeIndexStatus,
+    CodeSymbol,
+    MemoryProposal,
+    MemoryProposalRequest,
+    MemoryState,
 )
 from backend.core.exceptions import FrameworkError
 from backend.integrations.github import GitHubIntegration, GitHubIntegrationError
@@ -197,6 +202,10 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
         if not service.authorized_roots and not payload.trusted:
             raise WorkspaceError("A workspace trust confirmation is required", code="workspace_trust_required")
         workspace_id, root = service.open_workspace(payload.workspace_path, trusted=payload.trusted)
+        try:
+            request.app.state.code_index_service.refresh(workspace_id)
+        except Exception:
+            pass  # Indexing is derived data and must not block opening a workspace.
         return WorkspaceResponse(
             workspace_id=workspace_id,
             name=root.name or root.anchor,
@@ -243,6 +252,8 @@ async def preview_file(workspace_id: str, path: str, request: Request) -> FilePr
 async def save_file(workspace_id: str, payload: SaveFileRequest, request: Request) -> FileContentResponse:
     try:
         size = request.app.state.workspace_service.save_file(workspace_id, payload.path, payload.content)
+        request.app.state.code_index_service.refresh_file(workspace_id, payload.path)
+        request.app.state.context_service.invalidate(workspace_id)
         from backend.agents.development.utils import language_for_path
 
         return FileContentResponse(path=payload.path, content=payload.content, language=language_for_path(payload.path), size=size)
@@ -255,6 +266,8 @@ async def save_file(workspace_id: str, payload: SaveFileRequest, request: Reques
 async def create_file(workspace_id: str, payload: SaveFileRequest, request: Request) -> FileContentResponse:
     try:
         size = request.app.state.workspace_service.create_file(workspace_id, payload.path, payload.content)
+        request.app.state.code_index_service.refresh_file(workspace_id, payload.path)
+        request.app.state.context_service.invalidate(workspace_id)
         from backend.agents.development.utils import language_for_path
 
         return FileContentResponse(path=payload.path, content=payload.content, language=language_for_path(payload.path), size=size)
@@ -278,6 +291,9 @@ async def rename_path(workspace_id: str, payload: MoveWorkspacePathRequest, requ
     try:
         new_name = payload.destination.rsplit("/", 1)[-1]
         path = request.app.state.workspace_service.rename(workspace_id, payload.source, new_name)
+        request.app.state.code_index_service.remove_path(workspace_id, payload.source)
+        request.app.state.code_index_service.refresh(workspace_id)
+        request.app.state.context_service.invalidate(workspace_id)
         return {"status": "renamed", "path": path}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -288,6 +304,8 @@ async def rename_path(workspace_id: str, payload: MoveWorkspacePathRequest, requ
 async def delete_path(workspace_id: str, payload: WorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.delete(workspace_id, payload.path)
+        request.app.state.code_index_service.remove_path(workspace_id, payload.path)
+        request.app.state.context_service.invalidate(workspace_id)
         return {"status": "deleted", "path": payload.path}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -298,6 +316,7 @@ async def delete_path(workspace_id: str, payload: WorkspacePathRequest, request:
 async def copy_path(workspace_id: str, payload: MoveWorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.copy(workspace_id, payload.source, payload.destination)
+        request.app.state.code_index_service.refresh(workspace_id)
         return {"status": "copied", "path": payload.destination}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -308,6 +327,9 @@ async def copy_path(workspace_id: str, payload: MoveWorkspacePathRequest, reques
 async def move_path(workspace_id: str, payload: MoveWorkspacePathRequest, request: Request) -> dict[str, str]:
     try:
         request.app.state.workspace_service.move(workspace_id, payload.source, payload.destination)
+        request.app.state.code_index_service.remove_path(workspace_id, payload.source)
+        request.app.state.code_index_service.refresh(workspace_id)
+        request.app.state.context_service.invalidate(workspace_id)
         return {"status": "moved", "path": payload.destination}
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -668,6 +690,79 @@ async def search_workspace(workspace_id: str, payload: SearchRequest, request: R
     return []
 
 
+@router.get("/workspaces/{workspace_id}/index", response_model=CodeIndexStatus)
+@router.get("/workspaces/{workspace_id}/code-index", response_model=CodeIndexStatus)
+async def code_index_status(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index_service.status(workspace_id))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/index/refresh", response_model=CodeIndexStatus)
+@router.post("/workspaces/{workspace_id}/code-index/refresh", response_model=CodeIndexStatus)
+async def refresh_code_index(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index_service.refresh(workspace_id))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"code": "index_failed", "message": "Workspace index refresh failed"}) from exc
+
+
+@router.get("/workspaces/{workspace_id}/index/symbols", response_model=list[CodeSymbol])
+@router.get("/workspaces/{workspace_id}/symbols", response_model=list[CodeSymbol])
+async def code_symbols(workspace_id: str, request: Request, query: str = "", limit: int = 100) -> list[CodeSymbol]:
+    try:
+        return [CodeSymbol.model_validate(item) for item in request.app.state.code_index_service.symbols(workspace_id, query, limit=max(1, min(limit, 500)))]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/memory", response_model=MemoryState)
+async def workspace_memory(workspace_id: str, request: Request) -> MemoryState:
+    try:
+        content, entries = request.app.state.memory_service.read(workspace_id)
+        proposals = request.app.state.memory_service.list_proposals(workspace_id)
+        return MemoryState(content=content, entries=entries, proposals=proposals)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals", response_model=MemoryProposal)
+async def propose_memory(workspace_id: str, payload: MemoryProposalRequest, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.propose(workspace_id, payload)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    except Exception as exc:
+        error_code = getattr(exc, "code", "memory_error")
+        error_status = 409 if error_code in {"memory_duplicate", "memory_fact_not_found", "memory_proposal_resolved"} else 400
+        raise HTTPException(status_code=error_status, detail={"code": error_code, "message": str(exc)}) from exc
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals/{proposal_id}/approve", response_model=MemoryProposal)
+async def approve_memory(workspace_id: str, proposal_id: str, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.approve(workspace_id, proposal_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail={"code": getattr(exc, "code", "memory_error"), "message": str(exc)}) from exc
+
+
+@router.post("/workspaces/{workspace_id}/memory/proposals/{proposal_id}/reject", response_model=MemoryProposal)
+async def reject_memory(workspace_id: str, proposal_id: str, request: Request) -> MemoryProposal:
+    try:
+        return request.app.state.memory_service.reject(workspace_id, proposal_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail={"code": getattr(exc, "code", "memory_error"), "message": str(exc)}) from exc
+
+
 @router.post("/workspaces/{workspace_id}/search/replace", response_model=ReplaceResponse)
 async def replace_workspace(workspace_id: str, payload: ReplaceRequest, request: Request) -> ReplaceResponse:
     try:
@@ -919,6 +1014,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             selection=payload.selection,
             context_refs=payload.context_refs,
             terminal_output=payload.terminal_output,
+            query=payload.task,
         )
     except WorkspaceError as exc:
         _raise_http(exc)

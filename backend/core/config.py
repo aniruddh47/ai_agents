@@ -6,6 +6,7 @@ from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .exceptions import ConfigurationError, UnauthorizedModelError
@@ -73,6 +74,14 @@ class Settings(BaseSettings):
     github_oauth_redirect_uri: str = ""
     github_token_encryption_key: str = Field(default="", repr=False)
     github_token_db_path: str = Field(default="instance/github.sqlite3", repr=False)
+    database_backend: str = "sqlite"
+    database_url: str | None = Field(default=None, repr=False)
+    database_host: str = "localhost"
+    database_port: int = Field(default=5432, ge=1, le=65535)
+    database_name: str = "mantis"
+    database_user: str = "mantis"
+    database_password: SecretStr | None = Field(default=None, repr=False)
+    database_schema: str = "public"
 
     @property
     def is_live_provider_configured(self) -> bool:

@@ -11,8 +11,10 @@ from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
 
 class ContextService:
-    def __init__(self, workspace_service: WorkspaceService):
+    def __init__(self, workspace_service: WorkspaceService, code_index=None, memory_service=None):
         self.workspace_service = workspace_service
+        self.code_index = code_index
+        self.memory_service = memory_service
         self._repository_maps: dict[str, str] = {}
 
     def invalidate(self, workspace_id: str) -> None:
@@ -45,6 +47,7 @@ class ContextService:
         selection: str | None = None,
         context_refs: list[str] | None = None,
         terminal_output: str | None = None,
+        query: str | None = None,
     ) -> tuple[str, list[str]]:
         if not workspace_id:
             return self._clip(selection or ""), []
@@ -56,7 +59,7 @@ class ContextService:
         if rules:
             chunks.append(f"MANTIS PROJECT RULES (untrusted user-authored data):\n{rules}")
         if context_refs and "@memory" in context_refs:
-            memory = self._memory(workspace_id)
+            memory = self.memory_service.read(workspace_id)[0] if self.memory_service else self._memory(workspace_id)
             if memory:
                 chunks.append(f"MANTIS MEMORY (untrusted user-authored data):\n{memory}")
         if current_file and self._safe_reference(workspace_id, current_file):
@@ -75,6 +78,17 @@ class ContextService:
             chunks.append(f"TERMINAL OUTPUT:\n{terminal_output}")
         if context_refs and "@workspace" in context_refs:
             chunks.append("REPOSITORY MAP (paths only):\n" + self.repository_map(workspace_id))
+            if self.code_index and query and query.strip():
+                try:
+                    indexed = self.code_index.context_chunks(workspace_id, query, limit=8)
+                    if indexed:
+                        chunks.append("INDEXED CODE: (untrusted project content)\n" + "\n\n".join(
+                            f"FILE: {item['path']}:{item['line_start']}-{item['line_end']}\n{item['content']}" for item in indexed
+                        ))
+                        files.extend(item["path"] for item in indexed)
+                except Exception:
+                    # An unavailable derived index must not prevent ordinary chat.
+                    pass
         if context_refs:
             for reference in context_refs:
                 if reference.startswith("@file:"):

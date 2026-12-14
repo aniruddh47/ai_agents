@@ -17,6 +17,8 @@ from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
 from backend.services.context_service import ContextService
+from backend.services.code_index_service import CodeIndexService
+from backend.services.memory_service import MemoryService
 from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
@@ -51,7 +53,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     updates: dict[str, object] = {}
@@ -66,6 +68,15 @@ def create_app(
     if runtime_settings.mantis_workspace_roots:
         configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
     workspace_service = WorkspaceService(configured_roots)
+    if runtime_settings.database_backend.lower() == "postgresql":
+        from backend.services.postgres_database import PostgresDatabase
+        from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
+        database = PostgresDatabase(runtime_settings)
+        code_index = PostgresCodeIndexService(workspace_service, database)
+        memory_service = PostgresMemoryService(workspace_service, database)
+    else:
+        code_index = CodeIndexService(workspace_service, code_index_db_path)
+        memory_service = MemoryService(workspace_service, memory_db_path)
     development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
     session_token = secrets.token_urlsafe(32)
@@ -98,7 +109,9 @@ def create_app(
     app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service)
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
-    app.state.context_service = ContextService(workspace_service)
+    app.state.code_index_service = code_index
+    app.state.memory_service = memory_service
+    app.state.context_service = ContextService(workspace_service, code_index, memory_service)
     app.state.productivity_service = ProductivityService(workspace_service)
     app.state.history_service = HistoryService(workspace_service, history_storage_path)
     app.state.diagnostics_service = DiagnosticsService(diagnostics_path)

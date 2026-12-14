@@ -1,0 +1,174 @@
+{
+  "status": "executed",
+  "provider": "groq",
+  "models": [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b"
+  ],
+  "cases": [
+    "general_question_answering",
+    "business_reasoning",
+    "code_generation",
+    "mathematical_reasoning",
+    "structured_json_generation",
+    "tool_calling",
+    "multi_step_task_planning"
+  ],
+  "results": [
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "general_question_answering",
+      "correctness": true,
+      "response_time_ms": 8889.898099936545,
+      "input_tokens": 23,
+      "output_tokens": 8,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "business_reasoning",
+      "correctness": true,
+      "response_time_ms": 660.0869999965653,
+      "input_tokens": 25,
+      "output_tokens": 283,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "code_generation",
+      "correctness": true,
+      "response_time_ms": 165.69429996889085,
+      "input_tokens": 24,
+      "output_tokens": 38,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "mathematical_reasoning",
+      "correctness": true,
+      "response_time_ms": 384.074000059627,
+      "input_tokens": 27,
+      "output_tokens": 147,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "structured_json_generation",
+      "correctness": true,
+      "response_time_ms": 140.79929993022233,
+      "input_tokens": 27,
+      "output_tokens": 26,
+      "structured_output_valid": true,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "tool_calling",
+      "correctness": true,
+      "response_time_ms": 189.83389995992184,
+      "input_tokens": 131,
+      "output_tokens": 75,
+      "structured_output_valid": null,
+      "tool_calling_success": true,
+      "error": null
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "task_type": "multi_step_task_planning",
+      "correctness": true,
+      "response_time_ms": 1584.1374000301585,
+      "input_tokens": 26,
+      "output_tokens": 625,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "general_question_answering",
+      "correctness": true,
+      "response_time_ms": 249.87049994524568,
+      "input_tokens": 82,
+      "output_tokens": 49,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "business_reasoning",
+      "correctness": true,
+      "response_time_ms": 802.8327999636531,
+      "input_tokens": 84,
+      "output_tokens": 382,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "code_generation",
+      "correctness": true,
+      "response_time_ms": 694.1685000201687,
+      "input_tokens": 83,
+      "output_tokens": 273,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "mathematical_reasoning",
+      "correctness": true,
+      "response_time_ms": 669.1599000478163,
+      "input_tokens": 84,
+      "output_tokens": 239,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "structured_json_generation",
+      "correctness": true,
+      "response_time_ms": 355.93610000796616,
+      "input_tokens": 110,
+      "output_tokens": 153,
+      "structured_output_valid": true,
+      "tool_calling_success": null,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "tool_calling",
+      "correctness": true,
+      "response_time_ms": 469.2646999610588,
+      "input_tokens": 131,
+      "output_tokens": 48,
+      "structured_output_valid": null,
+      "tool_calling_success": true,
+      "error": null
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "task_type": "multi_step_task_planning",
+      "correctness": true,
+      "response_time_ms": 1119.0213999943808,
+      "input_tokens": 85,
+      "output_tokens": 768,
+      "structured_output_valid": null,
+      "tool_calling_success": null,
+      "error": null
+    }
+  ],
+  "notes": "Live results are recorded only after actual execution."
+}

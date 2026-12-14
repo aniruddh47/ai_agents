@@ -1,0 +1,19 @@
+providers:
+  - name: groq
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    models:
+      - qwen/qwen3.8-27b
+      - openai/gpt-oss-20b
+    supports_tools: true
+    approved_for_repo_code: true
+    priority: 10
+  # Configuration-only adapter. It is not approved for repository code and is
+  # never selected unless an application explicitly changes that policy.
+  - name: openai_compatible
+    base_url: ""
+    api_key_env: OPENAI_COMPATIBLE_API_KEY
+    models: []
+    supports_tools: false
+    approved_for_repo_code: false
+    priority: 100

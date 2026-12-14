@@ -1,0 +1,37 @@
+path,status,added,deleted,current_head_role,skdevs_role,overlap_with_dirty_tree,conflict_probability,regression_risk,recommended_action
+.env.example,M,13,0,Groq/runtime environment template,Adds PostgreSQL variables and enabled defaults,no,MEDIUM,HIGH,ADAPT TO CURRENT ARCHITECTURE
+FEATURE_AUDIT.md,M,4,0,Existing feature audit,Adds pgAdmin/database audit note,no,LOW,LOW,MANUALLY INTEGRATE
+backend/agents/development/README.md,M,8,0,Agent documentation,Adds index/memory development notes,yes,MEDIUM,MEDIUM,MANUALLY INTEGRATE
+backend/agents/development/schemas.py,M,53,0,Agent/API Pydantic contracts,Adds memory and code-index models,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/api/development.py,M,159,3,Current development API and recovery edits,Adds memory/index endpoints and index refresh hooks,yes,HIGH,CRITICAL,MANUALLY INTEGRATE
+backend/core/config.py,M,80,1,Provider-independent runtime configuration,Adds database settings/YAML loader,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/main.py,M,66,8,Current app lifecycle and service wiring,Selects PostgreSQL or local service graph,yes,HIGH,CRITICAL,MANUALLY INTEGRATE
+backend/services/agent_loop.py,M,8,1,Current agent loop and indexed-search hook area,Injects CodeIndexService into search,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/services/agent_service.py,M,111,6,Current durable task/recovery service,Adds simple task restore and memory extraction,yes,HIGH,CRITICAL,MANUALLY INTEGRATE
+backend/services/agent_task_store.py,A,85,0,Untracked current recovery task store already exists,Adds older SQLite task store,yes,HIGH,CRITICAL,ALREADY IMPLEMENTED
+backend/services/code_index_service.py,A,541,0,No committed baseline service,Adds SQLite FTS5/AST code index,no,LOW,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/services/context_service.py,M,14,1,Current bounded context assembly,Adds indexed context chunks, no,MEDIUM,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/services/memory_service.py,A,309,0,No committed baseline service,Adds workspace memory/proposal extraction,no,LOW,HIGH,ADAPT TO CURRENT ARCHITECTURE
+backend/services/postgres_database.py,A,194,0,No committed baseline service,Adds PostgreSQL schema/connection lifecycle,no,LOW,CRITICAL,REQUIRES FURTHER REVIEW
+backend/services/postgres_services.py,A,980,0,No committed baseline service,Adds PostgreSQL implementations for seven services,no,LOW,CRITICAL,REQUIRES FURTHER REVIEW
+configs/database.yaml,A,7,0,No committed database backend selector,Defaults synchronization to PostgreSQL,no,LOW,CRITICAL,EXCLUDE
+docs/mantis/ARCHITECTURE.md,M,14,1,Current architecture documentation,Documents database/index/memory additions,no,LOW,LOW,MANUALLY INTEGRATE
+docs/mantis/DEVELOPMENT.md,M,75,1,Current developer instructions,Adds PostgreSQL setup and feature guidance,no,LOW,MEDIUM,MANUALLY INTEGRATE
+frontend/mantis/README.md,M,2,0,Frontend usage documentation,Adds database/index note,no,LOW,LOW,MANUALLY INTEGRATE
+frontend/mantis/package-lock.json,M,2,41,Current dependency lockfile,Lockfile resolution changes,no,MEDIUM,MEDIUM,REQUIRES FURTHER REVIEW
+frontend/mantis/src/App.tsx,M,30,7,Current workspace/editor UI,Adds index status/symbol quick-open support,yes,HIGH,HIGH,MANUALLY INTEGRATE
+frontend/mantis/src/components/UnifiedAssistantPanel.test.tsx,M,42,1,Current assistant/recovery tests,Adds memory UI assertions,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+frontend/mantis/src/components/UnifiedAssistantPanel.tsx,M,44,1,Current assistant UI with dirty changes,Adds memory panel/proposal actions,yes,HIGH,HIGH,MANUALLY INTEGRATE
+frontend/mantis/src/services/api.ts,M,13,2,Current backend API client,Adds index/memory methods and metadata types,yes,HIGH,HIGH,MANUALLY INTEGRATE
+frontend/mantis/src/styles.css,M,15,0,Current UI styles with dirty changes,Adds index and memory panel styles,yes,HIGH,MEDIUM,MANUALLY INTEGRATE
+frontend/mantis/src/types/models.ts,M,40,0,Current API model types,Adds CodeSymbol/CodeIndex/Memory types,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+requirements.txt,M,1,0,Current provider/backend dependencies,Adds psycopg binary dependency,no,LOW,HIGH,REQUIRES FURTHER REVIEW
+scripts/setup-postgres.ps1,A,57,0,No committed setup helper,Creates PostgreSQL role/database interactively,no,LOW,HIGH,MANUALLY INTEGRATE
+scripts/start-mantis.ps1,M,12,1,Current startup and port handling,Resolves backend port from Settings,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+tests/conftest.py,M,3,0,Current test fixtures,Adds database/config fixture setup,no,MEDIUM,MEDIUM,ADAPT TO CURRENT ARCHITECTURE
+tests/integration/test_development_api.py,M,177,2,Current API/recovery regression tests,Adds index/memory API cases,yes,HIGH,HIGH,MANUALLY INTEGRATE
+tests/unit/test_agent_loop.py,M,6,5,Current agent loop/mock provider tests,Adds code-index injection expectations,yes,HIGH,HIGH,ADAPT TO CURRENT ARCHITECTURE
+tests/unit/test_code_index_service.py,A,66,0,No committed baseline coverage,Tests index refresh/search/symbol behavior,no,LOW,MEDIUM,CHERRY-PICK AFTER ADAPTATION
+tests/unit/test_config.py,M,44,0,Current provider config tests,Tests database YAML/environment overrides,no,MEDIUM,HIGH,ADAPT TO CURRENT ARCHITECTURE
+tests/unit/test_context_service.py,M,24,0,Current context tests,Tests indexed context chunks,no,MEDIUM,HIGH,ADAPT TO CURRENT ARCHITECTURE
+tests/unit/test_memory_service.py,A,130,0,No committed baseline coverage,Tests memory proposals/approval/extraction,no,LOW,MEDIUM,CHERRY-PICK AFTER ADAPTATION
