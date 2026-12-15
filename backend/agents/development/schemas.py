@@ -250,6 +250,8 @@ class EditRequest(BaseModel):
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
     model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
+    internet_access: bool = True
+    prior_messages: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
 
 
 class EditorFileContext(BaseModel):
@@ -310,6 +312,21 @@ class AgentCommandResult(BaseModel):
     stderr: str
     duration_ms: float
     truncated: bool = False
+    status: Literal["success", "failed", "timeout", "cancelled", "environment_error"] = "success"
+    error_category: str | None = None
+
+
+class VerificationAttempt(BaseModel):
+    name: str
+    attempt: int = Field(ge=1)
+    status: Literal["success", "failed", "timeout", "cancelled", "environment_error"]
+    command: list[str]
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    duration_ms: float = 0
+    error_category: str | None = None
+    truncated: bool = False
 
 
 class PlanItem(BaseModel):
@@ -323,6 +340,10 @@ class AgentStartRequest(EditRequest):
 
 class AgentAnswerRequest(BaseModel):
     answer: str = Field(min_length=1, max_length=10_000)
+
+
+class AgentContinueRequest(BaseModel):
+    task_id: str = Field(min_length=1, max_length=128)
 
 
 class AgentTaskResponse(BaseModel):
@@ -339,6 +360,15 @@ class AgentTaskResponse(BaseModel):
     options: list[str] = Field(default_factory=list)
     model_profile: str = "general"
     model_used: str | None = None
+    sources: list[dict[str, str]] = Field(default_factory=list)
+    inspected_files: list[str] = Field(default_factory=list)
+    modified_files: list[str] = Field(default_factory=list)
+    verification_status: Literal["not_started", "awaiting_approval", "running", "passed", "failed", "skipped"] = "not_started"
+    verification_attempts: list[VerificationAttempt] = Field(default_factory=list)
+    pending_command_purpose: Literal["agent", "verification"] = "agent"
+    repair_attempts: int = Field(default=0, ge=0)
+    retry_limit: int = Field(default=3, ge=0)
+    evaluation: dict[str, Any] = Field(default_factory=dict)
 
 
 class GitFileStatus(BaseModel):
@@ -439,6 +469,23 @@ class DevelopmentChatRequest(BaseModel):
     terminal_output: str | None = Field(default=None, max_length=20_000)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
     model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
+    internet_access: bool = True
+
+
+class InlineCompletionRequest(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=128)
+    path: str = Field(min_length=1, max_length=4_000)
+    prefix: str = Field(max_length=12_000)
+    suffix: str = Field(max_length=4_000)
+    language: str = Field(default="text", max_length=80)
+
+
+class CodingAnalysisRequest(BaseModel):
+    query: str = Field(default="", max_length=4_000)
+    path: str | None = Field(default=None, max_length=4_000)
+    selection: str | None = Field(default=None, max_length=20_000)
+    context_refs: list[str] = Field(default_factory=list, max_length=20)
+    terminal_output: str | None = Field(default=None, max_length=20_000)
 
 
 class DevelopmentCapabilities(BaseModel):
@@ -456,6 +503,7 @@ class DevelopmentHealth(BaseModel):
     application: str = "Mantis"
     agent_id: str = "A06"
     model_id: str
+    provider: str = "groq"
 
 
 class ChatResult(BaseModel):

@@ -13,12 +13,13 @@ async function openProject(page: import("@playwright/test").Page, root: string):
     if (dialog.type() === "confirm") await dialog.accept();
     else { expect(dialog.type()).toBe("prompt"); await dialog.accept(root); }
   };
-  page.once("dialog", acceptWorkspaceDialogs);
+  page.on("dialog", acceptWorkspaceDialogs);
   const response = page.waitForResponse((item) => item.url().includes("/development/workspaces/open"));
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByText("Open Folder...", { exact: true }).click();
   await expect((await response).status()).toBe(200);
   await expect(page.locator(".workspace-title")).toContainText(path.basename(root));
+  page.off("dialog", acceptWorkspaceDialogs);
 }
 
 test.beforeEach(async ({ page }, testInfo) => {
@@ -71,7 +72,7 @@ test("workspace, explorer CRUD, editor save, search, recent and close work in th
 
   page.once("dialog", async (dialog) => await dialog.accept("src/new.py"));
   await page.locator('button[title="New file"]').click();
-  await expect(page.getByRole("button", { name: "new.py", exact: true })).toBeVisible();
+  await expect(page.locator('button.file-row[title="src/new.py"]')).toBeVisible();
   expect(fs.existsSync(path.join(projectRoot, "src", "new.py"))).toBe(true);
 
   page.once("dialog", async (dialog) => await dialog.accept("docs"));

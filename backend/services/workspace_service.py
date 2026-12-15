@@ -151,16 +151,37 @@ class WorkspaceService:
         root = self.root_for(workspace_id)
         output: list[WorkspaceFile] = []
         patterns = self._gitignore_patterns(root)
-        for path in sorted(root.rglob("*")):
-            relative = path.relative_to(root)
-            if not include_excluded and (any(part in self.ignored_directories for part in relative.parts) or self._is_gitignored(root, relative, patterns)):
-                continue
-            if self._is_sensitive(path) or path.is_symlink():
-                continue
-            if path.is_dir():
+        for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            visible_dirs: list[str] = []
+            for name in dirnames:
+                path = current_path / name
+                relative = path.relative_to(root)
+                is_link = path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+                excluded = not include_excluded and (
+                    name in self.ignored_directories
+                    or self._is_gitignored(root, relative, patterns)
+                )
+                if is_link or excluded:
+                    continue
+                visible_dirs.append(name)
                 output.append(WorkspaceFile(path=relative.as_posix(), kind="directory"))
-            elif path.is_file() and path.stat().st_size <= self.max_read_bytes:
-                output.append(WorkspaceFile(path=relative.as_posix(), kind="file", size=path.stat().st_size))
+            # Prune ignored and linked directories before walking their contents.
+            dirnames[:] = visible_dirs
+            for name in filenames:
+                path = current_path / name
+                relative = path.relative_to(root)
+                if self._is_sensitive(path) or path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                    continue
+                if not include_excluded and self._is_gitignored(root, relative, patterns):
+                    continue
+                try:
+                    size = path.stat().st_size
+                    if path.is_file() and size <= self.max_read_bytes:
+                        output.append(WorkspaceFile(path=relative.as_posix(), kind="file", size=size))
+                except OSError:
+                    continue
+        output.sort(key=lambda item: item.path)
         return output
 
     def preview_file(self, workspace_id: str, relative_path: str) -> FilePreviewResponse:

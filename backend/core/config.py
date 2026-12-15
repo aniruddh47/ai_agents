@@ -3,10 +3,10 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+import json
 
 import yaml
-from pydantic import BaseModel, Field
-from pydantic import SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .exceptions import ConfigurationError, UnauthorizedModelError
@@ -39,7 +39,6 @@ class ModelCatalog(BaseModel):
         if (
             not selected.approved
             or selected.model_id not in self.approved_models
-            or selected.provider.lower() != "groq"
         ):
             raise UnauthorizedModelError(f"Model profile is not approved: {name}")
         return selected
@@ -58,10 +57,20 @@ class Settings(BaseSettings):
     app_env: str = "development"
     model_provider: str = "groq"
     groq_api_key: str | None = Field(default=None, repr=False)
+    anthropic_api_key: str | None = Field(default=None, repr=False)
+    anthropic_simple_model: str = "claude-haiku-5-5"
+    anthropic_complex_model: str = "claude-sonnet-5-5"
+    anthropic_max_tokens: int = Field(default=8192, ge=256, le=16384)
+    anthropic_daily_limit_usd: float = Field(default=0, ge=0)
+    anthropic_monthly_limit_usd: float = Field(default=0, ge=0)
+    anthropic_warning_percent: int = Field(default=80, ge=1, le=100)
+    anthropic_model_pricing_json: str = Field(default="", repr=False)
+    brave_search_api_key: str | None = Field(default=None, repr=False)
     default_model_profile: str = "general"
     allow_paid_models: bool = False
     model_timeout: float = 60.0
     model_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_validation_retries: int = Field(default=3, ge=0, le=5)
     development_api_token: str | None = Field(default=None, repr=False)
     # Optional semicolon-separated roots that browser users may open. When unset,
     # development mode keeps the existing local workflow and accepts any local
@@ -83,9 +92,28 @@ class Settings(BaseSettings):
     database_password: SecretStr | None = Field(default=None, repr=False)
     database_schema: str = "public"
 
+    @field_validator("database_password", mode="before")
+    @classmethod
+    def empty_database_password_is_unset(cls, value: object) -> object:
+        return None if value == "" else value
+
     @property
     def is_live_provider_configured(self) -> bool:
-        return self.model_provider.lower() == "groq" and bool(self.groq_api_key)
+        return (self.model_provider.lower() == "groq" and bool(self.groq_api_key)) or (self.model_provider.lower() == "anthropic" and bool(self.anthropic_api_key))
+
+    def model_pricing(self) -> dict[str, dict[str, float]]:
+        defaults = {
+            "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_write": 0.125, "cache_read": 0.01},
+            "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_write": 2.5, "cache_read": 0.1},
+        }
+        if self.anthropic_model_pricing_json:
+            try:
+                overrides = json.loads(self.anthropic_model_pricing_json)
+                if isinstance(overrides, dict):
+                    defaults.update({str(k): {str(kk): float(vv) for kk, vv in val.items()} for k, val in overrides.items() if isinstance(val, dict)})
+            except (ValueError, TypeError):
+                pass
+        return defaults
 
 
 @lru_cache(maxsize=1)

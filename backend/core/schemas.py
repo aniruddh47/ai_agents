@@ -48,12 +48,15 @@ class ProviderRequest(BaseModel):
     tools: list[dict[str, Any]] | None = None
     tool_choice: dict[str, Any] | str | None = None
     timeout: float = Field(default=60.0, gt=0)
+    max_tokens: int = Field(default=2048, ge=1, le=16384)
 
 
 class TokenUsage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 class ProviderResponse(BaseModel):

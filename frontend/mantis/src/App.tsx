@@ -9,7 +9,7 @@ import {
   Bot, ChevronDown, ChevronRight, Ellipsis, FileCode2, FileText, Files, Folder,
   FilePlus2, FolderOpen, FolderPlus, GitBranch, MessageSquare, PanelRight, Play, RefreshCw,
   PanelBottom, PanelLeft, Save, Search, Send, Settings, ShieldCheck, SquareTerminal, X, Columns2, Rows2, Pin, RotateCcw, CircleAlert,
-  UserCircle, Github,
+  UserCircle, Github, Puzzle, Activity, Coins, Wrench,
 } from "lucide-react";
 import { api, checkModelHealth, getCachedSessionToken, websocketProtocols } from "./services/api";
 import { ACTIVE_WORKSPACE_STORAGE_KEY, useMantisStore, type OpenTab } from "./stores/useMantisStore";
@@ -17,13 +17,17 @@ import { UnifiedAssistantPanel } from "./components/UnifiedAssistantPanel";
 import { TerminalTabsPanel } from "./components/TerminalTabsPanel";
 import { SourceControlPanel } from "./components/SourceControlPanel";
 import { ProductivityPanel } from "./components/ProductivityPanel";
+import { ExtensionsPanel } from "./components/ExtensionsPanel";
+import { AgentInsightsPanel } from "./components/AgentInsightsPanel";
+import { UsageDashboardPanel } from "./components/UsageDashboardPanel";
+import { DeveloperToolsPanel } from "./components/DeveloperToolsPanel";
 import type { EditorProblem, GitStatus, SearchResult, View, WorkspaceFile } from "./types/models";
 import { fileLanguage } from "./utils/fileLanguage";
 import { rankFuzzy } from "./utils/fuzzy";
 import { findKeybinding, type Keybinding } from "./utils/keybindings";
 import { registerMantisMonacoTheme } from "./theme/monaco";
 import { getActiveEditor, setActiveEditor } from "./utils/editorManager";
-import { LspClient, diagnosticsToMarkers } from "./services/lsp";
+import { LspClient, diagnosticsToMarkers, toFileUri } from "./services/lsp";
 import { AGENT_NAME, APP_NAME } from "./brand";
 
 loader.config({
@@ -31,6 +35,8 @@ loader.config({
     vs: import.meta.env.DEV ? "/node_modules/monaco-editor/min/vs" : "./monaco/vs",
   },
 });
+
+const inlineCompletionCache = new Map<string, { text: string; expiresAt: number }>();
 
 window.MonacoEnvironment = {
   getWorker(_: unknown, label: string) {
@@ -89,7 +95,7 @@ function HeaderMenu({ label, items }: { label: string; items: Array<{ label: str
 
 function ActivityBar({ view, setView, onRun, onStop, canRun = false, isRunning = false, onMore = () => window.dispatchEvent(new Event("mantis:open-command-palette")), onSettings = () => setView("settings") }: { view: View; setView: (view: View) => void; onRun?: () => void; onStop?: () => void; canRun?: boolean; isRunning?: boolean; onMore?: () => void; onSettings?: () => void; assistantOpen?: boolean; setAssistantOpen?: (open: boolean) => void }) {
   const button = (label: string, icon: ReactNode, active: boolean, action: () => void, disabled = false) => <button className={`activity-button ${active ? "active" : ""}`} onClick={action} title={disabled ? `${label} — unavailable` : label} disabled={disabled}>{icon}</button>;
-  return <aside className="activity-bar"><MantisMark compact /><div className="activity-group">{button("Explorer", <Files size={16} />, view === "explorer", () => setView("explorer"))}{button("Search", <Search size={16} />, view === "search", () => setView("search"))}{button("Source Control and GitHub", <Github size={16} />, view === "source-control" || view === "github", () => setView("source-control"))}{button(isRunning ? "Stop running code" : "Run active Python or JavaScript file", isRunning ? <SquareTerminal size={16} /> : <Play size={16} />, false, () => isRunning ? onStop?.() : onRun?.(), isRunning ? !onStop : !canRun || !onRun)}{button("Problems", <CircleAlert size={16} />, view === "problems", () => setView("problems"))}{button("More views", <Ellipsis size={16} />, false, onMore)}</div><div className="activity-bottom">{button("Settings", <Settings size={16} />, view === "settings", onSettings)}{button("Account", <UserCircle size={16} />, false, () => undefined, true)}</div></aside>;
+  return <aside className="activity-bar"><MantisMark compact /><div className="activity-group">{button("Explorer", <Files size={16} />, view === "explorer", () => setView("explorer"))}{button("Search", <Search size={16} />, view === "search", () => setView("search"))}{button("Source Control and GitHub", <Github size={16} />, view === "source-control" || view === "github", () => setView("source-control"))}{button("Extensions", <Puzzle size={16} />, view === "extensions", () => setView("extensions"))}{button("Developer Tools", <Wrench size={16} />, view === "developer-tools", () => setView("developer-tools"))}{button("Agent insights", <Activity size={16} />, view === "agent-insights", () => setView("agent-insights"))}{button("AI Usage", <Coins size={16} />, view === "ai-usage", () => setView("ai-usage"))}{button(isRunning ? "Stop running code" : "Run active Python or JavaScript file", isRunning ? <SquareTerminal size={16} /> : <Play size={16} />, false, () => isRunning ? onStop?.() : onRun?.(), isRunning ? !onStop : !canRun || !onRun)}{button("Problems", <CircleAlert size={16} />, view === "problems", () => setView("problems"))}{button("More views", <Ellipsis size={16} />, false, onMore)}</div><div className="activity-bottom">{button("Settings", <Settings size={16} />, view === "settings", onSettings)}{button("Account", <UserCircle size={16} />, false, () => undefined, true)}</div></aside>;
 }
 
 function FileIcon({ path }: { path: string }) {
@@ -238,20 +244,67 @@ function ProblemsPanel({ onOpen }: { onOpen: (path: string) => void }) {
 function ManagedEditor({ tab, options, onChange, onSelection }: { tab: OpenTab; options: Record<string, unknown>; onChange: (value: string) => void; onSelection: (value: string) => void }) {
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const selectionRef = useRef<{ dispose: () => void } | null>(null);
+  const completionRef = useRef<{ dispose: () => void } | null>(null);
+  const workspaceId = useMantisStore((state) => state.workspaceId);
   useEffect(() => () => {
     selectionRef.current?.dispose();
     selectionRef.current = null;
+    completionRef.current?.dispose();
+    completionRef.current = null;
     if (getActiveEditor() === editorRef.current) setActiveEditor(null);
     editorRef.current = null;
   }, []);
-  const mount: OnMount = (editor) => {
+  const mount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
     setActiveEditor(editor);
     selectionRef.current?.dispose();
+    completionRef.current?.dispose();
+    completionRef.current = null;
+    if (workspaceId && tab.kind === "text") {
+      completionRef.current = monaco.languages.registerInlineCompletionsProvider(tab.language, {
+        provideInlineCompletions: async (model, position, _context, token) => {
+          if (token.isCancellationRequested) return { items: [] };
+          const prefix = model.getValueInRange({ startLineNumber: 1, startColumn: 1, endLineNumber: position.lineNumber, endColumn: position.column });
+          const lastLine = model.getLineCount();
+          const suffix = model.getValueInRange({ startLineNumber: position.lineNumber, startColumn: position.column, endLineNumber: lastLine, endColumn: model.getLineMaxColumn(lastLine) });
+          if (prefix.trim().length < 2 || prefix.length > 12_000) return { items: [] };
+          await new Promise((resolve) => window.setTimeout(resolve, 400));
+          if (token.isCancellationRequested) return { items: [] };
+          const cacheKey = `${workspaceId}\n${tab.path}\n${prefix}\n${suffix}`;
+          const cached = inlineCompletionCache.get(cacheKey);
+          if (cached && cached.expiresAt > Date.now()) return { items: cached.text ? [{ insertText: cached.text, range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column) }] : [] };
+          const controller = new AbortController();
+          const cancellation = token.onCancellationRequested(() => controller.abort());
+          try {
+            const result = await api.inlineCompletion({ workspace_id: workspaceId, path: tab.path, prefix, suffix, language: tab.language }, controller.signal);
+            if (token.isCancellationRequested || !result.text) return { items: [] };
+            inlineCompletionCache.set(cacheKey, { text: result.text, expiresAt: Date.now() + 30_000 });
+            while (inlineCompletionCache.size > 100) inlineCompletionCache.delete(inlineCompletionCache.keys().next().value!);
+            return { items: [{ insertText: result.text, range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column) }] };
+          } catch { return { items: [] }; }
+          finally { cancellation.dispose(); }
+        },
+        freeInlineCompletions: () => undefined,
+      });
+    }
     selectionRef.current = editor.onDidChangeCursorSelection((event) => {
       const model = editor.getModel();
       onSelection(model ? model.getValueInRange(event.selection) : "");
     });
+    const navigationActions = [
+      { id: "mantis.goToDefinition", label: "Go to Definition", method: "textDocument/definition", key: monaco.KeyMod.Alt | monaco.KeyCode.F12 },
+      { id: "mantis.goToDeclaration", label: "Go to Declaration", method: "textDocument/declaration", key: monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12 },
+      { id: "mantis.goToImplementation", label: "Go to Implementation", method: "textDocument/implementation", key: monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F12 },
+      { id: "mantis.findReferences", label: "Find References", method: "textDocument/references", key: monaco.KeyMod.Shift | monaco.KeyCode.F12 },
+    ];
+    for (const action of navigationActions) editor.addAction({ id: action.id, label: action.label, keybindings: [action.key], run: (activeEditor) => {
+      const position = activeEditor.getPosition();
+      if (position) window.dispatchEvent(new CustomEvent("mantis:lsp-request", { detail: { path: tab.path, method: action.method, position: { line: position.lineNumber - 1, character: position.column - 1 } } }));
+    } });
+    editor.addAction({ id: "mantis.workspaceSymbolSearch", label: "Workspace Symbol Search", keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyT], run: () => {
+      const query = window.prompt("Search workspace symbols");
+      if (query?.trim()) window.dispatchEvent(new CustomEvent("mantis:lsp-request", { detail: { path: tab.path, method: "workspace/symbol", query: query.trim() } }));
+    } });
   };
   return <Editor key={tab.path} height="100%" theme="mantis-white" beforeMount={registerMantisMonacoTheme} path={tab.path} language={tab.language} value={tab.content} onChange={(value) => onChange(value ?? "")} onMount={mount} options={options} />;
 }
@@ -260,6 +313,7 @@ function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop =
   const { tabs, activePath, secondaryActivePath, splitDirection, updateTab, setSelection, setSecondaryActivePath, setSplitDirection, editorFontSize, editorFontFamily, tabSize, insertSpaces, minimap, wordWrap, renderWhitespace, bracketPairColorization, indentGuides, stickyScroll } = useMantisStore();
   const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number } | null>(null);
   const [lspStatus, setLspStatus] = useState("");
+  const [navigationResults, setNavigationResults] = useState<Array<{ path: string; line: number; name?: string }>>([]);
   const lspRef = useRef<LspClient | null>(null);
   const dragPath = useRef<string | null>(null);
   const active = tabs.find((tab) => tab.path === activePath);
@@ -277,6 +331,44 @@ function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop =
     if (tab.kind === "binary") return <div className="file-preview binary-preview"><FileText size={30} /><strong>{tab.path}</strong><p>{tab.previewMessage ?? "This binary file cannot be rendered in the editor."}</p></div>;
     return <ManagedEditor tab={tab} onChange={(value) => updateTab(tab.path, value)} onSelection={setSelection} options={{ ...editorOptions, scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8, useShadows: false, verticalHasArrows: false, horizontalHasArrows: false } }} />;
   };
+  useEffect(() => {
+    const navigate = async (event: Event) => {
+      const detail = (event as CustomEvent<{ path: string; method: string; position?: { line: number; character: number }; query?: string }>).detail;
+      const client = lspRef.current;
+      if (!client || detail.path !== activePath || !workspacePath) { setLspStatus("Open a supported source file and wait for its language server before navigating."); return; }
+      try {
+        const params = detail.method === "workspace/symbol" ? { query: detail.query ?? "" } : { textDocument: { uri: toFileUri(workspacePath, detail.path) }, position: detail.position, context: { includeDeclaration: true } };
+        const result = await client.request(detail.method, params);
+        const locations = Array.isArray(result) ? result : result ? [result] : [];
+        const navTargets = locations.flatMap((value) => {
+          const item = value as { name?: string; uri?: string; targetUri?: string; range?: { start?: { line?: number; character?: number } }; targetSelectionRange?: { start?: { line?: number; character?: number } }; location?: { uri?: string; range?: { start?: { line?: number; character?: number } } } };
+          const targetUri = item.uri ?? item.targetUri ?? item.location?.uri;
+          if (!targetUri) return [];
+          const targetPath = decodeURIComponent(new URL(targetUri).pathname).replace(/^\/?[A-Za-z]:/, (drive) => drive.replace(/^\//, "")).replace(/\\/g, "/");
+          const workspaceRoot = workspacePath.replace(/\\/g, "/").replace(/\/$/, "");
+          const relativePath = targetPath.startsWith(`${workspaceRoot}/`) ? targetPath.slice(workspaceRoot.length + 1) : "";
+          const targetRange = item.targetSelectionRange ?? item.range ?? item.location?.range;
+          return relativePath ? [{ path: relativePath, line: (targetRange?.start?.line ?? 0) + 1, name: item.name }] : [];
+        });
+        setNavigationResults(navTargets);
+        const location = locations[0] as { uri?: string; targetUri?: string; range?: { start?: { line?: number; character?: number } }; targetSelectionRange?: { start?: { line?: number; character?: number } }; location?: { uri?: string; range?: { start?: { line?: number; character?: number } } } } | undefined;
+        const uri = location?.uri ?? location?.targetUri ?? location?.location?.uri;
+        if (uri && detail.method !== "textDocument/references" && detail.method !== "workspace/symbol") {
+          const url = new URL(uri);
+          let path = decodeURIComponent(url.pathname);
+          if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+          path = path.replace(/\\/g, "/");
+          const root = workspacePath.replace(/\\/g, "/").replace(/\/$/, "");
+          const relative = path.startsWith(`${root}/`) ? path.slice(root.length + 1) : "";
+          const range = location?.targetSelectionRange ?? location?.range ?? location?.location?.range;
+          if (relative) window.dispatchEvent(new CustomEvent("mantis:open-file", { detail: { path: relative, line: (range?.start?.line ?? 0) + 1, column: (range?.start?.character ?? 0) + 1 } }));
+        }
+        if (!locations.length) setLspStatus("No matching language-server result.");
+      } catch (error) { setLspStatus(error instanceof Error ? error.message : "Code navigation failed."); }
+    };
+    window.addEventListener("mantis:lsp-request", navigate);
+    return () => window.removeEventListener("mantis:lsp-request", navigate);
+  }, [activePath, workspacePath]);
   useEffect(() => {
     lspRef.current?.close();
     lspRef.current = null;
@@ -299,7 +391,7 @@ function EditorArea({ onSave, onSaveAll = async () => undefined, onRun, onStop =
     const subscription = editor.onDidChangeModelContent(() => client.update(editor.getValue()));
     return () => { subscription.dispose(); client.close(); if (lspRef.current === client) lspRef.current = null; };
   }, [activePath, activeLanguage, workspaceId, workspacePath, setProblemsForFile]);
-  return <section className="editor-area" onClick={() => setContextMenu(null)}><div className="tabs-bar">{tabs.map((tab) => <div key={tab.path} className={`editor-tab ${tab.path === activePath ? "active" : ""} ${tab.pinned ? "pinned" : ""}`} draggable={!tab.pinned} onDragStart={() => { dragPath.current = tab.path; }} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (dragPath.current) useMantisStore.getState().reorderTabs(dragPath.current, tab.path); dragPath.current = null; }} onContextMenu={(event) => { event.preventDefault(); setContextMenu({ path: tab.path, x: event.clientX, y: event.clientY }); }}><button title={tab.path} onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); onCloseTab(tab.path); } }} onClick={() => useMantisStore.getState().focusTab(tab.path)}>{tab.pinned && <Pin size={10} />}{tabLabel(tab.path)}{tab.dirty ? <span className="dirty-dot" /> : null}</button><button className="tab-close" onClick={() => onCloseTab(tab.path)} aria-label={`Close ${tab.path}`}><X size={13} /></button></div>)}<div className="tabs-spacer" /><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "vertical" ? null : "vertical"); }} title="Split editor vertically"><Columns2 size={14} /></button><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "horizontal" ? null : "horizontal"); }} title="Split editor horizontally"><Rows2 size={14} /></button><button className="run-button" onClick={() => void (isRunning ? onStop() : onRun())} disabled={!active || ![".py", ".js", ".mjs", ".cjs"].some((suffix) => active.path.toLowerCase().endsWith(suffix))} title="Run Python or JavaScript files only"><Play size={15} />{isRunning ? "Stop" : "Run"}</button><button className="save-button" onClick={() => void onSave()} disabled={!active?.dirty || active.kind === "image" || active.kind === "binary"} title="Save file"><Save size={15} /></button><button className="editor-tool" onClick={() => void onSaveAll()} title="Save all (Ctrl+K S)"><Save size={14} /></button></div><div className={`editor-groups ${splitDirection ? `split-${splitDirection}` : ""}`}><div className="editor-group">{renderPane(activePath)}</div>{splitDirection && <div className="editor-group secondary-editor">{renderPane(secondaryActivePath)}</div>}</div>{lspStatus && <div className="lsp-status" role="status">{lspStatus}</div>}{contextMenu && <div className="tab-context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onClick={(event) => event.stopPropagation()}><button onClick={() => { useMantisStore.getState().togglePinned(contextMenu.path); setContextMenu(null); }}>{tabs.find((tab) => tab.path === contextMenu.path)?.pinned ? "Unpin tab" : "Pin tab"}</button><button onClick={() => { useMantisStore.getState().closeOthers(contextMenu.path); setContextMenu(null); }}>Close others</button><button onClick={() => { useMantisStore.getState().closeToRight(contextMenu.path); setContextMenu(null); }}>Close to the right</button><button onClick={() => { useMantisStore.getState().closeAll(); setContextMenu(null); }}>Close all</button></div>}</section>;
+  return <section className="editor-area" onClick={() => setContextMenu(null)}><div className="tabs-bar">{tabs.map((tab) => <div key={tab.path} className={`editor-tab ${tab.path === activePath ? "active" : ""} ${tab.pinned ? "pinned" : ""}`} draggable={!tab.pinned} onDragStart={() => { dragPath.current = tab.path; }} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (dragPath.current) useMantisStore.getState().reorderTabs(dragPath.current, tab.path); dragPath.current = null; }} onContextMenu={(event) => { event.preventDefault(); setContextMenu({ path: tab.path, x: event.clientX, y: event.clientY }); }}><button title={tab.path} onMouseDown={(event) => { if (event.button === 1) { event.preventDefault(); onCloseTab(tab.path); } }} onClick={() => useMantisStore.getState().focusTab(tab.path)}>{tab.pinned && <Pin size={10} />}{tabLabel(tab.path)}{tab.dirty ? <span className="dirty-dot" /> : null}</button><button className="tab-close" onClick={() => onCloseTab(tab.path)} aria-label={`Close ${tab.path}`}><X size={13} /></button></div>)}<div className="tabs-spacer" /><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "vertical" ? null : "vertical"); }} title="Split editor vertically"><Columns2 size={14} /></button><button className="editor-tool" onClick={() => { setSecondaryActivePath(activePath); setSplitDirection(splitDirection === "horizontal" ? null : "horizontal"); }} title="Split editor horizontally"><Rows2 size={14} /></button><button className="run-button" onClick={() => void (isRunning ? onStop() : onRun())} disabled={!active || ![".py", ".js", ".mjs", ".cjs"].some((suffix) => active.path.toLowerCase().endsWith(suffix))} title="Run Python or JavaScript files only"><Play size={15} />{isRunning ? "Stop" : "Run"}</button><button className="save-button" onClick={() => void onSave()} disabled={!active?.dirty || active.kind === "image" || active.kind === "binary"} title="Save file"><Save size={15} /></button><button className="editor-tool" onClick={() => void onSaveAll()} title="Save all (Ctrl+K S)"><Save size={14} /></button></div><div className={`editor-groups ${splitDirection ? `split-${splitDirection}` : ""}`}><div className="editor-group">{renderPane(activePath)}</div>{splitDirection && <div className="editor-group secondary-editor">{renderPane(secondaryActivePath)}</div>}</div>{navigationResults.length > 0 && <section className="navigation-results"><div><strong>Code Navigation</strong><button onClick={() => setNavigationResults([])} aria-label="Close navigation results"><X size={13} /></button></div>{navigationResults.map((item, index) => <button key={`${item.path}:${item.line}:${index}`} onClick={() => window.dispatchEvent(new CustomEvent("mantis:open-file", { detail: { path: item.path, line: item.line } }))}>{item.name ? `${item.name} · ` : ""}{item.path}:{item.line}</button>)}</section>}{lspStatus && <div className="lsp-status" role="status">{lspStatus}</div>}{contextMenu && <div className="tab-context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onClick={(event) => event.stopPropagation()}><button onClick={() => { useMantisStore.getState().togglePinned(contextMenu.path); setContextMenu(null); }}>{tabs.find((tab) => tab.path === contextMenu.path)?.pinned ? "Unpin tab" : "Pin tab"}</button><button onClick={() => { useMantisStore.getState().closeOthers(contextMenu.path); setContextMenu(null); }}>Close others</button><button onClick={() => { useMantisStore.getState().closeToRight(contextMenu.path); setContextMenu(null); }}>Close to the right</button><button onClick={() => { useMantisStore.getState().closeAll(); setContextMenu(null); }}>Close all</button></div>}</section>;
 }
 
 function Welcome({ onOpenWorkspace, recentWorkspaces }: { onOpenWorkspace: () => void; recentWorkspaces: string[] }) {
@@ -372,6 +464,7 @@ function App() {
   const openWorkspace = async (requestedPath?: string) => { let path = requestedPath; if (!path && window.mantis) path = await window.mantis.selectWorkspace() ?? undefined; if (!path && !window.mantis) { try { const roots = await api.workspaceRoots(); const hint = roots.policy_configured && roots.roots.length ? `\nConfigured roots:\n${roots.roots.join("\n")}` : ""; path = window.prompt(`Enter the absolute path of a local project folder.${hint}`, recentWorkspaces[0] ?? "") ?? undefined; } catch { path = window.prompt("Enter the absolute path of a local project folder.", recentWorkspaces[0] ?? "") ?? undefined; } } if (!path?.trim()) { setError("Select or enter a project folder to continue."); return; } try { setError(""); const workspace = await api.openWorkspace(path.trim(), showExcluded, true); setWorkspace(workspace.workspace_id, workspace.name, workspace.files); rememberWorkspace(path.trim()); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not open workspace"); } };
   const createFile = async (defaultPath = "main.py") => { if (!workspaceId) { setError("Open a workspace before creating a file."); return; } const path = window.prompt("New file path", defaultPath); if (!path?.trim()) return; try { setError(""); const file = await api.createFile(workspaceId, path.trim()); setFiles(await api.listFiles(workspaceId, showExcluded)); openTab({ path: file.path, content: file.content, language: file.language, dirty: false, kind: "text" }); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create file"); } };
   const openFile = async (path: string) => { if (!workspaceId) return; try { const preview = await api.previewFile(workspaceId, path); openTab({ path: preview.path, content: preview.content ?? "", language: preview.language || fileLanguage(preview.path), dirty: false, kind: preview.kind, previewUrl: preview.kind === "image" ? preview.content ?? undefined : undefined, previewMessage: preview.message ?? undefined }); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not read file"); } };
+  useEffect(() => { const open = (event: Event) => { const detail = (event as CustomEvent<{ path?: string; line?: number; column?: number }>).detail; if (!detail?.path) return; void openFile(detail.path).then(() => { if (detail.line) window.setTimeout(() => { const editor = getActiveEditor(); editor?.revealPositionInCenter({ lineNumber: detail.line!, column: detail.column ?? 1 }); editor?.setPosition({ lineNumber: detail.line!, column: detail.column ?? 1 }); }, 0); }); }; window.addEventListener("mantis:open-file", open); return () => window.removeEventListener("mantis:open-file", open); }, [openFile]);
   const saveFile = async () => { const active = tabs.find((tab) => tab.path === activePath); if (!workspaceId || !active || active.kind === "image" || active.kind === "binary") return; try { await api.saveFile(workspaceId, active.path, active.content); useMantisStore.setState((state) => ({ tabs: state.tabs.map((tab) => tab.path === active.path ? { ...tab, dirty: false } : tab) })); setFiles(await api.listFiles(workspaceId, showExcluded)); useMantisStore.getState().refreshGit(); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not save file"); } };
   useEffect(() => { const onKeyDown = (event: KeyboardEvent) => { if (event.ctrlKey && event.key.toLowerCase() === "s") { event.preventDefault(); void saveFile(); } }; window.addEventListener("keydown", onKeyDown); return () => window.removeEventListener("keydown", onKeyDown); }, [activePath, tabs, workspaceId]);
   const saveCurrentFile = async () => { if (formatOnSave) await getActiveEditor()?.getAction("editor.action.formatDocument")?.run(); await saveFile(); };
@@ -452,7 +545,7 @@ function PhaseOneApp() {
   useEffect(() => { if (!workspaceId) return; const backend = import.meta.env.VITE_BACKEND_URL ?? (window.location.protocol === "file:" ? "http://127.0.0.1:8001" : window.location.origin); const socket = new WebSocket(backend.replace(/^http/, "ws") + `/api/v1/development/workspaces/${workspaceId}/watch`, getCachedSessionToken() ?? undefined); socket.onmessage = (event) => { try { const message = JSON.parse(event.data) as { type: string; paths?: string[] }; if (message.type !== "changes" || !message.paths) return; for (const path of message.paths) { const tab = useMantisStore.getState().tabs.find((item) => item.path === path); if (tab?.dirty) setError(`File changed on disk: ${path}. Reload it after saving or discarding local changes.`); else void useMantisStore.getState().refreshTab(path); } void api.listFiles(workspaceId, showExcluded).then(setFiles).catch(() => undefined); } catch { setError("Workspace watcher returned an invalid message."); } }; return () => socket.close(); }, [workspaceId, showExcluded]);
   const rememberWorkspace = (path: string) => { setRecentWorkspaces((current) => { const next = [path, ...current.filter((item) => item !== path)].slice(0, 8); localStorage.setItem("mantis-recent-workspaces", JSON.stringify(next)); return next; }); };
   const rememberWorkspaceFolder = (path: string, name: string) => { const next = workspaceFolders.some((folder) => sameWorkspacePath(folder.path, path)) ? workspaceFolders : [...workspaceFolders, { path, name }]; setWorkspaceFolders(next); localStorage.setItem(WORKSPACE_FOLDERS_STORAGE_KEY, JSON.stringify(next)); };
-  const openWorkspace = async (requestedPath?: string) => { let path = requestedPath; if (!path && window.mantis) path = await window.mantis.selectWorkspace() ?? undefined; if (!path && !window.mantis) path = window.prompt("Enter the absolute path of a local project folder.", recentWorkspaces[0] ?? "") ?? undefined; if (!path?.trim()) { setError("Select or enter a project folder to continue."); return; } const normalizedPath = path.trim().replace(/^(['""])(.*)\1$/, "$2").trim(); if (!normalizedPath) { setError("Enter a valid absolute folder path."); return; } const trustKey = `mantis-trust:${normalizedPath}`; if (localStorage.getItem(trustKey) !== "trusted" && !window.confirm(`Trust this workspace for local file operations?\n\n${normalizedPath}`)) { setError("Workspace was not trusted."); return; } localStorage.setItem(trustKey, "trusted"); try { const workspace = await api.openWorkspace(normalizedPath, showExcluded, true); setWorkspace(workspace.workspace_id, workspace.name, workspace.files, workspace.workspace_path); rememberWorkspace(workspace.workspace_path); rememberWorkspaceFolder(workspace.workspace_path, workspace.name); setError(""); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not open workspace"); } };
+  const openWorkspace = async (requestedPath?: string) => { let path = requestedPath; if (!path && window.mantis) path = await window.mantis.selectWorkspace() ?? undefined; if (!path && !window.mantis) path = window.prompt("Enter the absolute path of a local project folder.", recentWorkspaces[0] ?? "") ?? undefined; if (!path?.trim()) { setError("Select or enter a project folder to continue."); return; } const normalizedPath = path.trim().replace(/^(['""])(.*)\1$/, "$2").trim(); if (!normalizedPath) { setError("Enter a valid absolute folder path."); return; } const trustKey = `mantis-trust:${normalizedPath}`; if (localStorage.getItem(trustKey) !== "trusted" && !window.confirm(`Mantis needs permission to read and edit files in this folder. Click OK to trust and open it:\n\n${normalizedPath}`)) { setError("Workspace was not trusted."); return; } localStorage.setItem(trustKey, "trusted"); try { const workspace = await api.openWorkspace(normalizedPath, showExcluded, true); setWorkspace(workspace.workspace_id, workspace.name, workspace.files, workspace.workspace_path); rememberWorkspace(workspace.workspace_path); rememberWorkspaceFolder(workspace.workspace_path, workspace.name); setError(""); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not open workspace"); } };
   useEffect(() => {
     if (connection !== "online" || workspaceRestoreComplete || restoreStartedRef.current) return;
     if (workspaceId) { setWorkspaceRestoreComplete(true); return; }
@@ -563,7 +656,7 @@ function PhaseSixShell() {
     window.addEventListener("drop", drop);
     return () => { window.removeEventListener("dragover", prevent); window.removeEventListener("drop", drop); };
   }, [setWorkspace, showExcluded]);
-  return <><PhaseOneApp /><ModelHealthPill />{view === "productivity" && <div className="productivity-overlay"><ProductivityPanel /></div>}</>;
+  return <><PhaseOneApp /><ModelHealthPill />{view === "productivity" && <div className="productivity-overlay"><ProductivityPanel /></div>}{view === "developer-tools" && <div className="developer-tools-overlay"><DeveloperToolsPanel /></div>}{view === "extensions" && <div className="extensions-overlay"><ExtensionsPanel /></div>}{view === "agent-insights" && <div className="agent-insights-overlay"><AgentInsightsPanel /></div>}{view === "ai-usage" && <div className="agent-insights-overlay"><UsageDashboardPanel /></div>}</>;
 }
 
 export default PhaseSixShell;

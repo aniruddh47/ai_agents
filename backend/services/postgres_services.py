@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from backend.agents.development.schemas import MemoryProposal, MemoryProposalRequest, SearchResult
 from backend.core.security import redact_secrets
-from backend.services.code_index_service import CodeIndexError, CodeIndexService, _content_hash, _language, _workspace_key
+from backend.services.code_index_service import CodeIndexError, CodeIndexService, _content_hash, _context_terms, _language, _workspace_key
 from backend.services.memory_service import MemoryError
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
@@ -194,11 +195,20 @@ class PostgresCodeIndexService(CodeIndexService):
     def remove_path(self, workspace_id: str, path: str) -> None:
         self.refresh(workspace_id)
 
-    def search(self, workspace_id: str, query: str, *, limit: int = 100) -> list[SearchResult]:
+    def search(self, workspace_id: str, query: str, *, limit: int = 100, path_prefix: str = "", suffix: str = "") -> list[SearchResult]:
         key, _ = _workspace_key(self.workspace_service.root_for(workspace_id).resolve()), self.workspace_service.root_for(workspace_id)
+        escape_like = lambda value: value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        prefix = escape_like(path_prefix.replace("\\", "/").strip("/")) + "/%" if path_prefix.strip("/\\") else "%"
+        extension = "%" + escape_like(suffix if suffix.startswith(".") else ("." + suffix if suffix else ""))
+        terms = [item.casefold() for item in re.findall(r"[A-Za-z0-9_]+", query)]
         with self.database.connection() as connection:
-            rows = connection.execute("SELECT path, line_start, line_end, content FROM code_index_chunks WHERE workspace_key=%s AND content ILIKE %s LIMIT %s", (key, f"%{query}%", limit)).fetchall()
-        return [SearchResult(path=row["path"], line=row["line_start"], preview=row["content"].splitlines()[0][:500] if row["content"] else "") for row in rows]
+            rows = connection.execute("SELECT path, line_start, line_end, content FROM code_index_chunks WHERE workspace_key=%s AND content ILIKE %s AND path ILIKE %s ESCAPE '!' AND path ILIKE %s ESCAPE '!' LIMIT %s", (key, f"%{query}%", prefix, extension, max(1, min(limit, 5_000)))).fetchall()
+        results = []
+        for row in rows:
+            lines = row["content"].splitlines()
+            offset = next((index for index, line in enumerate(lines) if any(term in line.casefold() for term in terms)), 0)
+            results.append(SearchResult(path=row["path"], line=row["line_start"] + offset, preview=lines[offset][:500] if lines else ""))
+        return results
 
     def symbols(self, workspace_id: str, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
         key = _workspace_key(self.workspace_service.root_for(workspace_id).resolve())
@@ -208,9 +218,17 @@ class PostgresCodeIndexService(CodeIndexService):
 
     def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
         key = _workspace_key(self.workspace_service.root_for(workspace_id).resolve())
+        selected: dict[tuple[str, int], dict[str, Any]] = {}
         with self.database.connection() as connection:
-            rows = connection.execute("SELECT path,line_start,line_end,content FROM code_index_chunks WHERE workspace_key=%s AND content ILIKE %s LIMIT %s", (key, f"%{query}%", limit)).fetchall()
-        return [{"path": row["path"], "line_start": row["line_start"], "line_end": row["line_end"], "content": redact_secrets(row["content"])} for row in rows]
+            for term in [query.strip(), *_context_terms(query)]:
+                if not term:
+                    continue
+                rows = connection.execute("SELECT path,line_start,line_end,content FROM code_index_chunks WHERE workspace_key=%s AND content ILIKE %s ORDER BY path,line_start LIMIT %s", (key, f"%{term}%", max(limit * 2, 8))).fetchall()
+                for row in rows:
+                    selected.setdefault((row["path"], row["line_start"]), {"path": row["path"], "line_start": row["line_start"], "line_end": row["line_end"], "content": redact_secrets(row["content"])})
+                if len(selected) >= limit:
+                    break
+        return list(selected.values())[:limit]
 
     @staticmethod
     def _delete(connection: Any, key: str, path: str) -> None:

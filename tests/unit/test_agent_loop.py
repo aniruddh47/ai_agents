@@ -8,7 +8,7 @@ from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
-from backend.services.agent_loop import AgentLoop, MAX_STEPS
+from backend.services.agent_loop import AgentLoop, MAX_STEPS, _bounded_agent_messages
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.edit_service import EditService
@@ -22,6 +22,62 @@ def tool_call(call_id: str, name: str, arguments: dict[str, object]) -> dict[str
         "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)},
     }
+
+
+def test_bounded_agent_messages_keeps_tool_results_within_the_request_budget():
+    messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "task and context " + "x" * 9_000},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call("read-1", "read_file", {"path": "app.py"})]},
+        {"role": "tool", "tool_call_id": "read-1", "content": "source " + "y" * 8_000},
+    ]
+
+    bounded = _bounded_agent_messages(messages)
+
+    assert len(bounded[1]["content"]) == 2_500
+    assert bounded[2]["tool_calls"][0]["id"] == bounded[3]["tool_call_id"]
+    assert len(json.dumps(bounded[2:], ensure_ascii=False)) < 2_600
+
+
+@pytest.mark.asyncio
+async def test_active_file_task_resolves_target_from_attached_file_context(tmp_path):
+    gateway, provider = gateway_for([{"tool_calls": [tool_call("finish-target", "finish", {"summary": "Reviewed the active file."})]}])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+
+    await loop.run(
+        task_id="active-file-target", workspace_id=workspace_id,
+        task="Refactor the selected code in the active file.",
+        context="FILE: .mantis/launch.json\n{\\\"configurations\\\": []}",
+        progress=[], is_cancelled=lambda: False,
+    )
+
+    prompt = provider.calls[0].messages[1]["content"]
+    assert "Target resolution: The active or selected target is `.mantis/launch.json`" in prompt
+    assert "do not ask the user which file they mean" in prompt
+
+
+@pytest.mark.asyncio
+async def test_active_file_task_does_not_pause_to_ask_which_file(tmp_path):
+    gateway, provider = gateway_for([
+        {"tool_calls": [tool_call("ask-target", "ask_user", {"question": "Which file would you like me to refactor?"})]},
+        {"tool_calls": [tool_call("finish-target", "finish", {"summary": "Refactored the active file."})]},
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+
+    result = await loop.run(
+        task_id="active-file-no-clarification", workspace_id=workspace_id,
+        task="Refactor the selected code in the active file.",
+        context="FILE: .mantis/launch.json\n{\"configurations\": []}",
+        progress=[], is_cancelled=lambda: False,
+    )
+
+    assert result.pending_question is None
+    assert len(provider.calls) == 2
+    assert "Continue with that file" in provider.calls[1].messages[-1]["content"]
 
 
 def gateway_for(scripted_responses: list[dict[str, object]]) -> tuple[ModelGateway, MockProvider]:
@@ -387,3 +443,44 @@ async def test_repeated_tool_calls_receive_change_approach_guidance(tmp_path):
     result = await loop.run(task_id="repeat", workspace_id=workspace_id, task="Explore", context="", progress=[], is_cancelled=lambda: False)
     assert result.change_set is None
     assert any("change approach" in item.get("content", "") for call in provider.calls for item in call.messages)
+
+
+def test_agent_rejects_proposal_when_file_changes_after_it_was_read(tmp_path):
+    original = "def answer():\n    return 1\n"
+    source = tmp_path / "main.py"
+    source.write_text(original, encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    gateway, _ = gateway_for([])
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+    staged: dict[str, dict[str, str]] = {}
+    result = loop._edit(workspace_id, staged, "main.py", {"old_str": "return 1", "new_str": "return 2"}, [])
+    assert result["ok"] is True
+
+    source.write_text("def answer():\n    return 99\n", encoding="utf-8")
+    change_set = loop._build_change_set(
+        "stale-test", workspace_id, "Update answer", "Updated answer", staged,
+        "mock", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        1, 0.0, [],
+    )
+    assert change_set is not None
+    assert change_set.changes[0].validation_status == "invalid"
+    assert "original_hash does not match" in change_set.changes[0].validation_errors[0]
+
+
+@pytest.mark.asyncio
+async def test_agent_result_reports_files_read_during_project_analysis(tmp_path):
+    (tmp_path / "main.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+    gateway, _ = gateway_for([
+        {"tool_calls": [tool_call("read-1", "read_file", {"path": "main.py"})]},
+        {"tool_calls": [tool_call("finish-1", "finish", {"summary": "Inspected the answer function."})]},
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+
+    result = await loop.run(
+        task_id="inspection-report", workspace_id=workspace_id, task="Explain answer", context="",
+        progress=[], is_cancelled=lambda: False,
+    )
+    assert result.inspected_files == ["main.py"]

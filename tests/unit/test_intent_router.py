@@ -31,6 +31,7 @@ async def test_router_identifies_question_and_edit_without_model_call():
     router = IntentRouter(ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=get_model_catalog()))
     assert (await router.classify("What does main.py do?")).intent == "question"
     assert (await router.classify("Add validation to main.py")).intent == "small_edit"
+    assert (await router.classify("Draft tests for the active file")).intent == "small_edit"
     assert (await router.classify("Build a todo CLI app")).intent == "multi_step_task"
     assert (await router.classify("make some changes in main.py")).intent == "ambiguous"
     assert (await router.classify("bhai main.py me kuch badal do")).intent == "ambiguous"

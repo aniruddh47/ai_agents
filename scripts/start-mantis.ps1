@@ -48,8 +48,8 @@ function Get-EnvStamp {
 }
 
 function Start-MantisProcesses {
-    $script:backend = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList @("-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") -RedirectStandardOutput $backendLog -RedirectStandardError $backendErrorLog -PassThru
-    $script:vite = Start-Process -FilePath $node -WorkingDirectory $frontend -ArgumentList @("node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "$FrontendPort") -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendErrorLog -PassThru
+    $script:backend = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList @("-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") -RedirectStandardOutput $backendLog -RedirectStandardError $backendErrorLog -PassThru -WindowStyle Hidden
+    $script:vite = Start-Process -FilePath $node -WorkingDirectory $frontend -ArgumentList @("node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", "$FrontendPort") -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendErrorLog -PassThru -WindowStyle Hidden
     $script:envStamp = Get-EnvStamp
     Write-RuntimeFile
 }

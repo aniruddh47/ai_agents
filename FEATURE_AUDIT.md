@@ -2,6 +2,27 @@
 
 Initial audit for the current `aniruddh` branch. This checklist is updated as functionality is implemented and verified.
 
+## Advanced coding feature coverage
+
+The request for 12 coding features was compared against the existing index, context service, approval-based agent, verification service, and extension catalog. Feature entry points are now integrated into the unified assistant. The table distinguishes those workflows from capabilities that still need dedicated analysis logic or stronger validation.
+
+| Requested feature | Current status | Evidence and remaining work |
+|---|---|---|
+| Inline autocomplete | Implemented; provider validation pending | Monaco ghost text calls the configured model through a workspace-validated backend route; 400 ms debounce, cancellation, a bounded 30-second cache, context retrieval, secret redaction, accept/dismiss via Monaco. Automated route/security tests pass; live provider interaction has not been exercised. |
+| Next edit suggestions | Partial | `/next-edit` reads staged and working-tree Git diffs, then uses the existing proposal and approval workflow to suggest related edits. Unsaved buffers without a Git diff and proactive background detection are not covered. |
+| AI refactoring | Partial | `/refactor` uses selection/file context and existing approval diffs. Behavior-preservation is model-guided rather than proven by generated regression tests. |
+| Code review mode | Partial | Read-only review API returns severity, confidence, evidence, why it matters, and suggested fixes; locations are validated against retrieved workspace files and line ranges. Each finding has a request-fix action that enters the approval workflow. Automatic review of every changed file still requires explicit context. |
+| Debug mode | Partial | Read-only structured root-cause analysis validates affected source locations and labels fixes unverified; the UI offers a request-fix action that uses approved diffs and project verification. Terminal output can be pasted or supplied to the API; automatic terminal capture and a repeated rerun panel remain absent. |
+| Test mode | Partial | Test Explorer detects and runs configured test tasks with visible output and summarizes pass/fail/skip counts reported by common runners; `/test` requests framework-aware tests through proposal diffs and approved verification. Per-test result parsing and dedicated no-overwrite conflict handling remain absent. |
+| Code documentation | Partial | `/docs` generates a workspace-aware proposal through the existing diff review. README setup instructions and generated-doc preview do not have a dedicated workflow. |
+| Architecture understanding | Partial | Cached project summaries, repository maps, symbol/chunk indexing, and context retrieval power `/architecture`; a read-only architecture inventory endpoint exposes files, symbols, and project configuration. No explicit relationship graph or flow browser is provided. |
+| Semantic code search | Partial | Workspace SQLite/FTS symbol and chunk retrieval supports natural-language term fallback, line references, and `/search --folder … --ext …` filters. Embeddings are not configured. |
+| Codebase Q&A | Partial | Existing assistant uses bounded indexed context; shared prompts require workspace-relative file/line citations, mark inference, and state when evidence is insufficient. Answer-quality evaluation across request flows remains pending. |
+| Duplicate code detection | Partial | `/duplicates` detects exact normalized five-line blocks, reports file/line locations, and automatically asks the agent for an extraction proposal shown as approval-reviewed diffs. Fuzzy similarity scoring remains absent. |
+| Impact analysis | Partial | `/impact` reports indexed definitions, confirmed text references, likely tests, inferred importers, and one further heuristic import hop. A language-aware dependency graph and API consumer analysis remain absent. |
+
+These statuses describe this branch after the feature request changes. The older audit below concerns general Mantis capabilities and may reflect an earlier snapshot.
+
 | Feature | Current Status | Root Cause | Required Fix | Test Status |
 |---|---|---|---|---|
 | Electron shell and secure preload | Working | Secure BrowserWindow and narrow preload bridge exist | Keep IPC allowlist and validate inputs | Electron launch verified |

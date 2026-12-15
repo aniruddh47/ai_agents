@@ -44,6 +44,12 @@ def _language(path: str) -> str:
     }.get(Path(path).suffix.lower(), Path(path).suffix.lower().lstrip(".") or "text")
 
 
+def _context_terms(query: str) -> list[str]:
+    stop = {"a", "an", "and", "are", "as", "at", "be", "by", "change", "code", "do", "for", "from", "in", "into", "is", "it", "make", "of", "on", "or", "please", "project", "that", "the", "this", "to", "update", "use", "where", "with"}
+    terms = list(dict.fromkeys(token for token in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", query) if token.casefold() not in stop))
+    return sorted(terms, key=lambda term: ("_" not in term and not any(char.isupper() for char in term), -len(term)))[:8]
+
+
 class CodeIndexError(Exception):
     def __init__(self, message: str, *, code: str = "code_index_error") -> None:
         super().__init__(message)
@@ -225,32 +231,39 @@ class CodeIndexService:
                 self._delete_file(connection, key, row["path"])
             self._update_counts(connection, key, str(root), "ready", None)
 
-    def search(self, workspace_id: str, query: str, *, limit: int = 100) -> list[SearchResult]:
+    def search(self, workspace_id: str, query: str, *, limit: int = 100, path_prefix: str = "", suffix: str = "") -> list[SearchResult]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
         stop_words = {"a", "an", "and", "for", "in", "is", "of", "the", "to", "where"}
         terms = [token for token in re.findall(r"[A-Za-z0-9_]+", query.lower()) if token not in stop_words]
         if not terms:
             return []
+        limit = max(1, min(limit, 5_000))
+        escape_like = lambda value: value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        path_pattern = escape_like(path_prefix.replace("\\", "/").strip("/")) + "/%" if path_prefix.strip("/\\") else "%"
+        suffix_pattern = "%" + escape_like(suffix if suffix.startswith(".") else ("." + suffix if suffix else ""))
+        filters = "path LIKE ? ESCAPE '!' AND path LIKE ? ESCAPE '!'"
+        filter_values = (path_pattern, suffix_pattern)
         match = " AND ".join(f'"{term.replace(chr(34), "")}"' for term in terms)
         with self._lock, self._connect() as connection:
             try:
                 rows = connection.execute(
-                    "SELECT path, content FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? LIMIT ?",
-                    (match, key, limit),
+                    "SELECT path, content, line_start, bm25(code_index_fts) AS rank FROM code_index_fts "
+                    f"WHERE code_index_fts MATCH ? AND workspace_key = ? AND {filters} ORDER BY rank LIMIT ?",
+                    (match, key, *filter_values, limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = connection.execute(
-                    "SELECT path, content FROM code_index_chunks WHERE workspace_key = ? AND content LIKE ? LIMIT ?",
-                    (key, f"%{terms[0]}%", limit),
+                    f"SELECT path, content, line_start, 0 AS rank FROM code_index_chunks WHERE workspace_key = ? AND {filters} AND content LIKE ? LIMIT ?",
+                    (key, *filter_values, f"%{terms[0]}%", limit),
                 ).fetchall()
         results: list[SearchResult] = []
         for row in rows:
             lines = row["content"].splitlines()
-            line = next((index for index, value in enumerate(lines, 1)
-                         if any(term.lower() in value.lower() for term in terms)), 1)
-            results.append(SearchResult(path=row["path"], line=line,
-                                        preview=lines[line - 1][:500] if lines else ""))
+            offset = next((index for index, value in enumerate(lines)
+                           if any(term.lower() in value.lower() for term in terms)), 0)
+            results.append(SearchResult(path=row["path"], line=row["line_start"] + offset,
+                                        preview=lines[offset][:500] if lines else ""))
         return results
 
     def symbols(self, workspace_id: str, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
@@ -268,20 +281,28 @@ class CodeIndexService:
     def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
         results = self.search(workspace_id, query, limit=limit)
         if not results:
+            discovered: dict[tuple[str, int], SearchResult] = {}
+            for term in _context_terms(query):
+                for result in self.search(workspace_id, term, limit=max(8, limit * 2)):
+                    discovered.setdefault((result.path, result.line), result)
+                if len(discovered) >= limit:
+                    break
+            results = list(discovered.values())[:limit]
+        if not results:
             return []
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
-        paths = {(item.path, item.line) for item in results}
         with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                "SELECT path, line_start, line_end, content FROM code_index_chunks "
-                "WHERE workspace_key = ? ORDER BY path, line_start", (key,)
-            ).fetchall()
-        selected = []
-        for row in rows:
-            if not paths or any(path == row["path"] and row["line_start"] <= line <= row["line_end"] for path, line in paths):
-                selected.append({"path": row["path"], "line_start": row["line_start"],
-                                 "line_end": row["line_end"], "content": redact_secrets(row["content"])})
+            selected = []
+            for result in results:
+                row = connection.execute(
+                    "SELECT path, line_start, line_end, content FROM code_index_chunks "
+                    "WHERE workspace_key = ? AND path = ? AND line_start <= ? AND line_end >= ? "
+                    "ORDER BY line_start LIMIT 1", (key, result.path, result.line, result.line)
+                ).fetchone()
+                if row:
+                    selected.append({"path": row["path"], "line_start": row["line_start"],
+                                     "line_end": row["line_end"], "content": redact_secrets(row["content"])})
                 if len(selected) >= limit:
                     break
         return selected

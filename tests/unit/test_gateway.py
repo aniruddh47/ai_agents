@@ -101,6 +101,18 @@ async def test_gateway_falls_back_to_second_approved_model(settings, catalog):
 
 
 @pytest.mark.asyncio
+async def test_gateway_does_not_repeat_or_fallback_oversized_requests(settings, catalog):
+    provider = FailingThenMockProvider(99, ProviderError("request exceeds input tokens per minute", code="request_too_large"))
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "large prompt"}], profile="coding")
+
+    assert error.value.code == "request_too_large"
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_gateway_standardizes_invalid_credentials(settings, catalog):
     provider = FailingThenMockProvider(99, ProviderError("bad key", code="missing_api_key"))
     gateway = ModelGateway(provider, settings=settings, catalog=catalog)

@@ -3,6 +3,7 @@
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from contextlib import asynccontextmanager
 from pathlib import Path
 import secrets
 import hmac
@@ -10,6 +11,8 @@ import hmac
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
 from backend.api.github import legacy_oauth_router, router as github_router
+from backend.api.extensions import router as extensions_router
+from backend.api.usage import router as usage_router
 from backend.integrations.github import GitHubIntegration
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
 from backend.core.config import PROJECT_ROOT, Settings, get_settings
@@ -24,6 +27,10 @@ from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
 from backend.services.execution_service import ExecutionService
 from backend.services.task_service import TaskService
+from backend.services.test_explorer_service import TestExplorerService
+from backend.services.live_preview_service import LivePreviewService
+from backend.services.developer_tools_service import ApiPlaygroundService, DatabaseConsoleService
+from backend.services.debugger_service import DebuggerService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
 from backend.services.agent_service import AgentService
@@ -34,6 +41,11 @@ from backend.services.lsp_service import LspService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.diagnostics_service import DiagnosticsService
+from backend.services.extension_service import ExtensionService
+from backend.services.project_memory_service import ProjectMemoryService
+from backend.services.web_research_service import WebResearchService
+from backend.services.agent_insights_service import AgentInsightsService
+from backend.services.usage_service import UsageService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 
 
@@ -53,7 +65,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, extensions_db_path: str | Path | None = None, project_memory_db_path: str | Path | None = None, agent_insights_db_path: str | Path | None = None, usage_db_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     updates: dict[str, object] = {}
@@ -64,6 +76,8 @@ def create_app(
     if updates:
         runtime_settings = runtime_settings.model_copy(update=updates)
     runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
+    usage_service = UsageService(usage_db_path, pricing=runtime_settings.model_pricing(), daily_limit=runtime_settings.anthropic_daily_limit_usd, monthly_limit=runtime_settings.anthropic_monthly_limit_usd, warning_percent=runtime_settings.anthropic_warning_percent)
+    runtime_gateway.usage_service = usage_service
     configured_roots = None
     if runtime_settings.mantis_workspace_roots:
         configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
@@ -78,7 +92,12 @@ def create_app(
         code_index = CodeIndexService(workspace_service, code_index_db_path)
         memory_service = MemoryService(workspace_service, memory_db_path)
     development_agent = DevelopmentAgent(runtime_gateway)
-    app = FastAPI(title="AI Agent", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        yield
+        await application.state.live_preview.stop_all()
+
+    app = FastAPI(title="AI Agent", version="0.1.0", lifespan=lifespan)
     session_token = secrets.token_urlsafe(32)
     allowed_origins = frozenset(
         item.strip()
@@ -92,21 +111,31 @@ def create_app(
         allow_origins=sorted(allowed_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Development-Token"],
+        allow_headers=["Content-Type", "X-Development-Token", "X-Mantis-Profile"],
     )
     app.add_middleware(LocalSessionMiddleware, session_token=session_token, allowed_origins=allowed_origins)
     app.state.settings = runtime_settings
     app.state.github = GitHubIntegration(settings=runtime_settings)
     app.state.gateway = runtime_gateway
+    app.state.usage_service = usage_service
     app.state.registry = build_registry(runtime_gateway, development_agent)
     app.state.workspace_service = workspace_service
     app.state.code_runner = CodeRunner(workspace_service)
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
+    app.state.test_explorer = TestExplorerService(workspace_service)
+    app.state.live_preview = LivePreviewService(workspace_service)
+    app.state.api_playground = ApiPlaygroundService(workspace_service)
+    app.state.database_console = DatabaseConsoleService(workspace_service)
+    app.state.debugger_service = DebuggerService(workspace_service)
     app.state.checkpoint_service = CheckpointService(workspace_service)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
-    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service)
+    app.state.extensions = ExtensionService(extensions_db_path)
+    app.state.project_memory = ProjectMemoryService(project_memory_db_path)
+    app.state.agent_insights = AgentInsightsService(agent_insights_db_path)
+    app.state.web_research = WebResearchService(search_api_key=runtime_settings.brave_search_api_key)
+    app.state.agent_service = AgentService(runtime_gateway, workspace_service, app.state.edit_service, app.state.git_service, app.state.extensions, app.state.web_research, app.state.agent_insights)
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
     app.state.code_index_service = code_index
@@ -120,6 +149,8 @@ def create_app(
     app.state.intent_router = IntentRouter(runtime_gateway)
     app.include_router(development_router)
     app.include_router(github_router)
+    app.include_router(extensions_router)
+    app.include_router(usage_router)
     app.include_router(legacy_oauth_router)
 
     @app.get("/health", response_model=HealthResponse)

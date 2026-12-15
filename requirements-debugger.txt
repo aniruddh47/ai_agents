@@ -1,0 +1,2 @@
+# Optional Python Debug Adapter Protocol implementation
+debugpy>=1.8,<2

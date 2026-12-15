@@ -37,6 +37,7 @@ export class LspClient {
   private socket: WebSocket | null = null;
   private version = 1;
   private requestId = 1;
+  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: number }>();
 
   constructor(
     private readonly workspaceId: string,
@@ -59,8 +60,18 @@ export class LspClient {
     };
     this.socket.onmessage = (event) => {
       try {
-        const message = JSON.parse(event.data) as { type?: string; message?: string; method?: string; params?: { uri?: string; diagnostics?: LspDiagnostic[] } };
+        const message = JSON.parse(event.data) as { id?: number; result?: unknown; error?: { message?: string }; type?: string; message?: string; method?: string; params?: { uri?: string; diagnostics?: LspDiagnostic[] } };
         if (message.type === "lsp_status" || message.type === "lsp_error") { this.onStatus(message.message ?? "Language server unavailable."); return; }
+        if (typeof message.id === "number") {
+          const pending = this.pending.get(message.id);
+          if (pending) {
+            window.clearTimeout(pending.timer);
+            this.pending.delete(message.id);
+            if (message.error) pending.reject(new Error(message.error.message ?? "Language-server request failed."));
+            else pending.resolve(message.result);
+          }
+          return;
+        }
         if (message.method === "textDocument/publishDiagnostics" && message.params?.diagnostics) this.onDiagnostics(this.path, message.params.diagnostics);
       } catch { this.onStatus("Language server returned an invalid message."); }
     };
@@ -72,11 +83,29 @@ export class LspClient {
     this.send({ jsonrpc: "2.0", method: "textDocument/didChange", params: { textDocument: { uri: toFileUri(this.workspaceRoot, this.path), version: this.version }, contentChanges: [{ text: content }] } });
   }
 
+  request(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Language server is not connected."));
+    const id = this.requestId++;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Language-server request timed out."));
+      }, 8_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
   close(): void {
     if (!this.socket) return;
     this.send({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri: toFileUri(this.workspaceRoot, this.path) } } });
     this.socket.close();
     this.socket = null;
+    for (const pending of this.pending.values()) {
+      window.clearTimeout(pending.timer);
+      pending.reject(new Error("Language server disconnected."));
+    }
+    this.pending.clear();
   }
 
   private send(message: Record<string, unknown>): void {

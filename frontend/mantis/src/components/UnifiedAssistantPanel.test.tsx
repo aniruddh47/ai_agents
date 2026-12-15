@@ -41,4 +41,20 @@ describe("UnifiedAssistantPanel", () => {
     expect(container.textContent).toContain("No conversations found.");
     root.unmount();
   });
+
+  it("focuses the chat composer after choosing a feature action", async () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { callback(0); return 1; });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => { root.render(<UnifiedAssistantPanel />); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[title="More options"]')?.click(); });
+    await act(async () => { [...container.querySelectorAll("button")].find((button) => button.textContent === "Semantic code search")?.click(); });
+    const composer = container.querySelector<HTMLTextAreaElement>(".codex-composer textarea");
+    expect(composer?.value).toBe("/search ");
+    expect(document.activeElement).toBe(composer);
+    root.unmount();
+    container.remove();
+    vi.restoreAllMocks();
+  });
 });

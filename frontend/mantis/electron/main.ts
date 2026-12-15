@@ -136,7 +136,12 @@ ipcMain.handle("window:new", async () => {
 });
 
 ipcMain.handle("app:platform", () => process.platform);
-ipcMain.handle("session:token", () => sessionToken);
+ipcMain.handle("session:token", async () => {
+  // Refresh after an externally restarted backend rather than returning the
+  // token cached during Electron startup.
+  try { sessionToken = await readBackendSessionToken(); } catch { /* Keep the last known token while the backend is restarting. */ }
+  return sessionToken;
+});
 ipcMain.on("window:title", (_event, title: unknown) => {
   if (mainWindow && typeof title === "string") mainWindow.setTitle(title.slice(0, 200));
 });

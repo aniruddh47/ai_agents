@@ -26,7 +26,7 @@ class IntentRouter:
 
     _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)(\s+(bhai|bro|yaar))?[!. ]*$", re.I)
     _question = re.compile(r"^(what|why|how|where|when|which|who|can you|could you|explain|describe|is |are |does )", re.I)
-    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|generate)\b", re.I)
+    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|draft|generate)\b", re.I)
     _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|full feature|end[- ]to[- ]end|implement .*feature)\b", re.I)
 
     def __init__(self, gateway: ModelGateway | None = None):

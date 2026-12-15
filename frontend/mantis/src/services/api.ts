@@ -1,4 +1,4 @@
-import type { AgentTask, ChangeSet, Conversation, DependencyManifest, FileContent, FilePreview, GitCommit, GitStatus, HistoryRecord, ProjectTemplate, SearchResult, TodoItem, WorkspaceFile } from "../types/models";
+import type { AgentMetrics, AgentTask, AgentTaskHistory, ChangeSet, Conversation, DependencyManifest, FileContent, FilePreview, GitCommit, GitStatus, HistoryRecord, ProjectTemplate, SearchResult, TodoItem, WorkspaceFile } from "../types/models";
 
 // Vite proxies relative calls in development. The absolute default is used
 // when Electron loads the production bundle from a file:// origin.
@@ -27,10 +27,9 @@ export type GitHubRelease = { id: number; tag_name: string; name: string; body: 
 const GITHUB_API_ROOT = import.meta.env.VITE_GITHUB_API_BASE_URL ?? `${API_ROOT}/github`;
 
 async function githubRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const session = await getSessionToken();
-  const response = await fetch(`${GITHUB_API_ROOT}${path}`, {
+  const response = await fetchWithSession(`${GITHUB_API_ROOT}${path}`, {
     ...init,
-    headers: { "Content-Type": "application/json", "X-Development-Token": session, ...(init?.headers ?? {}) },
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({ detail: "GitHub request failed" }));
@@ -96,6 +95,9 @@ export type ModelProfileInfo = {
   approved: boolean;
 };
 
+export type UsageTotals = { api_calls: number; cache_hits: number; input_tokens: number; output_tokens: number; cache_creation_tokens: number; cache_read_tokens: number; cost_usd: number; cache_savings_usd: number };
+export type UsageSummary = { today: UsageTotals; month: UsageTotals; all_time: UsageTotals; models: Array<UsageTotals & { model: string }>; budget: { daily_limit: number; monthly_limit: number; warning_percent: number }; daily_warning: boolean; monthly_warning: boolean; daily_limit_reached: boolean; monthly_limit_reached: boolean };
+
 export async function getSessionToken(): Promise<string> {
   if (sessionToken) return sessionToken;
   sessionPromise ??= (window.mantis?.sessionToken?.() ?? Promise.resolve(null))
@@ -111,6 +113,24 @@ export async function getSessionToken(): Promise<string> {
   return sessionPromise;
 }
 
+// The local backend creates a new session token when it starts. If it was
+// restarted while this page was open, recover once instead of leaving every
+// GitHub, workspace, and extension request stuck with the previous token.
+async function fetchWithSession(url: string, init?: RequestInit): Promise<Response> {
+  const send = (token: string) => {
+    const headers = new Headers(init?.headers);
+    headers.set("X-Development-Token", token);
+    return fetch(url, { ...init, headers });
+  };
+  const token = await getSessionToken();
+  const response = await send(token);
+  if (response.status !== 401) return response;
+  if (sessionToken === token) sessionToken = null;
+  sessionPromise = null;
+  const renewedToken = await getSessionToken();
+  return renewedToken === token ? response : send(renewedToken);
+}
+
 export async function websocketProtocols(): Promise<string[]> {
   return [await getSessionToken()];
 }
@@ -120,11 +140,9 @@ export function getCachedSessionToken(): string | null {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = await getSessionToken();
-  const response = await fetch(`${API_ROOT}${path}`, {
-    ...init,
-    headers: { "Content-Type": "application/json", "X-Development-Token": token, ...(init?.headers ?? {}) },
-  });
+  const headers = new Headers({ "Content-Type": "application/json", "X-Mantis-Profile": activeExtensionProfile() });
+  new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+  const response = await fetchWithSession(`${API_ROOT}${path}`, { ...init, headers });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({ detail: "Request failed" }));
     throw new Error(typeof payload.detail === "string" ? payload.detail : payload.detail?.message ?? "Request failed");
@@ -133,9 +151,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTask) => void, signal?: AbortSignal): Promise<void> {
-  const token = await getSessionToken();
-  const response = await fetch(`${API_ROOT}/development/agent/${taskId}/events`, {
-    headers: { Accept: "text/event-stream", "X-Development-Token": token },
+  const response = await fetchWithSession(`${API_ROOT}/development/agent/${taskId}/events`, {
+    headers: { Accept: "text/event-stream", "X-Mantis-Profile": activeExtensionProfile() },
     signal,
   });
   if (!response.ok) throw new Error(`Agent event stream failed (${response.status})`);
@@ -160,8 +177,152 @@ export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTa
   }
 }
 
+export type ChatPayload = {
+  task_id: string; task: string; mode: "ask" | "plan"; workspace_id?: string;
+  current_file?: string; selection?: string; context_refs?: string[]; terminal_output?: string;
+  prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; internet_access?: boolean;
+};
+
+export async function streamChat(
+  payload: ChatPayload,
+  onToken: (content: string) => void,
+  onWarning: (message: string) => void = () => undefined,
+  onStatus: (status: string) => void = () => undefined,
+  signal?: AbortSignal,
+): Promise<{ model_used: string; latency_ms: number; sources: Array<{ title: string; url: string }> }> {
+  const response = await fetchWithSession(`${API_ROOT}/development/chat/stream`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal,
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ detail: "Chat request failed" }));
+    throw new Error(typeof body.detail === "string" ? body.detail : body.detail?.message ?? "Chat request failed");
+  }
+  if (!response.body) throw new Error("Streaming is unavailable in this browser");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let result: { model_used: string; latency_ms: number; sources: Array<{ title: string; url: string }> } | null = null;
+  const consume = (frame: string) => {
+    let event = "message";
+    let data = "";
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data += line.slice(5).trim();
+    }
+    if (!data) return;
+    const value = JSON.parse(data) as Record<string, unknown>;
+    if (event === "token") onToken(String(value.content ?? ""));
+    else if (event === "warning") onWarning(String(value.message ?? "Web search is unavailable"));
+    else if (event === "status") onStatus(String(value.status ?? "Working"));
+    else if (event === "error") throw new Error(String(value.message ?? "Chat request failed"));
+    else if (event === "done") result = value as typeof result;
+  };
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) consume(frame);
+      if (done) break;
+    }
+    if (buffer.trim()) consume(buffer);
+  } finally {
+    reader.releaseLock();
+  }
+  if (!result) throw new Error("The answer stream ended before completion");
+  return result;
+}
+
+export type ExtensionScope = "user" | "workspace";
+export type ExtensionEntry = {
+  id: string; name: string; description: string; publisher: string; version: string;
+  category: string; icon: string; tags: string[]; capabilities: string[]; source: string;
+  configuration: Record<string, unknown>; configuration_values: Record<string, unknown>;
+  permissions?: string[]; dependencies?: string[];
+    installed: boolean; enabled: boolean; installed_version: string | null; scope: ExtensionScope | null; has_update: boolean; inherited?: boolean;
+};
+
+const EXTENSION_PROFILE_KEY = "mantis-extension-profile-v1";
+const EXTENSION_PROFILES_KEY = "mantis-extension-profiles-v1";
+export type ExtensionProfile = { id: string; name: string };
+function freshProfileId(): string { return globalThis.crypto?.randomUUID?.() ?? `profile-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+export function listExtensionProfiles(): ExtensionProfile[] {
+  if (typeof localStorage === "undefined") return [{ id: "local-default", name: "Personal" }];
+  try {
+    const profiles = JSON.parse(localStorage.getItem(EXTENSION_PROFILES_KEY) ?? "[]") as ExtensionProfile[];
+    if (profiles.length) return profiles.filter((profile) => typeof profile.id === "string" && typeof profile.name === "string");
+  } catch { /* Restore with a new local profile if storage was edited or corrupted. */ }
+  const initial = [{ id: freshProfileId(), name: "Personal" }];
+  localStorage.setItem(EXTENSION_PROFILES_KEY, JSON.stringify(initial));
+  localStorage.setItem(EXTENSION_PROFILE_KEY, initial[0].id);
+  return initial;
+}
+export function activeExtensionProfile(): string {
+  const profiles = listExtensionProfiles();
+  if (typeof localStorage === "undefined") return "local-default";
+  const active = localStorage.getItem(EXTENSION_PROFILE_KEY);
+  if (active && profiles.some((profile) => profile.id === active)) return active;
+  localStorage.setItem(EXTENSION_PROFILE_KEY, profiles[0].id);
+  return profiles[0].id;
+}
+export function selectExtensionProfile(id: string): void {
+  if (!listExtensionProfiles().some((profile) => profile.id === id)) throw new Error("Unknown local profile");
+  localStorage.setItem(EXTENSION_PROFILE_KEY, id);
+}
+export function createExtensionProfile(name: string): ExtensionProfile {
+  const normalized = name.trim().slice(0, 40);
+  if (!normalized) throw new Error("A profile name is required");
+  const profiles = listExtensionProfiles();
+  const profile = { id: freshProfileId(), name: normalized };
+  localStorage.setItem(EXTENSION_PROFILES_KEY, JSON.stringify([...profiles, profile]));
+  localStorage.setItem(EXTENSION_PROFILE_KEY, profile.id);
+  return profile;
+}
+
+async function extensionRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers({ "Content-Type": "application/json", "X-Mantis-Profile": activeExtensionProfile() });
+  new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+  const response = await fetchWithSession(`${API_ROOT.replace(/\/v1$/, "")}/v1/extensions${path}`, { ...init, headers });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({ detail: "Extension request failed" }));
+    throw new Error(typeof payload.detail === "string" ? payload.detail : "Extension request failed");
+  }
+  return response.json() as Promise<T>;
+}
+
+function extensionScopeQuery(scope: ExtensionScope, workspacePath?: string): string {
+  const query = new URLSearchParams({ scope });
+  if (scope === "workspace" && workspacePath) query.set("workspace_path", workspacePath);
+  return `?${query.toString()}`;
+}
+
+export const extensionsApi = {
+  catalog: (options: { scope: ExtensionScope; workspacePath?: string; query?: string; category?: string; sort?: string }) => {
+    const params = new URLSearchParams({ scope: options.scope, query: options.query ?? "", category: options.category ?? "all", sort: options.sort ?? "popular" });
+    if (options.scope === "workspace" && options.workspacePath) params.set("workspace_path", options.workspacePath);
+    return extensionRequest<ExtensionEntry[]>(`?${params.toString()}`);
+  },
+  installed: (scope: ExtensionScope, workspacePath?: string) => extensionRequest<ExtensionEntry[]>(`/installed${extensionScopeQuery(scope, workspacePath)}`),
+  agentTools: (workspacePath?: string) => extensionRequest<Array<{ id: string; name: string; capabilities: string[]; description: string }>>(`/agent-tools${workspacePath ? `?workspace_path=${encodeURIComponent(workspacePath)}` : ""}`),
+  logs: (id: string, workspacePath?: string) => extensionRequest<Array<{ status: "success" | "error"; message: string; created_at: string }>>(`/${encodeURIComponent(id)}/logs${workspacePath ? `?workspace_path=${encodeURIComponent(workspacePath)}` : ""}`),
+  install: (id: string, scope: ExtensionScope, workspacePath?: string) => extensionRequest<ExtensionEntry>(`/${encodeURIComponent(id)}/install`, { method: "POST", body: JSON.stringify({ scope, workspace_path: workspacePath }) }),
+  uninstall: (id: string, scope: ExtensionScope, workspacePath?: string) => extensionRequest<{ status: string }>(`/${encodeURIComponent(id)}${extensionScopeQuery(scope, workspacePath)}`, { method: "DELETE" }),
+  setEnabled: (id: string, enabled: boolean, scope: ExtensionScope, workspacePath?: string) => extensionRequest<ExtensionEntry>(`/${encodeURIComponent(id)}/enabled`, { method: "PATCH", body: JSON.stringify({ enabled, scope, workspace_path: workspacePath }) }),
+  update: (id: string, scope: ExtensionScope, workspacePath?: string) => extensionRequest<ExtensionEntry>(`/${encodeURIComponent(id)}/update`, { method: "POST", body: JSON.stringify({ scope, workspace_path: workspacePath }) }),
+  configure: (id: string, configuration: Record<string, unknown>, scope: ExtensionScope, workspacePath?: string) => extensionRequest<ExtensionEntry>(`/${encodeURIComponent(id)}/configuration`, { method: "PUT", body: JSON.stringify({ configuration, scope, workspace_path: workspacePath }) }),
+  run: (id: string, input: Record<string, unknown>, scope: ExtensionScope, workspacePath?: string) => extensionRequest<Record<string, unknown>>(`/${encodeURIComponent(id)}/run`, { method: "POST", body: JSON.stringify({ input, scope, workspace_path: workspacePath }) }),
+};
+
 export const api = {
-  health: () => request<{ status: string; application: string; agent_id: string; model_id: string }>("/development/health"),
+  workspaceAnalysis: (workspaceId: string, feature: "architecture" | "search" | "duplicates" | "impact", query = "", folder = "", extension = "") => request<Record<string, unknown>>(`/development/workspaces/${workspaceId}/analysis/${feature}?query=${encodeURIComponent(query)}&folder=${encodeURIComponent(folder)}&extension=${encodeURIComponent(extension)}`),
+  workspaceAIAnalysis: (workspaceId: string, feature: "review" | "debug", payload: { query?: string; path?: string; selection?: string; context_refs?: string[]; terminal_output?: string }) => request<Record<string, unknown>>(`/development/workspaces/${workspaceId}/analysis/${feature}/ai`, { method: "POST", body: JSON.stringify(payload) }),
+  workspaceTestDraft: (workspaceId: string, payload: { query?: string; path?: string; selection?: string; context_refs?: string[] }) => request<{ framework: string; rationale: string; test_path: string; test_content: string; sources: string[]; draft_only: boolean }>(`/development/workspaces/${workspaceId}/tests/draft`, { method: "POST", body: JSON.stringify(payload) }),
+  inlineCompletion: (payload: { workspace_id: string; path: string; prefix: string; suffix: string; language: string }, signal?: AbortSignal) => request<{ text: string }>("/development/inline-completion", { method: "POST", body: JSON.stringify(payload), signal }),
+  usage: () => request<UsageSummary>("/usage"),
+  updateUsageBudget: (daily_limit: number, monthly_limit: number, warning_percent: number) => request<UsageSummary["budget"]>("/usage/budget", { method: "PUT", body: JSON.stringify({ daily_limit, monthly_limit, warning_percent }) }),
+  streamChat,
+  health: () => request<{ status: string; application: string; agent_id: string; model_id: string; provider: string }>("/development/health"),
   testModel: (prompt = "Reply with exactly READY.") => request<{ status: string; model_used: string; content: string; latency_ms: number }>("/models/test", {
     method: "POST",
     body: JSON.stringify({ profile: "reasoning", prompt }),
@@ -178,6 +339,24 @@ export const api = {
   createTemplate: (workspaceId: string, templateId: string, targetPath: string) => request<{ template_id: string; target_path: string; files: string[] }>(`/development/workspaces/${workspaceId}/templates/create`, { method: "POST", body: JSON.stringify({ template_id: templateId, target_path: targetPath }) }),
   dependencies: (workspaceId: string) => request<DependencyManifest[]>(`/development/workspaces/${workspaceId}/dependencies`),
   todos: (workspaceId: string) => request<TodoItem[]>(`/development/workspaces/${workspaceId}/todos`),
+  tasks: (workspaceId: string) => request<Array<{ label: string; command: string[]; source?: string }>>(`/development/workspaces/${workspaceId}/tasks`),
+  discoverTests: (workspaceId: string) => request<{ framework: string; runner_available: boolean; message: string | null; files: Array<{ path: string; cases: string[] }> }>(`/development/workspaces/${workspaceId}/tests`),
+  runTests: (workspaceId: string, path?: string, testCase?: string) => request<{ status: string; framework: string; path: string | null; case: string | null; exit_code: number | null; duration_ms: number; output: string; truncated: boolean }>(`/development/workspaces/${workspaceId}/tests/run`, { method: "POST", body: JSON.stringify({ path, case: testCase }) }),
+  dependencyGraph: (workspaceId: string) => request<{ nodes: Array<{ id: string; label: string; kind: string }>; edges: Array<{ source: string; target: string }>; cycles: string[][]; truncated: boolean }>(`/development/workspaces/${workspaceId}/dependency-graph`),
+  detectPreview: (workspaceId: string) => request<{ available: boolean; framework: string; command?: string[]; reason: string | null }>(`/development/workspaces/${workspaceId}/preview/server`),
+  previewStatus: (workspaceId: string) => request<{ status: string; framework: string | null; port: number | null; url: string | null; exit_code?: number | null; logs: string[] }>(`/development/workspaces/${workspaceId}/preview/server/status`),
+  startPreview: (workspaceId: string) => request<{ status: string; framework: string | null; port: number | null; url: string | null; logs: string[] }>(`/development/workspaces/${workspaceId}/preview/server`, { method: "POST", body: "{}" }),
+  stopPreview: (workspaceId: string) => request<{ status: string; framework: string | null; port: number | null; url: string | null; logs: string[] }>(`/development/workspaces/${workspaceId}/preview/server/stop`, { method: "POST", body: "{}" }),
+  apiPlaygroundRequest: (workspaceId: string, payload: { method: string; url: string; headers: Record<string, string>; body: string; confirmed: boolean }) => request<{ status: number; reason: string; headers: Record<string, string>; body: string; duration_ms: number; truncated: boolean }>(`/development/workspaces/${workspaceId}/api-playground/request`, { method: "POST", body: JSON.stringify(payload) }),
+  databaseConnections: (workspaceId: string) => request<Array<{ id: string; name: string; host: string; database: string; read_only: boolean; status: string }>>(`/development/workspaces/${workspaceId}/database/connections`),
+  connectDatabase: (workspaceId: string, payload: { name: string; host: string; port: number; database: string; username: string; password: string; read_only: boolean }) => request<{ id: string; name: string; host: string; database: string; read_only: boolean; status: string }>(`/development/workspaces/${workspaceId}/database/connections`, { method: "POST", body: JSON.stringify(payload) }),
+  disconnectDatabase: (workspaceId: string, connectionId: string) => request<{ status: string }>(`/development/workspaces/${workspaceId}/database/connections/${encodeURIComponent(connectionId)}`, { method: "DELETE" }),
+  databaseSchema: (workspaceId: string, connectionId: string) => request<{ columns: string[]; rows: unknown[][]; affected_rows: number; truncated: boolean; duration_ms: number }>(`/development/workspaces/${workspaceId}/database/connections/${encodeURIComponent(connectionId)}/schema`),
+  queryDatabase: (workspaceId: string, connectionId: string, sql: string, confirmed: boolean) => request<{ columns: string[]; rows: unknown[][]; affected_rows: number; truncated: boolean; duration_ms: number }>(`/development/workspaces/${workspaceId}/database/connections/${encodeURIComponent(connectionId)}/query`, { method: "POST", body: JSON.stringify({ sql, confirmed }) }),
+  debuggerStatus: () => request<{ available: boolean; adapter: string; install: string | null }>("/development/debugger/status"),
+  agentInsights: (workspaceId: string) => request<{ metrics: AgentMetrics; tasks: AgentTaskHistory[] }>(`/development/workspaces/${workspaceId}/agent-insights`),
+  projectMemory: (workspaceId: string) => request<{ content: string; updated_at: string; project_profile?: string; project_profile_updated_at?: string }>(`/development/workspaces/${workspaceId}/project-memory`),
+  saveProjectMemory: (workspaceId: string, content: string) => request<{ content: string; updated_at: string }>(`/development/workspaces/${workspaceId}/project-memory`, { method: "PUT", body: JSON.stringify({ content }) }),
   history: (workspaceId: string, path?: string) => request<HistoryRecord[]>(`/development/workspaces/${workspaceId}/history${path ? `?path=${encodeURIComponent(path)}` : ""}`),
   recordHistory: (workspaceId: string, path: string, content: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history`, { method: "POST", body: JSON.stringify({ path, content }) }),
   restoreHistory: (workspaceId: string, versionId: string) => request<HistoryRecord>(`/development/workspaces/${workspaceId}/history/${versionId}/restore`, { method: "POST", body: JSON.stringify({}) }),
@@ -279,7 +458,8 @@ export const api = {
   applyEdit: (taskId: string, paths: string[] = [], unsavedPaths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths, unsaved_paths: unsavedPaths }) }),
   rejectEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
-  startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[]; model_profile?: string }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
+  startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[]; prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; internet_access?: boolean }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
+  continueAgentTask: (workspaceId: string, previousTaskId: string, taskId: string) => request<AgentTask>(`/development/workspaces/${workspaceId}/agent-tasks/${encodeURIComponent(previousTaskId)}/continue`, { method: "POST", body: JSON.stringify({ task_id: taskId }) }),
   getAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}`),
   approveAgentPlan: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/plan/approve`, { method: "POST", body: JSON.stringify({}) }),
   answerAgent: (taskId: string, answer: string) => request<AgentTask>(`/development/agent/${taskId}/answer`, { method: "POST", body: JSON.stringify({ answer }) }),

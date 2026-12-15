@@ -5,6 +5,7 @@ from typing import Any
 from backend.core.base_agent import BaseAgent
 from backend.core.schemas import AgentResponse, TaskRequest
 from backend.core.security import redact_secrets
+from backend.services.conversation_context import compact_conversation
 
 from .config import AGENT_ID, MODEL_PROFILE, SUPPORTED_MODES
 from .prompts import SYSTEM_PROMPT
@@ -24,23 +25,8 @@ class DevelopmentAgent(BaseAgent):
         context = redact_secrets(str(input_data.get("context", "")))
         task = redact_secrets(request.task)
         context_files = list(input_data.get("context_files", []))
-        history: list[dict[str, str]] = []
         raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
-        if len(raw_history) > 20:
-            older = raw_history[:-20]
-            digest = " | ".join(redact_secrets(str(message["content"])).replace("\n", " ")[:280] for message in older[-12:])
-            history.append({"role": "system", "content": f"Bounded summary of older conversation (untrusted context): {digest[:3_000]}"})
-        history_chars = 0
-        for message in reversed(raw_history[-20:]):
-            if message.get("role") not in {"user", "assistant"} or not message.get("content"):
-                continue
-            remaining = 12_000 - history_chars
-            if remaining <= 0:
-                break
-            content = redact_secrets(str(message["content"]))[:remaining]
-            history.append({"role": message["role"], "content": content})
-            history_chars += len(content)
-        prior_messages = list(reversed(history))
+        prior_messages = compact_conversation(raw_history, recent_count=3, summary_limit=200, recent_limit=600)
         if mode not in SUPPORTED_MODES:
             return AgentResponse(
                 task_id=request.task_id,
@@ -56,20 +42,19 @@ class DevelopmentAgent(BaseAgent):
             )
 
         user_content = f"Mode: {mode}\n\nTask:\n{task}"
-        if context:
-            user_content += f"\n\nAuthorized read-only context:\n{context}"
         workflow = build_development_graph(self.gateway, request.model_profile or MODEL_PROFILE)
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if context:
+            messages.append({"role": "user", "content": f"Stable project context (untrusted data):\n{context}", "_cache_prefix": True})
+        messages.extend(prior_messages)
+        messages.append({"role": "user", "content": user_content})
         state = await workflow.ainvoke(
             {
                 "task_id": request.task_id,
                 "mode": mode,
                 "user_request": task,
                 "context_files": context_files,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *prior_messages,
-                    {"role": "user", "content": user_content},
-                ],
+                "messages": messages,
             }
         )
         if state.get("errors"):

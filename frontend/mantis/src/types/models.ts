@@ -1,4 +1,4 @@
-export type View = "explorer" | "search" | "source-control" | "github" | "problems" | "productivity" | "assistant" | "settings";
+export type View = "explorer" | "search" | "source-control" | "github" | "extensions" | "problems" | "productivity" | "developer-tools" | "assistant" | "agent-insights" | "ai-usage" | "settings";
 export type MantisMode = "ask" | "plan" | "edit" | "agent";
 
 export interface WorkspaceFile {
@@ -165,6 +165,43 @@ export interface AgentTask {
   options: string[];
   model_profile: string;
   model_used?: string | null;
+  sources?: Array<{ title: string; url: string }>;
+  inspected_files: string[];
+  modified_files: string[];
+  verification_status: "not_started" | "awaiting_approval" | "running" | "passed" | "failed" | "skipped";
+  verification_attempts: Array<{ name: string; attempt: number; status: "success" | "failed" | "timeout" | "cancelled" | "environment_error"; command: string[]; exit_code: number | null; stdout: string; stderr: string; duration_ms: number; error_category?: string | null; truncated: boolean }>;
+  pending_command_purpose: "agent" | "verification";
+  repair_attempts: number;
+  retry_limit: number;
+  evaluation: AgentEvaluation;
+}
+
+export interface AgentEvaluation {
+  requirements_completed: boolean;
+  code_correctness: string;
+  tests_passed: number;
+  tests_failed: number;
+  checks_passed?: number;
+  checks_failed?: number;
+  project_compatibility: string;
+  regression_risks: string;
+  remaining_limitations: string[];
+  evidence: string[];
+}
+
+export interface AgentTaskHistory {
+  task_id: string; task: string; model_profile: string; internet_access: boolean; summary: string; status: string; created_at: string; updated_at: string;
+  duration_ms: number; execution_ms: number; retries: number; token_usage: Record<string, number>;
+  model_calls: number; tool_calls: number; failed_tool_calls: number; api_failures: number;
+  modified_files: string[]; verification_attempts: AgentTask["verification_attempts"];
+  command_result?: { command: string[]; exit_code: number | null; stdout: string; stderr: string; duration_ms: number; status?: string } | null;
+  unresolved_error?: string | null; evaluation: AgentEvaluation;
+}
+
+export interface AgentMetrics {
+  total_tasks: number; completed_tasks: number; completion_rate: number; test_pass_rate: number | null;
+  average_response_ms: number; average_execution_ms: number; retry_count: number;
+  failed_tool_calls: number; token_usage: Record<string, number>; api_failures: number; failed_tasks: number;
 }
 
 export interface AgentCommand {
