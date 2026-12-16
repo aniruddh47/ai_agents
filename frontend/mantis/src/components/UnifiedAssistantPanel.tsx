@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DiffEditor } from "@monaco-editor/react";
-import { Check, Clock3, Copy, Ellipsis, FilePlus2, Pencil, Plus, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
+import { Check, Clock3, Copy, Ellipsis, FilePlus2, ImagePlus, Pencil, Plus, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
 import { api } from "../services/api";
 import { useMantisStore } from "../stores/useMantisStore";
-import type { AgentTask, ChatMessage, Conversation, MemoryState, ProposedChange } from "../types/models";
+import type { AgentTask, ChatMessage, Conversation, ImageAttachment, MemoryState, ProposedChange } from "../types/models";
 import { AGENT_NAME } from "../brand";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { fileLanguage } from "../utils/fileLanguage";
@@ -38,6 +38,10 @@ function changeStats(change: ProposedChange): { additions: number; deletions: nu
   return { additions: change.additions, deletions: change.deletions };
 }
 
+const ACCEPTED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_ATTACHMENTS = 4;
+
 export function UnifiedAssistantPanel() {
   const { workspaceId, activePath, tabs, selection, files, messages, conversationId, addMessage, clearMessages, setConversation, setMessages, openTab, setFiles, refreshGit } = useMantisStore();
   const [assistantWidth, setAssistantWidth] = useState(() => {
@@ -53,6 +57,8 @@ export function UnifiedAssistantPanel() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [attached, setAttached] = useState<string[]>([]);
+  const [imageAttachments, setImageAttachments] = useState<ImageAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState("");
   const [removedContext, setRemovedContext] = useState<string[]>([]);
   const [profile, setProfile] = useState("general");
   const [modelProfiles, setModelProfiles] = useState<Array<{ name: string; model_id: string; purpose: string; approved: boolean }>>([]);
@@ -64,6 +70,8 @@ export function UnifiedAssistantPanel() {
   const [error, setError] = useState("");
   const [memory, setMemory] = useState<MemoryState | null>(null);
   const reportedTask = useRef<string | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const imageAttachmentsRef = useRef<ImageAttachment[]>([]);
   const active = tabs.find((tab) => tab.path === activePath);
   const running = Boolean(task && ["running", "pending_command"].includes(task.status));
   const busy = running || task?.status === "pending_plan" || task?.status === "awaiting_user";
@@ -265,6 +273,56 @@ export function UnifiedAssistantPanel() {
     setInput(input.replace(/(?:^|\s)@[^\s]*$/, " "));
   };
 
+  const attachImages = (files: FileList | null) => {
+    if (!files?.length) return;
+    const selected = Array.from(files);
+    const available = MAX_IMAGE_ATTACHMENTS - imageAttachments.length;
+    if (available <= 0) {
+      setAttachmentError(`You can attach up to ${MAX_IMAGE_ATTACHMENTS} screenshots.`);
+      return;
+    }
+    const accepted = selected.slice(0, available);
+    const rejected = selected.slice(available);
+    const invalid = accepted.filter((file) => !ACCEPTED_IMAGE_TYPES.includes(file.type));
+    const oversized = accepted.filter((file) => file.size > MAX_IMAGE_SIZE);
+    const valid = accepted.filter((file) => ACCEPTED_IMAGE_TYPES.includes(file.type) && file.size <= MAX_IMAGE_SIZE);
+    if (invalid.length || oversized.length || rejected.length) {
+      setAttachmentError(
+        invalid.length
+          ? "Only PNG, JPEG, and WebP screenshots are supported."
+          : oversized.length
+            ? "Each screenshot must be 5 MB or smaller."
+            : `You can attach up to ${MAX_IMAGE_ATTACHMENTS} screenshots.`,
+      );
+    } else {
+      setAttachmentError("");
+    }
+    setImageAttachments((current) => [
+      ...current,
+      ...valid.map((file) => ({
+        id: crypto.randomUUID(),
+        name: file.name,
+        mimeType: file.type,
+        size: file.size,
+        previewUrl: URL.createObjectURL(file),
+      })),
+    ]);
+  };
+
+  const removeImageAttachment = (id: string) => {
+    setImageAttachments((current) => {
+      const removed = current.find((attachment) => attachment.id === id);
+      if (removed) URL.revokeObjectURL(removed.previewUrl);
+      return current.filter((attachment) => attachment.id !== id);
+    });
+    setAttachmentError("");
+  };
+
+  imageAttachmentsRef.current = imageAttachments;
+  useEffect(() => () => {
+    imageAttachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.previewUrl));
+  }, []);
+
   const approve = async (path?: string) => {
     if (!task) return;
     const paths = path ? [path] : pendingChanges.map((change) => change.path);
@@ -365,7 +423,21 @@ export function UnifiedAssistantPanel() {
           {task.error && <div className="codex-error"><p>{task.error}</p><button onClick={retry}>Retry</button></div>}
         </>}
       </div>
-      <div className="codex-composer"><div className="context-chips">{currentContext.map((item) => <button key={item} onClick={() => setRemovedContext((items) => [...items, item])}>{item.replace(/^@(?:file:)?/, "@")} ×</button>)}</div>{mentionOptions.length > 0 && <div className="mention-popover">{mentionOptions.map((file) => <button key={file.path} onClick={() => attachMention(file.path)}>{file.path}</button>)}</div>}<textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${AGENT_NAME}…`} disabled={busy} rows={1} /><div className="codex-composer-footer"><button onClick={() => setInput((value) => `${value}@`)} title="Attach context"><Plus size={15} /></button><select aria-label="Model profile" value={profile} onChange={(event) => setProfile(event.target.value)}>{(modelProfiles.length ? modelProfiles : [{ name: "general", model_id: "", purpose: "", approved: true }, { name: "coding", model_id: "", purpose: "", approved: true }, { name: "reasoning", model_id: "", purpose: "", approved: true }, { name: "planning", model_id: "", purpose: "", approved: true }]).map((item) => <option key={item.name} value={item.name} disabled={!item.approved} title={item.approved ? item.model_id : `Unavailable: ${item.model_id || "not approved"}`}>{item.name[0].toUpperCase() + item.name.slice(1)}{item.approved ? "" : " (unavailable)"}</option>)}</select><span className="context-usage">{currentContext.length} context item{currentContext.length === 1 ? "" : "s"}</span>{running ? <button onClick={() => void stop()} title="Stop"><Square size={15} /></button> : <button onClick={send} disabled={!input.trim()} title="Send"><Send size={15} /></button>}</div></div>
+      <div className="codex-composer">
+        {imageAttachments.length > 0 && <div className="image-attachments" aria-label="Attached screenshots">{imageAttachments.map((attachment) => <div className="image-attachment" key={attachment.id}><img src={attachment.previewUrl} alt={attachment.name} /><span title={attachment.name}>{attachment.name}</span><button onClick={() => removeImageAttachment(attachment.id)} title={`Remove ${attachment.name}`}><X size={12} /></button></div>)}</div>}
+        {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
+        <div className="context-chips">{currentContext.map((item) => <button key={item} onClick={() => setRemovedContext((items) => [...items, item])}>{item.replace(/^@(?:file:)?/, "@")} ×</button>)}</div>
+        {mentionOptions.length > 0 && <div className="mention-popover">{mentionOptions.map((file) => <button key={file.path} onClick={() => attachMention(file.path)}>{file.path}</button>)}</div>}
+        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${AGENT_NAME}…`} disabled={busy} rows={1} />
+        <div className="codex-composer-footer">
+          <input ref={imageInput} className="image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => { attachImages(event.target.files); event.target.value = ""; }} />
+          <button onClick={() => imageInput.current?.click()} title="Attach screenshots" aria-label="Attach screenshots"><ImagePlus size={15} /></button>
+          <button onClick={() => setInput((value) => `${value}@`)} title="Attach context"><Plus size={15} /></button>
+          <select aria-label="Model profile" value={profile} onChange={(event) => setProfile(event.target.value)}>{(modelProfiles.length ? modelProfiles : [{ name: "general", model_id: "", purpose: "", approved: true }, { name: "coding", model_id: "", purpose: "", approved: true }, { name: "reasoning", model_id: "", purpose: "", approved: true }, { name: "planning", model_id: "", purpose: "", approved: true }]).map((item) => <option key={item.name} value={item.name} disabled={!item.approved} title={item.approved ? item.model_id : `Unavailable: ${item.model_id || "not approved"}`}>{item.name[0].toUpperCase() + item.name.slice(1)}{item.approved ? "" : " (unavailable)"}</option>)}</select>
+          <span className="context-usage">{imageAttachments.length ? `${imageAttachments.length} screenshot${imageAttachments.length === 1 ? "" : "s"} attached locally` : `${currentContext.length} context item${currentContext.length === 1 ? "" : "s"}`}</span>
+          {running ? <button onClick={() => void stop()} title="Stop"><Square size={15} /></button> : <button onClick={send} disabled={!input.trim()} title="Send"><Send size={15} /></button>}
+        </div>
+      </div>
     </aside>
   );
 }

@@ -27,6 +27,8 @@ from backend.services.postgres_database import PostgresDatabase
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
 from backend.services.checkpoint_service import CheckpointFile, Checkpoint, content_hash
 
+MAX_MEMORY_CONTEXT_CHARS = 8_000
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -313,8 +315,15 @@ class PostgresMemoryService:
             response = await gateway.complete(
                 [
                     {"role": "system", "content": prompt},
-                    {"role": "user", "content": f"Current project memory:\n{self.read(workspace_id)[0][:8_000]}"},
-                    {"role": "user", "content": f"Task:\n{task[:20_000]}\n\nAnswer:\n{answer[:20_000]}\n\nContext:\n{context[:20_000]}"},
+                    {"role": "user", "content": f"Current project memory:\n{self.read(workspace_id)[0][:MAX_MEMORY_CONTEXT_CHARS]}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Task:\n{task[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
+                            f"Answer:\n{answer[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
+                            f"Context:\n{context[:MAX_MEMORY_CONTEXT_CHARS]}"
+                        ),
+                    },
                 ],
                 profile=profile,
                 response_format={"type": "json_object"},

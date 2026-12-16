@@ -1,3 +1,4 @@
+from backend.agents.development.config import MAX_CONTEXT_CHARS
 from backend.services.context_service import ContextService
 from backend.services.code_index_service import CodeIndexService
 from backend.services.workspace_service import WorkspaceService
@@ -59,3 +60,16 @@ def test_context_uses_persistent_index_for_workspace_query(tmp_path):
     assert "RELEVANT INDEXED CODE:" in context
     assert "auth.py:1-2" in context
     assert "def validate_token" in context
+
+
+def test_context_has_a_bounded_prompt_budget(tmp_path):
+    (tmp_path / "large.txt").write_text("x" * 50_000, encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+
+    context, _ = ContextService(workspace).build_context(
+        workspace_id,
+        context_refs=["@file:large.txt"],
+    )
+
+    assert len(context) <= MAX_CONTEXT_CHARS

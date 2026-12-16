@@ -20,6 +20,8 @@ from backend.core.security import redact_secrets
 
 from .workspace_service import WorkspaceError, WorkspaceService
 
+MAX_MEMORY_CONTEXT_CHARS = 8_000
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -225,8 +227,15 @@ class MemoryService:
             response = await gateway.complete(
                 [
                     {"role": "system", "content": prompt},
-                    {"role": "user", "content": f"Current project memory:\n{self.read(workspace_id)[0][:8_000]}"},
-                    {"role": "user", "content": f"Task:\n{task[:20_000]}\n\nAnswer:\n{answer[:20_000]}\n\nContext:\n{context[:20_000]}"},
+                    {"role": "user", "content": f"Current project memory:\n{self.read(workspace_id)[0][:MAX_MEMORY_CONTEXT_CHARS]}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Task:\n{task[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
+                            f"Answer:\n{answer[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
+                            f"Context:\n{context[:MAX_MEMORY_CONTEXT_CHARS]}"
+                        ),
+                    },
                 ],
                 profile=profile,
                 response_format={"type": "json_object"},

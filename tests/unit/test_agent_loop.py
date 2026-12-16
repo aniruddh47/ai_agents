@@ -8,7 +8,7 @@ from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
-from backend.services.agent_loop import AgentLoop, MAX_STEPS
+from backend.services.agent_loop import AgentLoop, MAX_PROMPT_CHARS, MAX_STEPS
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.edit_service import EditService
@@ -278,3 +278,32 @@ async def test_repeated_tool_calls_receive_change_approach_guidance(tmp_path):
     result = await loop.run(task_id="repeat", workspace_id=workspace_id, task="Explore", context="", progress=[], is_cancelled=lambda: False)
     assert result.change_set is None
     assert any("change approach" in item.get("content", "") for call in provider.calls for item in call.messages)
+
+
+def test_agent_loop_compacts_old_tool_transcripts():
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "task"},
+    ]
+    for index in range(8):
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [tool_call(f"read-{index}", "read_file", {"path": f"file-{index}.py"})],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"read-{index}",
+                "content": "x" * 5_000,
+            }
+        )
+
+    compacted = AgentLoop._compact_messages(messages)
+    prompt_chars = sum(len(str(message.get("content", ""))) for message in compacted)
+
+    assert prompt_chars <= MAX_PROMPT_CHARS
+    assert any("Earlier agent activity" in message.get("content", "") for message in compacted)
+    assert compacted[-4]["tool_calls"][0]["id"] == "read-6"
+    assert compacted[-1]["tool_call_id"] == "read-7"

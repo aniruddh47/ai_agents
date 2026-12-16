@@ -31,6 +31,11 @@ describe("UnifiedAssistantPanel", () => {
     listConversations.mockResolvedValue([]);
     memory.mockResolvedValue({ content: "# Project Memory\n\n- Use pytest -q", entries: ["Use pytest -q"], proposals: [] });
     useMantisStore.setState({ workspaceId: null, conversationId: null, messages: [], tabs: [], files: [], activePath: null, selection: "" });
+    vi.stubGlobal("URL", {
+      ...URL,
+      createObjectURL: vi.fn(() => "blob:reference-image"),
+      revokeObjectURL: vi.fn(),
+    });
   });
 
   it("renders one composer without mode tabs", async () => {
@@ -51,6 +56,29 @@ describe("UnifiedAssistantPanel", () => {
     await act(async () => { history?.click(); });
     expect(container.querySelector('input[placeholder="Search conversations"]')).toBeTruthy();
     expect(container.textContent).toContain("No conversations found.");
+    root.unmount();
+  });
+
+  it("adds and removes a local screenshot attachment", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    await act(async () => { root.render(<UnifiedAssistantPanel />); });
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]');
+    const file = new File(["screenshot"], "reference.png", { type: "image/png" });
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+
+    await act(async () => {
+      input?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(container.querySelector<HTMLImageElement>(".image-attachment img")?.alt).toBe("reference.png");
+    expect(container.textContent).toContain("1 screenshot attached locally");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.image-attachment button[title="Remove reference.png"]')?.click();
+    });
+
+    expect(container.querySelector(".image-attachment")).toBeNull();
     root.unmount();
   });
 

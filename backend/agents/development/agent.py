@@ -26,15 +26,15 @@ class DevelopmentAgent(BaseAgent):
         context_files = list(input_data.get("context_files", []))
         history: list[dict[str, str]] = []
         raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
-        if len(raw_history) > 20:
-            older = raw_history[:-20]
-            digest = " | ".join(redact_secrets(str(message["content"])).replace("\n", " ")[:280] for message in older[-12:])
+        if len(raw_history) > 12:
+            older = raw_history[:-12]
+            digest = " | ".join(redact_secrets(str(message["content"])).replace("\n", " ")[:200] for message in older[-8:])
             history.append({"role": "system", "content": f"Bounded summary of older conversation (untrusted context): {digest[:3_000]}"})
         history_chars = 0
-        for message in reversed(raw_history[-20:]):
+        for message in reversed(raw_history[-12:]):
             if message.get("role") not in {"user", "assistant"} or not message.get("content"):
                 continue
-            remaining = 12_000 - history_chars
+            remaining = 8_000 - history_chars
             if remaining <= 0:
                 break
             content = redact_secrets(str(message["content"]))[:remaining]

@@ -1,6 +1,14 @@
 export type View = "explorer" | "search" | "source-control" | "problems" | "productivity" | "assistant" | "settings";
 export type MantisMode = "ask" | "plan" | "edit" | "agent";
 
+export interface ImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  previewUrl: string;
+}
+
 export interface WorkspaceFile {
   path: string;
   kind: "file" | "directory";

@@ -276,6 +276,14 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .codex-composer .context-chips { margin: 0 0 4px; }
 .codex-composer .context-chips button { padding: 2px 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); background: var(--white); font-size: 10px; }
 .codex-composer .context-chips button:hover { color: var(--text); background: var(--hover); }
+.image-input { display: none; }
+.image-attachments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
+.image-attachment { position: relative; display: grid; grid-template-columns: 44px minmax(0, 1fr) 20px; align-items: center; gap: 6px; min-width: 0; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--hover); }
+.image-attachment img { width: 44px; height: 36px; object-fit: cover; border-radius: 3px; background: var(--white); }
+.image-attachment > span { min-width: 0; overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.image-attachment > button { display: grid; place-items: center; width: 20px; height: 20px; border-radius: var(--radius); color: var(--text-muted); }
+.image-attachment > button:hover { color: var(--error); background: var(--selected); }
+.attachment-error { margin: 0 0 6px; color: var(--error); font-size: 10px; }
 .codex-composer-footer { display: flex; align-items: center; gap: 5px; min-height: 27px; color: var(--text-faint); font-size: 10px; }
 .codex-composer-footer select { max-width: 100px; padding: 3px; border: 0; color: var(--text-muted); background: var(--white); font-size: 10px; }
 .codex-composer-footer .context-usage { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

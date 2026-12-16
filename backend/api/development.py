@@ -945,7 +945,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
                 "mode": payload.mode,
                 "context": context,
                 "context_files": context_files,
-                "prior_messages": [message.model_dump() for message in payload.prior_messages[-20:]],
+                "prior_messages": [message.model_dump() for message in payload.prior_messages[-12:]],
             },
             context={"application": "Mantis"},
             priority="normal",
