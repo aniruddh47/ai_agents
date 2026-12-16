@@ -21,6 +21,8 @@ ERROR_CATEGORIES = {
     "context_too_long",
     "malformed_tool_call",
     "stream_interrupted",
+    "budget",
+    "configuration_error",
     "unknown",
 }
 

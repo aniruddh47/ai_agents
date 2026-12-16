@@ -20,8 +20,12 @@ class AgentWorkerSupervisor:
         "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA",
         "APPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PYTHONPATH", "VIRTUAL_ENV",
         "LANG", "LC_ALL", "APP_ENV", "MODEL_PROVIDER", "DEFAULT_MODEL_PROFILE",
-        "MODEL_TIMEOUT", "MODEL_MAX_RETRIES", "ALLOW_PAID_MODELS", "MANTIS_WORKSPACE_ROOTS",
-        "MANTIS_ALLOWED_ORIGINS",
+        "MODEL_TIMEOUT", "MODEL_MAX_RETRIES", "MANTIS_AGENT_MAX_TOKENS", "ALLOW_PAID_MODELS", "MANTIS_WORKSPACE_ROOTS",
+        "MANTIS_ALLOWED_ORIGINS", "DEVELOPMENT_AGENT_PROVIDER", "DEVELOPMENT_AGENT_MODEL",
+        "ANTHROPIC_LIVE_CALLS_ENABLED", "ANTHROPIC_MODEL_ROUTING", "ANTHROPIC_OPUS_REQUIRE_APPROVAL",
+        "ANTHROPIC_CROSS_PROVIDER_FALLBACK", "ANTHROPIC_MAX_REQUEST_COST_USD",
+        "ANTHROPIC_MAX_SESSION_COST_USD", "ANTHROPIC_MAX_DAILY_COST_USD", "ANTHROPIC_MAX_TOTAL_COST_USD",
+        "ANTHROPIC_PROMPT_CACHING_ENABLED", "ANTHROPIC_PROMPT_CACHE_MIN_TOKENS",
     }
 
     def __init__(self, run_store: RunStore, *, enabled: bool = True, heartbeat_timeout: float = 15.0, monitor_interval: float = 5.0):
@@ -68,6 +72,11 @@ class AgentWorkerSupervisor:
             for key, value in os.environ.items()
             if key in self._BASE_ENVIRONMENT or key.startswith("MANTIS_WORKER_")
         }
+        # Only a trusted backend worker receives the provider credential, and
+        # only when live Anthropic execution is explicitly enabled. Agent
+        # commands still receive a secret-free environment in AgentCommandService.
+        if environment.get("ANTHROPIC_LIVE_CALLS_ENABLED", "").lower() == "true" and os.environ.get("ANTHROPIC_API_KEY"):
+            environment["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_API_KEY"]
         environment["MANTIS_RUN_DB_PATH"] = str(self.run_store.db_path)
         command = [self._python_executable(), "-m", "backend.worker", run_id]
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

@@ -25,8 +25,8 @@ class AgentCommandService:
         self.workspace_service = workspace_service
 
     def validate(self, workspace_id: str, command: list[str], timeout_seconds: float = 30) -> AgentCommand:
-        if not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds)) or not 1 <= float(timeout_seconds) <= 60:
-            raise AgentCommandError("Command timeout must be between 1 and 60 seconds", code="invalid_command")
+        if not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds)) or not 1 <= float(timeout_seconds) <= 120:
+            raise AgentCommandError("Command timeout must be between 1 and 120 seconds", code="invalid_command")
         if not isinstance(command, list) or not command or len(command) > 20 or any(not isinstance(item, str) or not item or "\x00" in item for item in command):
             raise AgentCommandError("Command must be a non-empty argument array", code="invalid_command")
         normalized = [item.strip() for item in command]

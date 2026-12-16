@@ -26,6 +26,9 @@ from backend.services.edit_service import EditService
 from backend.services.git_service import GitService
 from backend.services.run_store import RunStore
 from backend.services.workspace_service import WorkspaceService
+from backend.services.code_index_service import CodeIndexService
+from backend.services.postgres_database import PostgresDatabase
+from backend.services.postgres_services import PostgresCodeIndexService
 
 
 def _save(store: RunStore, task_store: AgentTaskStore, state: dict) -> None:
@@ -64,7 +67,16 @@ async def run_worker(run_id: str) -> int:
     checkpoint = CheckpointService(workspace)
     edit_service = EditService(gateway, workspace)
     git_service = GitService(workspace, checkpoint)
-    loop = AgentLoop(gateway, workspace, edit_service, git_service=git_service, run_store=store)
+    postgres = PostgresDatabase(settings) if settings.database_backend == "postgresql" else None
+    code_index = PostgresCodeIndexService(workspace, postgres) if postgres else CodeIndexService(
+        workspace,
+        state.get("code_index_db_path") or Path(str(store.db_path) + ".code-index.sqlite3"),
+    )
+    try:
+        code_index.refresh(workspace_id)
+    except Exception:
+        pass
+    loop = AgentLoop(gateway, workspace, edit_service, git_service=git_service, run_store=store, code_index=code_index)
     progress = state.setdefault("progress", ["Worker started"])
     state["status"] = "running"
     _save(store, task_store, state)
@@ -131,7 +143,7 @@ async def run_worker(run_id: str) -> int:
             allow_edits=state.get("intent") != "question",
             initial_checklist=state.get("checklist", []),
             budgets=state.get("budgets"),
-            profile=str(state.get("model_profile", "reasoning")),
+            profile=str(state.get("model_profile", "auto")),
             allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
             allow_fallback=False,
         )

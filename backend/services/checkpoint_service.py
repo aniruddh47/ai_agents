@@ -174,6 +174,35 @@ class CheckpointService:
             else:
                 self.workspace_service.save_file(workspace_id, item.path, item.original_content)
 
+    def inspect(self, checkpoint_id: str) -> dict[str, object]:
+        """Return non-mutating checkpoint state for review/debugging UI."""
+        checkpoint = self._checkpoints.get(checkpoint_id)
+        if checkpoint is None:
+            raise WorkspaceError("Unknown checkpoint", code="unknown_checkpoint")
+        conflicts: list[str] = []
+        for item in checkpoint.files:
+            try:
+                path = self.workspace_service.safe_path(checkpoint.workspace_id, item.path)
+                current = path.read_text(encoding="utf-8") if path.exists() else None
+                if current is None or content_hash(current) != item.applied_hash:
+                    conflicts.append(item.path)
+            except (WorkspaceError, OSError, UnicodeDecodeError):
+                conflicts.append(item.path)
+        return {
+            "checkpoint_id": checkpoint.checkpoint_id,
+            "task_id": checkpoint.task_id,
+            "workspace_id": checkpoint.workspace_id,
+            "files": [item.path for item in checkpoint.files],
+            "restored": checkpoint_id in self._restored,
+            "conflicts": conflicts,
+            "can_undo": checkpoint_id not in self._restored and not conflicts,
+        }
+
+    def history(self, *, task_id: str | None = None) -> list[dict[str, object]]:
+        """Return checkpoint history without changing files or Git state."""
+        checkpoints = [item for item in self._checkpoints.values() if not task_id or item.task_id == task_id]
+        return [self.inspect(item.checkpoint_id) for item in checkpoints]
+
     def undo(self, checkpoint_id: str) -> None:
         if checkpoint_id in self._restored:
             raise WorkspaceError("This AI checkpoint has already been restored", code="checkpoint_already_restored")

@@ -58,8 +58,9 @@ export function UnifiedAssistantPanel() {
   const [input, setInput] = useState("");
   const [attached, setAttached] = useState<string[]>([]);
   const [removedContext, setRemovedContext] = useState<string[]>([]);
-  const [profile, setProfile] = useState("reasoning");
-  const [modelProfiles, setModelProfiles] = useState<Array<{ name: string; model_id: string; purpose: string; approved: boolean }>>([]);
+  const [profile, setProfile] = useState("auto");
+  const [modelProfiles, setModelProfiles] = useState<Array<{ name: string; alias?: string; model_id: string; display_name?: string; purpose: string; approved: boolean }>>([]);
+  const [modelStatus, setModelStatus] = useState("Claude live calls disabled");
   const [task, setTask] = useState<AgentTask | null>(null);
   const [runHistory, setRunHistory] = useState<AgentTask[]>([]);
   const [questionReply, setQuestionReply] = useState("");
@@ -113,9 +114,8 @@ export function UnifiedAssistantPanel() {
     if (typeof api.models !== "function") return;
     void api.models().then((result) => {
       const available = result.profiles ?? [];
-      setModelProfiles(available);
-      const firstApproved = available.find((item) => item.approved);
-      if (firstApproved && !available.some((item) => item.name === profile && item.approved)) setProfile(firstApproved.name);
+      setModelProfiles([{ name: "auto", alias: "auto", model_id: "", display_name: "Auto (Sonnet default)", purpose: "Deterministic task-based routing", approved: true }, ...available]);
+      setModelStatus(result.live_calls_enabled ? `Claude ${result.routing_mode ?? "auto"} routing enabled` : "Claude live calls disabled");
     }).catch(() => undefined);
   }, []);
 
@@ -246,11 +246,11 @@ export function UnifiedAssistantPanel() {
     await addMessage({ id: taskId, role: "user", content: taskText });
     try {
       if (!workspaceId) {
-        const result = await api.chat({ task_id: taskId, task: taskText, mode: "ask", model_profile: profile, current_file: active?.path, selection: selection || undefined, context_refs: currentContext, prior_messages: messages.slice(-20).map((message) => ({ role: message.role, content: message.content })) });
+        const result = await api.chat({ task_id: taskId, task: taskText, mode: "ask", model_profile: profile, workspace_id: workspaceId ?? undefined, conversation_id: useMantisStore.getState().conversationId ?? undefined, current_file: active?.path, current_content: active?.dirty ? active.content : undefined, selection: selection || undefined, context_refs: currentContext, prior_messages: messages.slice(-20).map((message) => ({ role: message.role, content: message.content })) });
         await addMessage({ id: result.task_id, role: "assistant", content: result.answer, model: result.model_used, latencyMs: result.latency_ms, contextFiles: result.context_files, intent: result.metadata?.intent as ChatMessage["intent"] });
         return;
       }
-      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, task: taskText, conversation_id: useMantisStore.getState().conversationId ?? undefined, model_profile: profile, current_file: active?.path, selection: selection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"], intake: { allowed_scope: allowedScope.split(/[,\n]/).map((item) => item.trim()).filter(Boolean), acceptance_criteria: acceptanceCriteria.split(/\n/).map((item) => item.trim()).filter(Boolean) } });
+      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, task: taskText, conversation_id: useMantisStore.getState().conversationId ?? undefined, model_profile: profile, current_file: active?.path, current_content: active?.dirty ? active.content : undefined, selection: selection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"], prior_messages: messages.slice(-20).map((message) => ({ role: message.role, content: message.content })), intake: { allowed_scope: allowedScope.split(/[,\n]/).map((item) => item.trim()).filter(Boolean), acceptance_criteria: acceptanceCriteria.split(/\n/).map((item) => item.trim()).filter(Boolean) } });
       setTask(next);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "Request failed.";
@@ -323,7 +323,11 @@ export function UnifiedAssistantPanel() {
     if (alwaysAllowCommand && task.pending_command) localStorage.setItem(`mantis-command:${workspaceId}`, task.pending_command.command.join(" "));
     setTask(await api.approveAgentCommand(task.task_id));
   };
-  const retry = () => { const last = [...messages].reverse().find((message) => message.role === "user"); if (last) void startTask(last.content); };
+  const retry = () => {
+    if (task?.debug_stage === "diagnosed" && task.task_id) { void api.retryDebug(task.task_id).then(setTask).catch((reason) => setError(reason instanceof Error ? reason.message : "Debug retry could not start")); return; }
+    const last = [...messages].reverse().find((message) => message.role === "user");
+    if (last) void startTask(last.content);
+  };
   const applyCode = (code: string) => { setInput(`Apply this code through the approval flow:\n\n${code}`); };
 
   const renderChange = (change: ProposedChange) => {
@@ -369,6 +373,13 @@ export function UnifiedAssistantPanel() {
         {messages.map((message, index) => <article key={message.id} className={`chat-message ${message.role}`}><div className="message-label">{message.role === "assistant" && (index === 0 || messages[index - 1]?.role !== "assistant") ? AGENT_NAME : message.role === "user" ? "You" : ""}</div><div className="message-content">{message.role === "assistant" ? <MarkdownMessage content={message.content} onApplyCode={applyCode} /> : message.content}</div><div className="message-actions">{message.role === "assistant" && index === messages.length - 1 && <><button onClick={() => void navigator.clipboard?.writeText(message.content)} title="Copy message"><Copy size={13} /></button><button onClick={retry}>Regenerate</button></>}{message.role === "user" && index === messages.length - 1 && <button onClick={() => setInput(message.content)}>Edit and resend</button>}</div></article>)}
         {task && <>
           <details className="assistant-activity" open={running}><summary>{running ? "Working…" : "Activity"}</summary>{task.progress.map((item, index) => <div key={`${item}-${index}`}>{item}</div>)}{task.changes?.changes.map((change) => <button className="activity-file" key={`activity-${change.change_id}`} onClick={() => void openFile(change.path)}>Read {change.path}</button>)}</details>
+          {(task.context_files_used?.length || task.memory_used || task.symbols_found || task.verification_status) && <div className="assistant-context-indicators">
+            {task.context_files_used?.length ? <span>{task.context_files_used.length} relevant files used</span> : null}
+            {task.memory_used ? <span>{task.memory_used} project memories used</span> : null}
+            {task.symbols_found ? <span>{task.symbols_found} symbols located</span> : null}
+            {task.verification_status && task.verification_status !== "not_applicable" ? <span>Verification {task.verification_status}</span> : null}
+          </div>}
+          {task.debug_stage && task.debug_stage !== "idle" && <section className="debugging-indicator"><strong>Debugging: {task.debug_stage.replace(/_/g, " ")}</strong><span>{task.diagnostics?.length ?? 0} diagnostic(s)</span><span>Attempt {task.correction_attempt ?? 0}/{task.correction_budget?.max_total_attempts ?? 8}</span>{task.affected_files?.length ? <span>{task.affected_files.length} affected file(s)</span> : null}{task.verification_command?.length ? <code>{task.verification_command.join(" ")}</code> : null}{task.remaining_failures?.length ? <span className="error-text">{task.remaining_failures[0]}</span> : null}{task.debug_stage === "diagnosed" && <button onClick={retry}>Retry correction</button>}{task.checkpoint_available && task.status === "applied" ? <span>Undo checkpoint available</span> : null}</section>}
           {task.status === "pending_plan" && <section className="codex-plan"><strong>Plan</strong><pre>{task.plan}</pre>{task.checklist.map((item) => <div key={item.item}>[{item.status === "done" ? "x" : " "}] {item.item}</div>)}<div className="change-actions"><button onClick={() => { void api.approveAgentPlan(task.task_id).then(setTask); }}><Check size={13} />Approve</button><button onClick={() => { setInput(`Revise this plan:\n\n${task.plan}`); void stop(); }}>Edit plan</button><button onClick={() => void stop()}><X size={13} />Cancel</button></div></section>}
           {task.status === "awaiting_user" && task.question && <section className="codex-question"><p>{task.question}</p><div className="change-actions">{task.options.map((option) => <button key={option} onClick={() => { void api.answerAgent(task.task_id, option).then(setTask); }}>{option}</button>)}</div><textarea value={questionReply} onChange={(event) => setQuestionReply(event.target.value)} placeholder="Write a reply" /><button onClick={() => { if (questionReply.trim()) void api.answerAgent(task.task_id, questionReply.trim()).then(setTask); }}>Send answer</button></section>}
           {task.pending_command && <section className="codex-command"><strong>Command approval needed</strong><code>{task.pending_command.command.join(" ")}</code><label><input type="checkbox" checked={alwaysAllowCommand} onChange={(event) => setAlwaysAllowCommand(event.target.checked)} />Always allow in this workspace</label><div className="change-actions"><button onClick={() => void approveCommand()}><Check size={13} />Run</button><button onClick={() => { void api.rejectAgentCommand(task.task_id).then(setTask); }}>Skip</button></div></section>}
@@ -381,7 +392,7 @@ export function UnifiedAssistantPanel() {
         <label>Allowed scope<input aria-label="Allowed scope" value={allowedScope} onChange={(event) => setAllowedScope(event.target.value)} placeholder="src/**, tests/**" /></label>
         <label>Acceptance criteria<textarea aria-label="Acceptance criteria" value={acceptanceCriteria} onChange={(event) => setAcceptanceCriteria(event.target.value)} placeholder="One criterion per line" rows={3} /></label>
       </details>
-      <div className="codex-composer"><div className="context-chips">{currentContext.map((item) => <button key={item} onClick={() => setRemovedContext((items) => [...items, item])}>{item.replace(/^@(?:file:)?/, "@")} ×</button>)}</div>{mentionOptions.length > 0 && <div className="mention-popover">{mentionOptions.map((file) => <button key={file.path} onClick={() => attachMention(file.path)}>{file.path}</button>)}</div>}<textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${AGENT_NAME}…`} disabled={busy} rows={1} /><div className="codex-composer-footer"><button onClick={() => setInput((value) => `${value}@`)} title="Attach context"><Plus size={15} /></button><select aria-label="Model profile" value={profile} onChange={(event) => setProfile(event.target.value)}>{(modelProfiles.length ? modelProfiles : [{ name: "general", model_id: "", purpose: "", approved: true }, { name: "coding", model_id: "", purpose: "", approved: true }, { name: "reasoning", model_id: "", purpose: "", approved: true }, { name: "planning", model_id: "", purpose: "", approved: true }]).map((item) => <option key={item.name} value={item.name} disabled={!item.approved} title={item.approved ? item.model_id : `Unavailable: ${item.model_id || "not approved"}`}>{item.name[0].toUpperCase() + item.name.slice(1)}{item.approved ? "" : " (unavailable)"}</option>)}</select><span className="context-usage">{currentContext.length} context item{currentContext.length === 1 ? "" : "s"}</span>{running ? <button onClick={() => void stop()} title="Stop"><Square size={15} /></button> : <button onClick={send} disabled={!input.trim()} title="Send"><Send size={15} /></button>}</div></div>
+      <div className="codex-composer"><div className="context-chips">{currentContext.map((item) => <button key={item} onClick={() => setRemovedContext((items) => [...items, item])}>{item.replace(/^@(?:file:)?/, "@")} ×</button>)}</div>{mentionOptions.length > 0 && <div className="mention-popover">{mentionOptions.map((file) => <button key={file.path} onClick={() => attachMention(file.path)}>{file.path}</button>)}</div>}<textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${AGENT_NAME}…`} disabled={busy} rows={1} /><div className="codex-composer-footer"><button onClick={() => setInput((value) => `${value}@`)} title="Attach context"><Plus size={15} /></button><select aria-label="Model profile" value={profile} onChange={(event) => setProfile(event.target.value)}>{(modelProfiles.length ? modelProfiles : [{ name: "auto", model_id: "", display_name: "Auto (Sonnet default)", purpose: "", approved: true }, { name: "haiku", model_id: "", display_name: "Claude Haiku", purpose: "", approved: true }, { name: "sonnet", model_id: "", display_name: "Claude Sonnet", purpose: "", approved: true }, { name: "opus", model_id: "", display_name: "Claude Opus", purpose: "", approved: true }]).map((item) => <option key={item.name} value={item.alias ?? item.name} disabled={!item.approved} title={item.approved ? item.model_id : `Unavailable: ${item.model_id || "not approved"}`}>{item.display_name ?? item.name[0].toUpperCase() + item.name.slice(1)}{item.approved ? "" : " (unavailable)"}</option>)}</select><span className="model-status" title={modelStatus}>{modelStatus}</span><span className="context-usage">{currentContext.length} context item{currentContext.length === 1 ? "" : "s"}</span>{running ? <button onClick={() => void stop()} title="Stop"><Square size={15} /></button> : <button onClick={send} disabled={!input.trim()} title="Send"><Send size={15} /></button>}</div></div>
     </aside>
   );
 }

@@ -314,6 +314,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .codex-error { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; color: var(--error); font-size: 11px; }
 .codex-error p { margin: 0; overflow-wrap: anywhere; }
 .codex-error button { flex: none; padding: 4px 7px; border: 1px solid var(--error); border-radius: var(--radius); color: var(--error); }
+.debugging-indicator { display: grid; gap: 4px; margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-muted); font-size: 11px; }
+.debugging-indicator code { overflow-wrap: anywhere; color: var(--muted); }
+.debugging-indicator button { justify-self: start; padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); }
 .codex-composer { position: relative; margin: 8px; padding: 7px 8px 5px; border: 1px solid var(--border); border-radius: 10px; background: var(--white); }
 .codex-composer:focus-within { outline: 2px solid var(--text); outline-offset: 2px; }
 .codex-composer > textarea { display: block; width: 100%; min-height: 24px; max-height: 160px; padding: 4px 0; resize: vertical; border: 0; color: var(--text); background: transparent; outline: 0; font-size: 12px; line-height: 1.45; }
@@ -322,6 +325,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .codex-composer .context-chips button:hover { color: var(--text); background: var(--hover); }
 .codex-composer-footer { display: flex; align-items: center; gap: 5px; min-height: 27px; color: var(--text-faint); font-size: 10px; }
 .codex-composer-footer select { max-width: 100px; padding: 3px; border: 0; color: var(--text-muted); background: var(--white); font-size: 10px; }
+.model-status { max-width: 150px; overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .codex-composer-footer .context-usage { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .codex-composer-footer > button:last-child { color: var(--white); background: var(--primary); }
 .codex-composer-footer > button:last-child:hover { color: var(--white); background: var(--text-muted); }
@@ -339,6 +343,49 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .statusbar-spacer { flex: 1; }
 .status-language select { border: 0; color: inherit; background: transparent; font-size: 10px; }
 .status-error { color: var(--error); }
+
+.usage-dashboard { position: relative; height: 100%; }
+.usage-trigger { display: inline-flex; align-items: center; gap: 5px; height: 100%; max-width: 230px; overflow: hidden; padding: 0 5px; color: var(--text-muted); background: transparent; font: inherit; white-space: nowrap; text-overflow: ellipsis; }
+.usage-trigger:hover { color: var(--text); background: var(--hover); }
+.usage-status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); }
+.usage-status-dot.online { background: var(--success); }
+.usage-status-dot.offline { background: var(--error); }
+.usage-panel { position: fixed; z-index: 40; right: 10px; bottom: 30px; width: min(470px, calc(100vw - 20px)); max-height: min(78vh, 680px); overflow: auto; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-popover); color: var(--text); background: var(--white); box-shadow: 0 14px 38px color-mix(in srgb, var(--text) 22%, transparent); font-size: 11px; }
+.usage-panel-header, .usage-panel-header > div, .usage-budget > div, .usage-model-row, .usage-history-row { display: flex; align-items: center; }
+.usage-panel-header { justify-content: space-between; gap: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--border); }
+.usage-panel-header strong, .usage-panel-header small { display: block; }
+.usage-panel-header small, .usage-panel small { color: var(--text-muted); }
+.usage-panel-header button { padding: 4px; color: var(--text-muted); }
+.usage-summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; padding: 10px 0; }
+.usage-summary-grid > div { min-width: 0; padding: 7px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--hover); }
+.usage-summary-grid small, .usage-summary-grid strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-summary-grid strong { margin-top: 3px; font-size: 12px; }
+.usage-good { color: var(--success); } .usage-bad { color: var(--error); }
+.usage-budget, .usage-credit-note { padding: 9px 0; border-top: 1px solid var(--border); }
+.usage-budget > div { justify-content: space-between; gap: 8px; }
+.usage-progress { height: 6px; margin: 7px 0 4px; overflow: hidden; border-radius: 4px; background: var(--hover); }
+.usage-progress span { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
+.usage-credit-note span, .usage-credit-note strong, .usage-credit-note small { display: block; }
+.usage-credit-note strong { margin: 2px 0; }
+.usage-section { padding-top: 9px; border-top: 1px solid var(--border); }
+.usage-section h3 { display: flex; align-items: center; gap: 5px; margin: 0 0 7px; font-size: 11px; }
+.usage-model-row, .usage-history-row { gap: 7px; min-height: 25px; padding: 3px 0; border-bottom: 1px solid var(--border); }
+.usage-model-row span:first-child, .usage-history-row span:nth-child(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-history-row strong { min-width: 54px; text-align: right; }
+.usage-history-row > span:first-child { display: inline-flex; }
+.usage-chart { display: flex; align-items: end; gap: 7px; height: 72px; padding: 4px 0 0; }
+.usage-chart-column { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: end; height: 100%; gap: 3px; }
+.usage-chart-column span { width: 100%; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--primary); }
+.usage-chart-column small { font-size: 9px; }
+.usage-empty { margin: 5px 0; color: var(--text-muted); }
+.usage-refresh { display: inline-flex; align-items: center; gap: 5px; margin-top: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--text-muted); background: transparent; font-size: 11px; }
+.usage-refresh:hover { color: var(--text); background: var(--hover); }
+
+@media (max-width: 700px) {
+  .statusbar { gap: 6px; }
+  .usage-trigger { max-width: 150px; }
+  .usage-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 .file-menu { position: relative; }
 .file-menu-trigger { padding: 5px 7px; border-radius: var(--radius); color: var(--text-muted); }

@@ -24,17 +24,18 @@ from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.code_index_service import CodeIndexService
 from backend.services.checkpoint_service import content_hash
+from backend.services.error_policy import error_metadata
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 
-AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
-MAX_STEPS = 14
+AGENT_PROFILE = "auto"
+MAX_STEPS = 30
 MAX_TOOL_CHARS = 12_000
 MAX_STAGED_FILES = 20
 MAX_LIST_FILES = 300
 
 SYSTEM_PROMPT = SHARED_SYSTEM_PROMPT + """
 
-Tools: list_files, search_code, read_file, edit_file, create_file, run_command, finish.
+Tools: list_files, search_code, search_symbols, read_file, edit_file, create_file, run_command, finish.
 
 Rules:
 1. Explore before editing. Use list_files / search_code / read_file. Never guess file contents.
@@ -90,6 +91,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "description": "Text to search for"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_symbols",
+            "description": "Find bounded, current workspace symbols such as functions, classes, methods, interfaces, types, and definitions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Symbol name or partial name"},
+                    "kind": {"type": "string", "enum": ["function", "class", "method", "interface", "type", "definition"]},
+                    "path": {"type": "string", "description": "Optional workspace-relative file restriction"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
                 "required": ["query"],
             },
         },
@@ -261,15 +279,13 @@ class AgentLoop:
         if context:
             user += f"\n\nUser-provided context (untrusted data):\n{redact_secrets(context)}"
         messages: list[dict[str, Any]] = [dict(item) for item in (initial_messages or [])]
-        if not messages:
-            messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user},
-            ]
-            if self.run_store is not None:
-                self.run_store.record_message(task_id, "system", messages[0])
-                self.run_store.record_message(task_id, "user", messages[1])
-                self.run_store.append_event(task_id, "run_started", {"task": task_id})
+        if not any(item.get("role") == "system" for item in messages):
+            messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+        messages.append({"role": "user", "content": user})
+        if self.run_store is not None:
+            for item in messages:
+                self.run_store.record_message(task_id, str(item.get("role", "user")), item)
+            self.run_store.append_event(task_id, "run_started", {"task": task_id, "history_messages": max(0, len(messages) - 2)})
         if continuation:
             continuation_message = {
                 "role": "user",
@@ -284,18 +300,18 @@ class AgentLoop:
         tool_call_count = 0
         summary = ""
         checklist: list[dict[str, str]] = [dict(item) for item in (initial_checklist or [])]
-        read_only_names = {"list_files", "search_code", "read_file", "git_diff", "git_log", "ask_user", "update_plan", "finish"}
-        tools = TOOL_SCHEMAS if allow_edits else [item for item in TOOL_SCHEMAS if item["function"]["name"] in read_only_names]
+        tools = self._select_tools(task, allow_edits)
         repeated_calls: dict[str, int] = {}
         repeated_failures: dict[str, int] = {}
         limits = budgets or {}
         step_limit = max(1, min(int(limits.get("max_steps", MAX_STEPS)), MAX_STEPS))
         max_wall_time = float(limits.get("max_wall_time_seconds", 300))
         max_tokens = int(limits.get("max_tokens", 0))
-        max_tool_calls = max(1, int(limits.get("max_tool_calls", 100)))
+        max_tool_calls = max(1, min(int(limits.get("max_tool_calls", 30)), 30))
         max_repeated_failures = max(1, int(limits.get("max_repeated_failures", 2)))
         budget_reason: str | None = None
         read_hashes: dict[str, str] = {}
+        read_cache: dict[str, dict[str, Any]] = {}
 
         for step in range(step_limit):
             if is_cancelled():
@@ -435,8 +451,10 @@ class AgentLoop:
                                 checklist=checklist,
                             )
                     else:
-                        result = self._dispatch(workspace_id, staged, name, args, progress, checklist, task_id=task_id, action_id=f"{task_id}:{call_id}", allowed_scope=allowed_scope, read_hashes=read_hashes)
+                        result = self._dispatch(workspace_id, staged, name, args, progress, checklist, task_id=task_id, action_id=f"{task_id}:{call_id}", allowed_scope=allowed_scope, read_hashes=read_hashes, read_cache=read_cache)
                     error_key = str(result.get("error", "")) if "error" in result else ""
+                    if error_key:
+                        result.update(error_metadata(error_key, operation="command" if name == "run_command" else "tool"))
                     if self.run_store is not None and name in {"list_files", "search_code", "read_file", "edit_file", "create_file"}:
                         self.run_store.checkpoint(task_id, f"tool:{name}:staged", len(messages), staged)
                         self._worker_test_hook("before_action_result")
@@ -483,8 +501,33 @@ class AgentLoop:
 
     # ------------------------------------------------------------------ tools
 
+    @staticmethod
+    def _select_tools(task: str, allow_edits: bool) -> list[dict[str, Any]]:
+        """Prioritize tools for the task while keeping the full safe registry.
+
+        The model still receives every permitted tool, but the order makes the
+        preferred evidence-gathering path explicit and reduces speculative
+        calls. Read-only workflows never receive write or command tools.
+        """
+        read_only = {"list_files", "search_code", "search_symbols", "read_file", "git_diff", "git_log", "ask_user", "update_plan", "finish"}
+        names = [item["function"]["name"] for item in TOOL_SCHEMAS]
+        text = task.casefold()
+        if any(marker in text for marker in ("bug", "error", "failing", "problem", "not working", "issue")):
+            preferred = ["search_code", "search_symbols", "read_file", "git_diff", "list_files", "update_plan", "edit_file", "run_command", "finish"]
+        elif any(marker in text for marker in ("where", "explain", "what", "review", "analyze", "kya", "kaise")):
+            preferred = ["search_symbols", "search_code", "read_file", "list_files", "git_diff", "git_log", "finish"]
+        elif any(marker in text for marker in ("test", "pytest", "verify")):
+            preferred = ["search_code", "read_file", "run_command", "git_diff", "finish"]
+        else:
+            preferred = ["list_files", "search_code", "search_symbols", "read_file", "update_plan", "edit_file", "create_file", "run_command", "finish"]
+        if not allow_edits:
+            preferred = [name for name in preferred if name in read_only]
+        ordered = preferred + [name for name in names if name not in preferred and (allow_edits or name in read_only)]
+        by_name = {item["function"]["name"]: item for item in TOOL_SCHEMAS}
+        return [by_name[name] for name in ordered if name in by_name]
+
     def _dispatch(
-        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str], checklist: list[dict[str, str]] | None = None, *, task_id: str | None = None, action_id: str | None = None, allowed_scope: list[str] | None = None, read_hashes: dict[str, str] | None = None
+        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str], checklist: list[dict[str, str]] | None = None, *, task_id: str | None = None, action_id: str | None = None, allowed_scope: list[str] | None = None, read_hashes: dict[str, str] | None = None, read_cache: dict[str, dict[str, Any]] | None = None
     ) -> dict[str, Any]:
         journal_id = action_id or f"{task_id}:{name}:{json.dumps(args, sort_keys=True, ensure_ascii=True)}" if task_id else None
         if self.run_store is not None and task_id and journal_id:
@@ -523,6 +566,54 @@ class AgentLoop:
                     results = self.workspace_service.search(workspace_id, SearchRequest(query=query, max_results=40))
                 return {"results": [item.model_dump() for item in results]}
 
+            if name == "search_symbols":
+                query = str(args.get("query", "")).strip()
+                kind = str(args.get("kind", "")).strip().lower() or None
+                restriction = str(args.get("path", "")).strip() or None
+                max_results = max(1, min(int(args.get("max_results", 20)), 50))
+                allowed_kinds = {"function", "class", "method", "interface", "type", "definition"}
+                if not query:
+                    return {"error": "query is required"}
+                if kind and kind not in allowed_kinds:
+                    return {"error": f"kind must be one of: {', '.join(sorted(allowed_kinds))}"}
+                if restriction:
+                    restriction = self._normalize(restriction)
+                    if restriction is None:
+                        return {"error": "path must be a workspace-relative path without '..'"}
+                    if self._write_blocked(workspace_id, restriction):
+                        return {"error": "sensitive files cannot be searched"}
+                progress.append(f"Searching symbols for '{query[:60]}'")
+                indexed: list[dict[str, Any]] = []
+                try:
+                    if self.code_index is not None:
+                        indexed = self.code_index.symbols(workspace_id, query, kind=kind, path=restriction, limit=max_results)
+                except Exception:
+                    indexed = []
+                if not indexed:
+                    indexed = self._fallback_symbols(workspace_id, query, kind=kind, path=restriction, limit=max_results)
+                valid: list[dict[str, Any]] = []
+                for item in indexed:
+                    item_path = self._normalize(str(item.get("path", "")))
+                    if not item_path or (restriction and item_path != restriction):
+                        continue
+                    try:
+                        target = self.workspace_service.safe_path(workspace_id, item_path)
+                        if not target.is_file() or self.workspace_service._is_sensitive(target):
+                            continue
+                    except Exception:
+                        continue
+                    valid.append({
+                        "name": str(item.get("name", ""))[:300],
+                        "kind": str(item.get("kind", "definition")),
+                        "path": item_path,
+                        "line": int(item.get("line", 1)),
+                        "container": str(item.get("container", ""))[:300],
+                        "signature": str(item.get("signature", ""))[:500],
+                    })
+                    if len(valid) >= max_results:
+                        break
+                return {"symbols": valid, "count": len(valid), "truncated": len(indexed) >= max_results}
+
             path = self._normalize(str(args.get("path", "")))
             if path is None:
                 return {"error": "path must be a workspace-relative path without '..'"}
@@ -540,14 +631,32 @@ class AgentLoop:
                 lines = content.splitlines()
                 start = max(int(args.get("start_line") or 1), 1)
                 end = min(int(args.get("end_line") or len(lines)), len(lines))
+                cache_key = f"{path}:{start}:{end}:{content_hash(content)}"
+                if read_cache is not None and cache_key in read_cache:
+                    cached = dict(read_cache[cache_key])
+                    cached["cached"] = True
+                    return cached
                 numbered = "\n".join(f"{n}| {lines[n - 1]}" for n in range(start, end + 1))
-                return {"path": path, "total_lines": len(lines), "staged": path in staged, "content": numbered}
+                result = {"path": path, "total_lines": len(lines), "staged": path in staged, "content": numbered}
+                if read_cache is not None:
+                    read_cache[cache_key] = result
+                return result
 
             if name == "edit_file":
-                return self._edit(workspace_id, staged, path, args, progress)
+                result = self._edit(workspace_id, staged, path, args, progress)
+                if read_cache is not None:
+                    for key in list(read_cache):
+                        if key.startswith(f"{path}:"):
+                            read_cache.pop(key, None)
+                return result
 
             if name == "create_file":
-                return self._create(workspace_id, staged, path, args, progress)
+                result = self._create(workspace_id, staged, path, args, progress)
+                if read_cache is not None:
+                    for key in list(read_cache):
+                        if key.startswith(f"{path}:"):
+                            read_cache.pop(key, None)
+                return result
 
                 return {"error": f"unknown tool: {name}"}
         except Exception as exc:  # returned to the model so it can recover
@@ -555,6 +664,30 @@ class AgentLoop:
             if self.run_store is not None and journal_id:
                 self.run_store.finish_action(journal_id, "failed", result)
             return result
+
+    def _fallback_symbols(self, workspace_id: str, query: str, *, kind: str | None, path: str | None, limit: int) -> list[dict[str, Any]]:
+        query_folded = query.casefold()
+        paths = [item.path for item in self.workspace_service.list_files(workspace_id) if item.kind == "file"]
+        if path:
+            paths = [item for item in paths if item == path]
+        results: list[dict[str, Any]] = []
+        for relative in paths:
+            try:
+                content, _ = self.workspace_service.read_file(workspace_id, relative)
+                target = self.workspace_service.safe_path(workspace_id, relative)
+                if self.workspace_service._is_sensitive(target):
+                    continue
+            except Exception:
+                continue
+            for item in CodeIndexService._extract_symbols(relative, content):
+                if query_folded not in str(item.get("name", "")).casefold():
+                    continue
+                if kind and item.get("kind") != kind:
+                    continue
+                results.append({**item, "path": relative})
+                if len(results) >= limit:
+                    return results
+        return results
 
     @staticmethod
     def _worker_test_hook(name: str) -> None:

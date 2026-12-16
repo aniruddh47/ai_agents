@@ -13,6 +13,8 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
+from typing import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -73,9 +75,10 @@ class CodeIndexService:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        connection = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
 
@@ -143,22 +146,52 @@ class CodeIndexService:
                 "symbol_count": row["symbol_count"], "chunk_count": row["chunk_count"],
                 "error": row["error"]}
 
-    def refresh(self, workspace_id: str) -> dict[str, Any]:
+    def refresh(
+        self,
+        workspace_id: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        max_files: int | None = 10_000,
+        max_duration_seconds: float | None = 120.0,
+        max_total_bytes: int | None = 100_000_000,
+    ) -> dict[str, Any]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
+        started = time.monotonic()
         self._set_status(key, str(root), "indexing")
         try:
+            discovered, traversal = self.workspace_service.list_files_with_metadata(
+                workspace_id,
+                max_files=max_files,
+                max_duration_seconds=max_duration_seconds,
+                max_total_bytes=max_total_bytes,
+                cancel_check=cancel_check,
+            )
+            if progress_callback:
+                progress_callback({"stage": "discovered", **traversal})
+            if cancel_check and cancel_check():
+                self._set_status(key, str(root), "cancelled")
+                return self.status(workspace_id)
             allowed = {
-                item.path for item in self.workspace_service.list_files(workspace_id)
+                item.path for item in discovered
                 if item.kind == "file" and self._is_indexable_path(item.path)
             }
             desired: dict[str, tuple[str, int, str]] = {}
             for relative in sorted(allowed):
+                if cancel_check and cancel_check():
+                    self._set_status(key, str(root), "cancelled")
+                    return self.status(workspace_id)
+                if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+                    traversal["complete"] = False
+                    break
                 try:
                     content, size = self.workspace_service.read_file(workspace_id, relative)
                 except (WorkspaceError, OSError):
                     continue
                 desired[relative] = (_content_hash(content), size, content)
+                if progress_callback:
+                    progress_callback({"stage": "indexing", "files_processed": len(desired), "total_files": len(allowed), **traversal})
             with self._lock, self._connect() as connection:
                 existing = {
                     row["path"]: row["content_hash"]
@@ -166,9 +199,13 @@ class CodeIndexService:
                         "SELECT path, content_hash FROM code_index_files WHERE workspace_key = ?", (key,)
                     )
                 }
-                for relative in set(existing) - set(desired):
-                    self._delete_file(connection, key, relative)
                 for relative, (digest, size, content) in desired.items():
+                    if cancel_check and cancel_check():
+                        self._set_status(key, str(root), "cancelled")
+                        return self.status(workspace_id)
+                    if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+                        traversal["complete"] = False
+                        break
                     if existing.get(relative) == digest:
                         continue
                     self._delete_file(connection, key, relative)
@@ -177,7 +214,14 @@ class CodeIndexService:
                         (key, relative, _language(relative), digest, size, _now()),
                     )
                     self._insert_file(connection, key, relative, content)
-                self._update_counts(connection, key, str(root), "ready", None)
+                # Do not remove entries that were merely absent from a
+                # partial/cancelled traversal.  Deletions are committed only
+                # after every discovered file has been processed successfully.
+                if bool(traversal.get("complete", True)):
+                    for relative in set(existing) - set(desired):
+                        self._delete_file(connection, key, relative)
+                final_status = "ready" if bool(traversal.get("complete", True)) else "partial"
+                self._update_counts(connection, key, str(root), final_status, None)
             return self.status(workspace_id)
         except Exception as exc:
             self._set_status(key, str(root), "error", str(exc))
@@ -253,15 +297,24 @@ class CodeIndexService:
                                         preview=lines[line - 1][:500] if lines else ""))
         return results
 
-    def symbols(self, workspace_id: str, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
+    def symbols(self, workspace_id: str, query: str = "", *, kind: str | None = None, path: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
         pattern = f"%{query}%" if query else "%"
+        clauses = ["workspace_key = ?", "name LIKE ?"]
+        values: list[Any] = [key, pattern]
+        if kind:
+            clauses.append("kind = ?")
+            values.append(kind)
+        if path:
+            clauses.append("path = ?")
+            values.append(path.replace("\\", "/"))
+        values.append(limit)
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 "SELECT path, name, kind, line, column_number AS column, signature, container "
-                "FROM code_index_symbols WHERE workspace_key = ? AND name LIKE ? "
-                "ORDER BY name, path, line LIMIT ?", (key, pattern, limit)
+                f"FROM code_index_symbols WHERE {' AND '.join(clauses)} "
+                "ORDER BY name, path, line LIMIT ?", values
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -359,8 +412,11 @@ class CodeIndexService:
                 visit(tree.body)
                 return symbols
         patterns = [
-            (r"\b(?:function|class|interface|type|struct|trait|enum)\s+([A-Za-z_$][\w$]*)", "symbol"),
-            (r"\b(?:def|func)\s+([A-Za-z_$][\w$]*)", "function"),
+            (r"\bclass\s+([A-Za-z_$][\w$]*)", "class"),
+            (r"\binterface\s+([A-Za-z_$][\w$]*)", "interface"),
+            (r"\btype\s+([A-Za-z_$][\w$]*)", "type"),
+            (r"\b(?:struct|trait|enum)\s+([A-Za-z_$][\w$]*)", "definition"),
+            (r"\b(?:function|def|func)\s+([A-Za-z_$][\w$]*)", "function"),
         ]
         for number, line in enumerate(content.splitlines(), 1):
             for pattern, kind in patterns:

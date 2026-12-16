@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { CircleCheck, CircleX, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, checkModelHealth } from "../services/api";
 
-type StatusState = "checking" | "online" | "offline" | "not_checked";
+type StatusState = "checking" | "online" | "offline" | "disabled" | "not_checked";
 
 function StatusIcon({ status }: { status: StatusState }) {
   if (status === "checking") return <LoaderCircle className="status-icon status-icon-checking" size={14} />;
@@ -31,7 +31,7 @@ export function RuntimeStatus() {
     if (modelResult.status === "fulfilled" && modelResult.value.status === "ok") {
       setModel("online");
     } else {
-      setModel("offline");
+      setModel(modelResult.status === "fulfilled" && modelResult.value.status === "disabled" ? "disabled" : "offline");
       setModelCause(modelResult.status === "fulfilled" ? modelResult.value.cause ?? "Model unavailable" : modelResult.reason instanceof Error ? modelResult.reason.message : "Model health check failed");
     }
   };
@@ -46,11 +46,13 @@ export function RuntimeStatus() {
     return () => { mounted = false; window.clearInterval(interval); };
   }, []);
 
-  const overall: StatusState = backend === "checking" || model === "checking" ? "checking" : backend === "offline" || model === "offline" ? "offline" : model === "not_checked" ? "not_checked" : "online";
+  const overall: StatusState = backend === "checking" || model === "checking" ? "checking" : backend === "offline" || model === "offline" ? "offline" : model === "disabled" ? "disabled" : model === "not_checked" ? "not_checked" : "online";
   const overallLabel = backend === "offline"
     ? "Backend unavailable"
     : model === "offline"
       ? "Model unavailable"
+      : model === "disabled"
+        ? "Claude live calls disabled"
       : overall === "online"
         ? "Services online"
         : model === "not_checked"
@@ -68,7 +70,7 @@ export function RuntimeStatus() {
       <div className="runtime-status-row"><StatusIcon status="online" /><span className="runtime-status-label">Frontend</span><span className="runtime-status-detail">Connected</span></div>
       <div className="runtime-status-row"><StatusIcon status={backend} /><span className="runtime-status-label">Backend</span><span className="runtime-status-detail">{backend === "online" ? "Connected" : backend === "offline" ? "Unavailable" : "Checking…"}</span></div>
       <div className="runtime-status-row"><StatusIcon status={model} /><span className="runtime-status-label">{provider} API</span><span className="runtime-status-detail" title={modelDetail}>{modelDetail}</span></div>
-      {model === "offline" && modelCause && <p className="runtime-status-cause" title={modelCause}>{modelCause}</p>}
+      {(model === "offline" || model === "disabled") && modelCause && <p className="runtime-status-cause" title={modelCause}>{modelCause}</p>}
       <button className="runtime-status-refresh" onClick={() => void refresh()} disabled={backend === "checking" || model === "checking"}><RefreshCw size={13} />{model === "not_checked" ? "Check API and refresh" : "Refresh status"}</button>
     </div>}
   </div>;

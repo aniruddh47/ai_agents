@@ -180,10 +180,27 @@ export interface AgentTask {
   options: string[];
   model_profile: string;
   model_used?: string | null;
+  routing_metadata?: Record<string, unknown>;
   next_retry_at?: number | null;
   acceptance_record?: Array<{ criterion: string; status: string; evidence: string }>;
   memory_proposals: MemoryProposal[];
   memory_error?: string | null;
+  execution_status?: "queued" | "in_progress" | "waiting" | "completed" | "failed" | "cancelled";
+  change_status?: "not_applicable" | "proposed" | "applied" | "rejected" | "partially_applied";
+  verification_status?: "not_applicable" | "pending" | "verified" | "failed" | "stale";
+  verification_evidence?: Array<Record<string, unknown>>;
+  context_files_used?: string[];
+  memory_used?: number;
+  symbols_found?: number;
+  diagnostics?: Array<Record<string, unknown>>;
+  debug_stage?: string;
+  correction_attempt?: number;
+  correction_budget?: Record<string, number>;
+  correction_history?: Array<Record<string, unknown>>;
+  checkpoint_available?: boolean;
+  verification_command?: string[];
+  affected_files?: string[];
+  remaining_failures?: string[];
 }
 
 export interface AgentCommand {

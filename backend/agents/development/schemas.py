@@ -27,6 +27,8 @@ class WorkspaceResponse(BaseModel):
     name: str
     workspace_path: str
     files: list[WorkspaceFile]
+    indexing: dict[str, Any] = Field(default_factory=dict)
+    files_complete: bool = True
 
 
 class WorkspaceRootsResponse(BaseModel):
@@ -137,13 +139,22 @@ class CodeSymbol(BaseModel):
 
 
 class CodeIndexStatus(BaseModel):
-    status: Literal["not_indexed", "indexing", "ready", "error"]
-    workspace_root: str
+    status: Literal["not_indexed", "idle", "queued", "discovering", "indexing", "ready", "completed", "partial", "cancelled", "failed", "error"]
+    workspace_root: str = ""
     indexed_at: str | None = None
     file_count: int = 0
     symbol_count: int = 0
     chunk_count: int = 0
     error: str | None = None
+    job_status: str | None = None
+    job_id: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    files_discovered: int = 0
+    files_processed: int = 0
+    files_skipped: int = 0
+    error_count: int = 0
+    index_version: str | None = None
 
 
 MemoryAction = Literal["add", "update", "remove"]
@@ -257,7 +268,7 @@ class EditRequest(BaseModel):
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
-    model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
+    model_profile: str = Field(default="auto", min_length=1, max_length=64)
     intake: TaskIntake | None = None
 
 
@@ -328,10 +339,18 @@ class PlanItem(BaseModel):
 
 class AgentStartRequest(EditRequest):
     conversation_id: str | None = Field(default=None, max_length=128)
+    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
 
 
 class AgentAnswerRequest(BaseModel):
     answer: str = Field(min_length=1, max_length=10_000)
+
+
+class VerificationRequest(BaseModel):
+    """A user-approved command used to verify an applied agent change."""
+
+    command: list[str] = Field(min_length=1, max_length=20)
+    timeout_seconds: float = Field(default=60, ge=1, le=120)
 
 
 class AgentTaskResponse(BaseModel):
@@ -347,12 +366,40 @@ class AgentTaskResponse(BaseModel):
     checklist: list[PlanItem] = Field(default_factory=list)
     question: str | None = None
     options: list[str] = Field(default_factory=list)
-    model_profile: str = "general"
+    model_profile: str = "auto"
     model_used: str | None = None
+    routing_metadata: dict[str, Any] = Field(default_factory=dict)
+    objective: str = ""
+    user_constraints: list[str] = Field(default_factory=list)
+    current_step: str = ""
+    completed_steps: list[str] = Field(default_factory=list)
+    pending_steps: list[str] = Field(default_factory=list)
+    relevant_files: list[str] = Field(default_factory=list)
+    modified_files: list[str] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
+    errors_encountered: list[dict[str, Any]] = Field(default_factory=list)
+    previous_attempts: int = 0
+    remaining_blockers: list[str] = Field(default_factory=list)
     next_retry_at: float | None = None
     acceptance_record: list[dict[str, str]] = Field(default_factory=list)
     memory_proposals: list[MemoryProposal] = Field(default_factory=list)
     memory_error: str | None = None
+    execution_status: Literal["queued", "in_progress", "waiting", "completed", "failed", "cancelled"] = "queued"
+    change_status: Literal["not_applicable", "proposed", "applied", "rejected", "partially_applied"] = "not_applicable"
+    verification_status: Literal["not_applicable", "pending", "verified", "failed", "stale"] = "not_applicable"
+    verification_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    context_files_used: list[str] = Field(default_factory=list)
+    memory_used: int = 0
+    symbols_found: int = 0
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    debug_stage: str = "idle"
+    correction_attempt: int = 0
+    correction_budget: dict[str, int] = Field(default_factory=dict)
+    correction_history: list[dict[str, Any]] = Field(default_factory=list)
+    checkpoint_available: bool = False
+    verification_command: list[str] = Field(default_factory=list)
+    affected_files: list[str] = Field(default_factory=list)
+    remaining_failures: list[str] = Field(default_factory=list)
 
 
 class GitFileStatus(BaseModel):
@@ -411,12 +458,14 @@ class DevelopmentChatRequest(BaseModel):
     task: str = Field(min_length=1, max_length=20_000)
     mode: DevelopmentMode = "ask"
     workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
     current_file: str | None = Field(default=None, max_length=4_000)
+    current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
-    model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
+    model_profile: str = Field(default="auto", min_length=1, max_length=64)
 
 
 class DevelopmentCapabilities(BaseModel):

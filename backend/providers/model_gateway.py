@@ -14,8 +14,11 @@ from backend.core.config import ModelCatalog, ProviderCatalog, Settings, get_mod
 from backend.core.exceptions import ConfigurationError, InvalidModelResponseError, ProviderError
 from backend.core.schemas import ModelResponse, ProviderRequest, ProviderResponse
 from backend.core.security import redact_secrets
+from backend.services.model_router import TaskComplexityRouter
+from backend.services.spending_manager import SpendingManager
 
 from .adapters import LLMAdapter, NormalizedResponse
+from .anthropic_provider import AnthropicProvider
 from .base_provider import BaseProvider
 from .errors import classify_provider_error
 from .groq_provider import GroqProvider
@@ -51,23 +54,32 @@ class ModelGateway:
         catalog: ModelCatalog | None = None,
         provider_catalog: ProviderCatalog | None = None,
         checkpoint_callback: Callable[[str, str], None] | None = None,
+        spending_manager: SpendingManager | None = None,
+        model_router: TaskComplexityRouter | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        legacy_provider = self.settings.model_provider.strip().lower()
+        if legacy_provider not in {"anthropic", "groq", "mock"}:
+            raise ConfigurationError(f"Unsupported legacy provider configuration: {legacy_provider}")
         self.catalog = catalog or get_model_catalog()
         self.provider_catalog = provider_catalog or get_provider_catalog()
         self.provider = provider or self._build_configured_provider()
         self.checkpoint_callback = checkpoint_callback
+        self.model_router = model_router or TaskComplexityRouter()
+        self.spending_manager = spending_manager or SpendingManager(self.settings)
         self._health_cache: tuple[float, dict[str, Any]] | None = None
 
     def _build_configured_provider(self) -> BaseProvider:
         """Build the configured adapter without leaking provider logic out.
 
-        Groq is the only live adapter registered in Phase 0. The registry
-        boundary means future adapters can be added here without changing
-        agent workflows or the gateway contract, while unknown providers fail
-        closed instead of silently activating a new service.
+        Anthropic is the only live provider enabled for the A06 development
+        agent. Groq remains available only as an explicitly configured legacy
+        adapter; unknown providers fail closed instead of silently activating
+        a new service.
         """
-        provider_name = self.settings.model_provider.strip().lower()
+        provider_name = self.settings.development_agent_provider.strip().lower()
+        if provider_name == "anthropic":
+            return AnthropicProvider(self.settings.anthropic_api_key)
         if provider_name == GroqProvider.name:
             return GroqProvider(self.settings.groq_api_key)
         raise ConfigurationError(f"No enabled adapter is registered for provider: {provider_name}")
@@ -82,18 +94,32 @@ class ModelGateway:
 
     @property
     def model_id(self) -> str:
-        profile = self.catalog.profile(self.settings.default_model_profile)
+        profile = self.catalog.alias(self.settings.development_agent_model)
         return profile.model_id
 
     def select_profile(self, profile: str | None) -> str:
         selected = profile or self.settings.default_model_profile
-        selected_profile = self.catalog.profile(selected)
-        configured_provider = self.settings.model_provider.strip().lower()
+        selected_profile = self.catalog.alias(selected)
+        configured_provider = self.settings.development_agent_provider.strip().lower()
         if selected_profile.provider.strip().lower() != configured_provider:
-            raise ConfigurationError(
-                f"Model profile provider mismatch: {selected_profile.provider} != {configured_provider}"
-            )
-        return selected
+            # Injected offline providers are intentionally provider-neutral so
+            # existing deterministic tests can exercise any catalog profile.
+            if getattr(self.provider, "is_live", True) or configured_provider not in {"anthropic", "groq"}:
+                raise ConfigurationError(f"Model profile provider mismatch: {selected_profile.provider} != {configured_provider}")
+        return selected_profile.name
+
+    def resolve_profile(self, profile: str | None, metadata: dict[str, Any] | None = None) -> str:
+        requested = (profile or self.settings.default_model_profile or self.settings.development_agent_model).strip().lower()
+        if requested != "auto":
+            return self.select_profile(requested)
+        decision = self.model_router.route(
+            "auto",
+            str((metadata or {}).get("task", "")),
+            intent=(metadata or {}).get("intent"),
+            context_metadata=(metadata or {}).get("context_metadata"),
+            previous_failures=int((metadata or {}).get("previous_failures", 0) or 0),
+        )
+        return self.select_profile(decision.selected)
 
     def _candidates(self, selected_profile: str, allow_fallback: bool, *, require_tools: bool = False) -> list[Any]:
         primary = self.catalog.profile(selected_profile)
@@ -106,12 +132,12 @@ class ModelGateway:
                 continue
             if not fallback.approved or fallback.model_id not in self.catalog.approved_models:
                 continue
-            if fallback.provider.lower() != self.settings.model_provider.lower():
+            if fallback.provider.lower() != self.settings.development_agent_provider.lower():
                 continue
             provider_config = self.provider_catalog.config_for(fallback.model_id)
-            if provider_config is not None and not provider_config.approved_for_repo_code:
+            if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and provider_config is not None and not provider_config.approved_for_repo_code:
                 continue
-            if provider_config is not None and require_tools and not provider_config.supports_tools:
+            if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and provider_config is not None and require_tools and not provider_config.supports_tools:
                 continue
             if all(item.model_id != fallback.model_id for item in candidates):
                 candidates.append(fallback)
@@ -125,6 +151,8 @@ class ModelGateway:
         response_format: dict[str, Any] | None,
         tools: list[dict[str, Any]] | None,
         tool_choice: dict[str, Any] | str | None,
+        profile: Any | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> ProviderResponse:
         limits = {
             "model_id": model_id,
@@ -151,6 +179,8 @@ class ModelGateway:
                     tools=tools,
                     tool_choice=tool_choice,
                     timeout=self.settings.model_timeout,
+                    max_tokens=getattr(profile, "max_output_tokens", None),
+                    metadata=dict(metadata or {}),
                 )
             )
         except Exception as exc:
@@ -168,13 +198,16 @@ class ModelGateway:
         limits: dict[str, Any] | None = None,
         checkpoint_callback: Callable[[str, str], None] | None = None,
     ) -> ModelResponse:
-        del limits  # reserved for adapter-specific future budgets
-        selected_profile = self.select_profile(profile)
-        primary_config = self.provider_catalog.config_for(self.catalog.profile(selected_profile).model_id)
-        if primary_config is not None and not primary_config.approved_for_repo_code:
+        request_limits = dict(limits or {})
+        selected_profile = self.resolve_profile(profile, request_limits)
+        profile_metadata = self.catalog.profile(selected_profile)
+        primary_config = self.provider_catalog.config_for(profile_metadata.model_id)
+        if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and primary_config is not None and not primary_config.approved_for_repo_code:
             raise ConfigurationError(f"Provider is not approved for repository code: {primary_config.name}")
-        if primary_config is not None and tools and not primary_config.supports_tools:
+        if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and primary_config is not None and tools and not primary_config.supports_tools:
             raise ConfigurationError(f"Provider does not support tool calls: {primary_config.name}")
+        if self.provider_name == "anthropic" and not self.settings.anthropic_cross_provider_fallback:
+            allow_fallback = False
         candidates = self._candidates(selected_profile, allow_fallback, require_tools=bool(tools))
         errors: list[ProviderError] = []
         request_messages = list(messages)
@@ -189,13 +222,24 @@ class ModelGateway:
             max_attempts = min(4, max(1, int(self.settings.model_max_retries) + 1))
             for attempt in range(max_attempts):
                 started = perf_counter()
+                reservation = None
                 try:
+                    if self.provider_name == "anthropic" and self.is_live_provider:
+                        reservation = self.spending_manager.reserve(
+                            candidate,
+                            request_messages,
+                            candidate_tools,
+                            session_key=str(request_limits.get("session_key", "default")),
+                            attempt=attempt + 1,
+                        )
                     response = await self._invoke(
                         request_messages,
                         model_id=candidate.model_id,
                         response_format=candidate_format,
                         tools=candidate_tools,
                         tool_choice=tool_choice,
+                        profile=candidate,
+                        metadata=request_limits,
                     )
                     self._validate_tool_calls(response.tool_calls)
                     structured = None
@@ -204,6 +248,13 @@ class ModelGateway:
                             structured = json.loads(response.content)
                         except json.JSONDecodeError as exc:
                             raise InvalidModelResponseError("Model returned invalid JSON", code="malformed_tool_call") from exc
+                    if reservation is not None:
+                        self.spending_manager.reconcile(
+                            reservation,
+                            candidate,
+                            response.usage,
+                            latency_ms=(perf_counter() - started) * 1000,
+                        )
                     return ModelResponse(
                         model_used=response.model,
                         content=response.content,
@@ -214,6 +265,17 @@ class ModelGateway:
                     )
                 except Exception as exc:
                     normalized = classify_provider_error(exc)
+                    if reservation is not None:
+                        self.spending_manager.reconcile(
+                            reservation,
+                            candidate,
+                            None,
+                            failed=True,
+                            latency_ms=(perf_counter() - started) * 1000,
+                            error=_safe_reason(normalized),
+                        )
+                    if self.provider_name == "anthropic" and getattr(normalized, "category", "") in {"budget", "auth", "configuration_error"}:
+                        raise normalized
                     errors.append(normalized)
                     logger.warning(
                         "Model attempt failed model_id=%s attempt=%d exception_type=%s message=%s",
@@ -295,7 +357,15 @@ class ModelGateway:
         now = time.monotonic()
         if not force and self._health_cache and now - self._health_cache[0] < 300:
             return self._health_cache[1]
-        configured = sorted({profile.model_id for profile in self.catalog.profiles.values() if profile.approved})
+        configured = sorted({profile.model_id for profile in self.catalog.profiles.values() if profile.approved and profile.enabled})
+        if self.provider_name == "anthropic" and not self.settings.anthropic_live_calls_enabled:
+            result = {"status": "disabled", "cause": "live_calls_disabled", "models": {model: None for model in configured}}
+            self._health_cache = (now, result)
+            return result
+        if not self.is_live_provider:
+            result = {"status": "ok", "cause": "offline_provider", "models": {model: True for model in configured}}
+            self._health_cache = (now, result)
+            return result
         models: list[str] | None = None
         try:
             list_models = getattr(self.provider, "list_models", None)

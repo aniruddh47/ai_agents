@@ -9,7 +9,9 @@ import base64
 import fnmatch
 import mimetypes
 import os
+import time
 from pathlib import Path
+from typing import Callable
 
 from backend.core.exceptions import FrameworkError
 from backend.agents.development.schemas import FilePreviewResponse, ReplaceRequest, SearchRequest, SearchResult, WorkspaceFile
@@ -37,6 +39,14 @@ class WorkspaceService:
         ".cache",
         "cache",
         "Cache",
+        "Pods",
+        "target",
+        "out",
+        ".next",
+        ".nuxt",
+        ".mypy_cache",
+        ".turbo",
+        ".vite",
     }
     ignored_names = {".env", ".env.example", "id_rsa", "id_ed25519"}
     sensitive_suffixes = {".pem", ".key"}
@@ -142,21 +152,134 @@ class WorkspaceService:
             raise WorkspaceError("Path does not exist", code="not_found")
         return candidate
 
-    def list_files(self, workspace_id: str, *, include_excluded: bool = False) -> list[WorkspaceFile]:
+    def list_files(
+        self,
+        workspace_id: str,
+        *,
+        include_excluded: bool = False,
+        max_files: int | None = None,
+        max_duration_seconds: float | None = None,
+        max_total_bytes: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[WorkspaceFile]:
+        files, _ = self.list_files_with_metadata(
+            workspace_id,
+            include_excluded=include_excluded,
+            max_files=max_files,
+            max_duration_seconds=max_duration_seconds,
+            max_total_bytes=max_total_bytes,
+            cancel_check=cancel_check,
+        )
+        return files
+
+    def list_files_with_metadata(
+        self,
+        workspace_id: str,
+        *,
+        include_excluded: bool = False,
+        max_files: int | None = None,
+        max_duration_seconds: float | None = None,
+        max_total_bytes: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[list[WorkspaceFile], dict[str, int | bool]]:
+        """Discover files without following links or descending into ignored trees.
+
+        The old implementation used ``Path.rglob`` and filtered after the
+        traversal.  That made dependency trees expensive and gave callers no
+        way to cancel.  This bounded scandir walk prunes directories before
+        descending and reports whether limits interrupted discovery.
+        """
         root = self.root_for(workspace_id)
         output: list[WorkspaceFile] = []
         patterns = self._gitignore_patterns(root)
-        for path in sorted(root.rglob("*")):
-            relative = path.relative_to(root)
-            if not include_excluded and (any(part in self.ignored_directories for part in relative.parts) or self._is_gitignored(root, relative, patterns)):
+        started = time.monotonic()
+        files_discovered = 0
+        files_skipped = 0
+        total_bytes = 0
+        complete = True
+        stack: list[tuple[Path, Path]] = [(root, Path("."))]
+        visited: set[tuple[int, int]] = set()
+
+        while stack:
+            if cancel_check and cancel_check():
+                complete = False
+                break
+            if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+                complete = False
+                break
+            current, current_relative = stack.pop()
+            try:
+                stat = current.stat()
+                identity = (int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)))
+                if identity != (0, 0) and identity in visited:
+                    files_skipped += 1
+                    continue
+                if identity != (0, 0):
+                    visited.add(identity)
+                entries = sorted(os.scandir(current), key=lambda item: item.name.casefold())
+            except (OSError, PermissionError):
+                files_skipped += 1
                 continue
-            if self._is_sensitive(path) or path.is_symlink():
-                continue
-            if path.is_dir():
-                output.append(WorkspaceFile(path=relative.as_posix(), kind="directory"))
-            elif path.is_file() and path.stat().st_size <= self.max_read_bytes:
-                output.append(WorkspaceFile(path=relative.as_posix(), kind="file", size=path.stat().st_size))
-        return output
+
+            for entry in reversed(entries):
+                if cancel_check and cancel_check():
+                    complete = False
+                    break
+                if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+                    complete = False
+                    break
+                relative = Path(entry.name) if current_relative == Path(".") else current_relative / entry.name
+                if self._is_sensitive(Path(entry.name)):
+                    files_skipped += 1
+                    continue
+                ignored = any(part in self.ignored_directories for part in relative.parts) or self._is_gitignored(root, relative, patterns)
+                try:
+                    is_link = entry.is_symlink()
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    files_skipped += 1
+                    continue
+                if is_link:
+                    files_skipped += 1
+                    continue
+                if is_dir:
+                    if ignored and not include_excluded:
+                        files_skipped += 1
+                        continue
+                    output.append(WorkspaceFile(path=relative.as_posix(), kind="directory"))
+                    stack.append((Path(entry.path), relative))
+                    continue
+                if not is_file or (ignored and not include_excluded):
+                    files_skipped += 1
+                    continue
+                try:
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    files_skipped += 1
+                    continue
+                if size > self.max_read_bytes:
+                    files_skipped += 1
+                    continue
+                if max_total_bytes is not None and total_bytes + size > max_total_bytes:
+                    files_skipped += 1
+                    complete = False
+                    break
+                if max_files is not None and files_discovered >= max_files:
+                    complete = False
+                    break
+                output.append(WorkspaceFile(path=relative.as_posix(), kind="file", size=size))
+                files_discovered += 1
+                total_bytes += size
+            if not complete:
+                break
+        output.sort(key=lambda item: item.path.casefold())
+        return output, {
+            "complete": complete,
+            "files_discovered": files_discovered,
+            "files_skipped": files_skipped,
+            "total_bytes": total_bytes,
+        }
 
     def preview_file(self, workspace_id: str, relative_path: str) -> FilePreviewResponse:
         path = self.safe_path(workspace_id, relative_path, must_exist=True)

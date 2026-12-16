@@ -2,6 +2,7 @@
 
 import os
 import re
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,24 @@ class ModelProfile(BaseModel):
 
     name: str
     model_id: str
-    provider: str = "groq"
+    provider: str = "anthropic"
     purpose: str
     approved: bool = True
     supports_json: bool = True
     supports_tools: bool = True
+    alias: str | None = None
+    display_name: str | None = None
+    family: str | None = None
+    context_capacity: int = 200_000
+    max_output_tokens: int = 8_192
+    input_price_per_mtok: Decimal = Decimal("0")
+    output_price_per_mtok: Decimal = Decimal("0")
+    cache_creation_price_per_mtok: Decimal = Decimal("0")
+    cache_read_price_per_mtok: Decimal = Decimal("0")
+    supports_streaming: bool = True
+    supports_vision: bool = True
+    supports_reasoning: bool = False
+    enabled: bool = True
 
 
 class ModelCatalog(BaseModel):
@@ -43,6 +57,29 @@ class ModelCatalog(BaseModel):
         ):
             raise UnauthorizedModelError(f"Model profile is not approved: {name}")
         return selected
+
+    def alias(self, name: str) -> ModelProfile:
+        normalized = name.strip().lower()
+        if normalized == "auto":
+            normalized = "sonnet" if "sonnet" in self.profiles else "reasoning" if "reasoning" in self.profiles else "general"
+        # Persisted runs from pre-Claude releases used these generic profile
+        # names. Resolve them to the default Claude tier when loading an old
+        # checkpoint, while keeping the public catalog Claude-only.
+        if normalized not in self.profiles and normalized in {"general", "coding", "reasoning", "planning", "haiku", "sonnet", "opus"}:
+            if "sonnet" in self.profiles:
+                normalized = "sonnet"
+            elif "reasoning" in self.profiles:
+                normalized = "reasoning"
+            elif "general" in self.profiles:
+                normalized = "general"
+        if normalized in self.profiles:
+            return self.profile(normalized)
+        for profile in self.profiles.values():
+            if (profile.alias or "").strip().lower() == normalized:
+                if not profile.enabled:
+                    raise UnauthorizedModelError(f"Model profile is disabled: {name}")
+                return self.profile(profile.name)
+        raise ConfigurationError(f"Unknown model alias: {name}")
 
 
 class ProviderConfig(BaseModel):
@@ -83,12 +120,26 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
-    model_provider: str = "groq"
+    model_provider: str = "anthropic"
     groq_api_key: str | None = Field(default=None, repr=False)
-    default_model_profile: str = "general"
+    anthropic_api_key: str | None = Field(default=None, repr=False)
+    default_model_profile: str = "auto"
+    development_agent_provider: str = "anthropic"
+    development_agent_model: str = "sonnet"
+    anthropic_live_calls_enabled: bool = False
+    anthropic_model_routing: str = "auto"
+    anthropic_opus_require_approval: bool = True
+    anthropic_cross_provider_fallback: bool = False
+    anthropic_max_request_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+    anthropic_max_session_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+    anthropic_max_daily_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+    anthropic_max_total_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+    anthropic_prompt_caching_enabled: bool = False
+    anthropic_prompt_cache_min_tokens: int = Field(default=1_000, ge=0)
     allow_paid_models: bool = False
     model_timeout: float = 60.0
     model_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_max_token_budget: int = Field(default=100_000, ge=1_000, le=200_000, validation_alias=AliasChoices("MANTIS_AGENT_MAX_TOKENS", "AGENT_MAX_TOKEN_BUDGET", "agent_max_token_budget"))
     development_api_token: str | None = Field(default=None, repr=False)
     # Optional semicolon-separated roots that browser users may open. When unset,
     # development mode keeps the existing local workflow and accepts any local
@@ -129,9 +180,11 @@ class Settings(BaseSettings):
 
     @property
     def is_live_provider_configured(self) -> bool:
-        provider = self.model_provider.strip().lower()
+        provider = self.development_agent_provider.strip().lower()
         if provider == "groq":
             return bool(self.groq_api_key)
+        if provider == "anthropic":
+            return bool(self.anthropic_api_key)
         return bool(os.environ.get(f"{provider.upper()}_API_KEY"))
 
 

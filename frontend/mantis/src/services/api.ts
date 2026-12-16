@@ -14,16 +14,73 @@ const MODEL_HEALTH_CACHE_KEY = "mantis-model-health";
 let modelHealthPromise: Promise<ModelHealth> | null = null;
 
 export type ModelHealth = {
-  status: "ok" | "error";
+  status: "ok" | "error" | "disabled" | "unknown";
   cause?: string;
   latencyMs?: number;
+  live_calls_enabled?: boolean;
+  credentials_configured?: boolean;
+};
+
+export type UsageRequest = {
+  request_id: string;
+  model_id: string;
+  status: "pending" | "succeeded" | "failed";
+  started_at: string;
+  finished_at?: string | null;
+  attempt: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+  cost_usd: string;
+  latency_ms?: number | null;
+  error?: string | null;
+};
+
+export type UsageDashboard = {
+  authorized: boolean;
+  live_calls_enabled: boolean;
+  credentials_configured: boolean;
+  connection_status: "configured" | "disabled";
+  active_model_profile?: string;
+  session_cost_usd: string;
+  daily_cost_usd: string;
+  total_cost_usd: string;
+  limits_usd: { request: string; session: string; daily: string; total: string };
+  purchased_credit_reference_usd: string;
+  estimated_remaining_purchased_credits_usd: string;
+  remaining_demo_budget_usd: string;
+  total_requests: number;
+  successful_requests: number;
+  failed_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+  average_latency_ms: number;
+  model_usage: Array<Record<string, string | number>>;
+  request_history: UsageRequest[];
+  daily_usage: Array<{ day: string; requests: number; total_tokens: number; cost_usd: string }>;
 };
 
 export type ModelProfileInfo = {
   name: string;
+  alias?: string;
   model_id: string;
   provider: string;
+  display_name?: string;
+  family?: string | null;
   purpose: string;
+  context_capacity?: number;
+  max_output_tokens?: number;
+  supports_streaming?: boolean;
+  supports_tools?: boolean;
+  supports_vision?: boolean;
+  supports_json?: boolean;
+  supports_reasoning?: boolean;
+  pricing?: { input_per_mtok: string; output_per_mtok: string; cache_creation_per_mtok: string; cache_read_per_mtok: string };
   approved: boolean;
 };
 
@@ -60,7 +117,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const payload = await response.json().catch(() => ({ detail: "Request failed" }));
     throw new Error(typeof payload.detail === "string" ? payload.detail : payload.detail?.message ?? "Request failed");
   }
-  return response.json() as Promise<T>;
+  const payload = await response.json() as T;
+  if (path.startsWith("/models/test") || path.startsWith("/development/chat") || path.startsWith("/development/edit") || path.startsWith("/development/agent")) {
+    window.dispatchEvent(new CustomEvent("mantis:usage-updated"));
+  }
+  return payload;
 }
 
 export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTask) => void, signal?: AbortSignal): Promise<void> {
@@ -88,6 +149,7 @@ export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTa
     }
   } finally {
     reader.releaseLock();
+    window.dispatchEvent(new CustomEvent("mantis:usage-updated"));
   }
 }
 
@@ -95,9 +157,11 @@ export const api = {
   health: () => request<{ status: string; application: string; agent_id: string; model_id: string; provider?: string }>("/development/health"),
   testModel: (prompt = "Reply with exactly READY.") => request<{ status: string; model_used: string; content: string; latency_ms: number }>("/models/test", {
     method: "POST",
-    body: JSON.stringify({ profile: "reasoning", prompt }),
+    body: JSON.stringify({ profile: "sonnet", prompt }),
   }),
-  models: () => request<{ profiles: ModelProfileInfo[] }>("/models"),
+  modelHealth: (force = false) => request<ModelHealth>(`/development/model-health?force=${force ? "true" : "false"}`),
+  models: () => request<{ profiles: ModelProfileInfo[]; provider?: string; live_calls_enabled?: boolean; routing_mode?: string; spending?: Record<string, unknown> }>("/models"),
+  spending: () => request<UsageDashboard>("/development/spending"),
   openWorkspace: (workspacePath: string, includeExcluded = false, trusted = false) =>
     request<{ workspace_id: string; name: string; workspace_path: string; files: WorkspaceFile[] }>("/development/workspaces/open", {
       method: "POST",
@@ -202,7 +266,7 @@ export const api = {
   applyEdit: (taskId: string, paths: string[] = [], unsavedPaths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths, unsaved_paths: unsavedPaths }) }),
   rejectEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
-  startAgent: (payload: { task_id: string; workspace_id: string; task: string; conversation_id?: string; current_file?: string; selection?: string; context_refs?: string[]; model_profile?: string; intake?: { allowed_scope?: string[]; base_branch?: string; acceptance_criteria?: string[]; repro_steps?: string[]; logs?: string } }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
+  startAgent: (payload: { task_id: string; workspace_id: string; task: string; conversation_id?: string; current_file?: string; current_content?: string; selection?: string; context_refs?: string[]; prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; intake?: { allowed_scope?: string[]; base_branch?: string; acceptance_criteria?: string[]; repro_steps?: string[]; logs?: string } }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
   listAgentTasks: (workspaceId?: string, conversationId?: string) => request<AgentTask[]>(`/development/agent/history${workspaceId || conversationId ? `?${workspaceId ? `workspace_id=${encodeURIComponent(workspaceId)}` : ""}${workspaceId && conversationId ? "&" : ""}${conversationId ? `conversation_id=${encodeURIComponent(conversationId)}` : ""}` : ""}`),
   listAgentRuns: (workspaceId?: string, conversationId?: string) => request<AgentTask[]>(`/development/agent/runs${workspaceId || conversationId ? `?${workspaceId ? `workspace_id=${encodeURIComponent(workspaceId)}` : ""}${workspaceId && conversationId ? "&" : ""}${conversationId ? `conversation_id=${encodeURIComponent(conversationId)}` : ""}` : ""}`),
   getAgentRun: (runId: string) => request<AgentTask>(`/development/agent/runs/${runId}`),
@@ -220,6 +284,8 @@ export const api = {
   agentEventsUrl: (taskId: string) => `${API_ROOT}/development/agent/${taskId}/events`,
   streamAgentEvents,
   cancelAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/cancel`, { method: "POST", body: JSON.stringify({}) }),
+  verifyAgent: (taskId: string, command: string[], timeoutSeconds = 60) => request<AgentTask>(`/development/agent/${taskId}/verify`, { method: "POST", body: JSON.stringify({ command, timeout_seconds: timeoutSeconds }) }),
+  retryDebug: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/debug/retry`, { method: "POST", body: JSON.stringify({}) }),
   listConversations: (workspaceId?: string) => request<Conversation[]>(`/development/conversations${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ""}`),
   createConversation: (title = "New conversation", workspaceId?: string) => request<Conversation>("/development/conversations", { method: "POST", body: JSON.stringify({ title, workspace_id: workspaceId ?? null }) }),
   getConversation: (conversationId: string) => request<Conversation>(`/development/conversations/${conversationId}`),
@@ -232,7 +298,9 @@ export const api = {
     task: string;
     mode: "ask" | "plan";
     workspace_id?: string;
+    conversation_id?: string;
     current_file?: string;
+    current_content?: string;
     selection?: string;
     context_refs?: string[];
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
@@ -246,7 +314,7 @@ export const api = {
       context_files: string[];
       usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
       latency_ms: number;
-      metadata?: { intent?: string; options?: string[]; permission?: string; memory_proposals?: MemoryProposal[]; memory_error?: string };
+    metadata?: { intent?: string; options?: string[]; permission?: string; memory_proposals?: MemoryProposal[]; memory_error?: string; context?: { files?: string[]; memory_count?: number; truncated?: boolean; [key: string]: unknown } };
     }>("/development/chat", { method: "POST", body: JSON.stringify(payload) }),
 };
 
@@ -274,9 +342,9 @@ export async function checkModelHealth(force = false): Promise<ModelHealth> {
     if (cached) return cached;
   }
   if (modelHealthPromise) return modelHealthPromise;
-  modelHealthPromise = api.testModel()
+  modelHealthPromise = api.modelHealth(force)
     .then((result) => {
-      const value: ModelHealth = { status: "ok", latencyMs: result.latency_ms };
+      const value: ModelHealth = result;
       publishModelHealth(value);
       return value;
     })
