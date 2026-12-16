@@ -11,7 +11,7 @@ import {
   PanelBottom, PanelLeft, Save, Search, Send, Settings, ShieldCheck, SquareTerminal, X, Columns2, Rows2, Pin, RotateCcw, CircleAlert,
   UserCircle, Github, Puzzle, Activity, Coins, Wrench,
 } from "lucide-react";
-import { api, checkModelHealth, getCachedSessionToken, websocketProtocols } from "./services/api";
+import { api, checkModelHealth, getCachedSessionToken, websocketProtocols, type ModelHealth } from "./services/api";
 import { ACTIVE_WORKSPACE_STORAGE_KEY, useMantisStore, type OpenTab } from "./stores/useMantisStore";
 import { UnifiedAssistantPanel } from "./components/UnifiedAssistantPanel";
 import { TerminalTabsPanel } from "./components/TerminalTabsPanel";
@@ -614,7 +614,7 @@ function PhaseOneApp() {
 }
 
 function ModelHealthPill() {
-  const [health, setHealth] = useState<{ status: "ok" | "error"; cause?: string; latencyMs?: number }>({ status: "error", cause: "checking" });
+  const [health, setHealth] = useState<ModelHealth>({ status: "error", cause: "checking" });
   useEffect(() => {
     const onHealth = (event: Event) => { const detail = (event as CustomEvent<typeof health>).detail; if (detail) setHealth(detail); };
     window.addEventListener("mantis:model-health", onHealth);

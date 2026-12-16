@@ -82,7 +82,7 @@ const MODEL_HEALTH_CACHE_KEY = "mantis-model-health";
 let modelHealthPromise: Promise<ModelHealth> | null = null;
 
 export type ModelHealth = {
-  status: "ok" | "error";
+  status: "ok" | "error" | "disabled";
   cause?: string;
   latencyMs?: number;
 };
