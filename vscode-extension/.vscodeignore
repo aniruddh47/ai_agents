@@ -1,0 +1,8 @@
+src/**
+webview/src/**
+tests/**
+.vscode/**
+node_modules/**
+*.tsbuildinfo
+*.map
+build.mjs

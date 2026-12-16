@@ -97,7 +97,7 @@ class EditService:
                     calls += 1
                     response = await self.gateway.complete(
                         messages,
-                        profile="reasoning",
+                        profile="sonnet",
                         response_format={"type": "json_object"},
                         allow_fallback=False,
                     )
@@ -109,7 +109,7 @@ class EditService:
                             calls += 1
                             response = await self.gateway.complete(
                                 messages,
-                                profile="reasoning",
+                                profile="sonnet",
                                 allow_fallback=False,
                             )
                             parsed = self._parse_json_text(response.content)

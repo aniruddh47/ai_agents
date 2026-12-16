@@ -1,37 +1,69 @@
 approved_models:
-  - qwen/qwen3.8-27b
-  - openai/gpt-oss-20b
+  - claude-haiku-5-5
+  - claude-sonnet-5-5
+  - claude-opus-5-5
 profiles:
-  general:
-    name: general
-    model_id: qwen/qwen3.8-27b
-    provider: groq
-    purpose: General question answering and business tasks
+  haiku:
+    name: haiku
+    alias: haiku
+    display_name: Claude Haiku 5.5
+    family: haiku
+    model_id: claude-haiku-5-5
+    provider: anthropic
+    purpose: High-volume, latency-sensitive explanations, summaries and routing
     approved: true
     supports_json: true
     supports_tools: true
-  coding:
-    name: coding
-    model_id: qwen/qwen3.8-27b
-    provider: groq
-    purpose: Coding and architecture
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 0.10
+    output_price_per_mtok: 0.50
+    cache_creation_price_per_mtok: 0.125
+    cache_read_price_per_mtok: 0.01
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  sonnet:
+    name: sonnet
+    alias: sonnet
+    display_name: Claude Sonnet 5.5
+    family: sonnet
+    model_id: claude-sonnet-5-5
+    provider: anthropic
+    purpose: Default software development, debugging and multi-file implementation
     approved: true
     supports_json: true
     supports_tools: true
-  reasoning:
-    name: reasoning
-    model_id: openai/gpt-oss-20b
-    provider: groq
-    purpose: Advanced reasoning and structured responses
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 2.00
+    output_price_per_mtok: 10.00
+    cache_creation_price_per_mtok: 2.50
+    cache_read_price_per_mtok: 0.10
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  opus:
+    name: opus
+    alias: opus
+    display_name: Claude Opus 5.5
+    family: opus
+    model_id: claude-opus-5-5
+    provider: anthropic
+    purpose: Complex architecture, migrations and difficult cross-module analysis
     approved: true
     supports_json: true
     supports_tools: true
-  planning:
-    name: planning
-    model_id: openai/gpt-oss-20b
-    provider: groq
-    purpose: Multi-step planning
-    approved: true
-    supports_json: true
-    supports_tools: true
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 4.00
+    output_price_per_mtok: 20.00
+    cache_creation_price_per_mtok: 5.00
+    cache_read_price_per_mtok: 0.20
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
 

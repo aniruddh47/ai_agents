@@ -41,6 +41,24 @@ class PostgresMemoryService:
             return "", []
         return content, [line.strip()[2:].strip() for line in content.splitlines() if line.strip().startswith("- ")]
 
+    def relevant_entries(self, workspace_id: str, query: str, *, limit: int = 6, max_chars: int = 4_000, explicit: bool = False) -> list[str]:
+        _, entries = self.read(workspace_id)
+        if explicit:
+            selected = entries[-max(1, limit):]
+        else:
+            tokens = [token for token in re.findall(r"[A-Za-z0-9_./-]+", query.casefold()) if len(token) > 1]
+            scored = [(sum(4 for token in tokens if token in entry.casefold()) + sum(2 for token in tokens if token.rsplit('/', 1)[-1] in entry.casefold()), index, entry) for index, entry in enumerate(entries)]
+            selected = [entry for score, index, entry in sorted(scored, key=lambda item: (-item[0], -item[1])) if score > 0][:max(1, limit)]
+        result: list[str] = []
+        used = 0
+        for entry in selected:
+            remaining = max_chars - used
+            if remaining <= 0:
+                break
+            result.append(entry[:remaining])
+            used += len(result[-1])
+        return result
+
     def list_proposals(self, workspace_id: str) -> list[MemoryProposal]:
         key, _ = self._key(workspace_id)
         with self.database.connection() as connection:
@@ -210,10 +228,19 @@ class PostgresCodeIndexService(CodeIndexService):
             results.append(SearchResult(path=row["path"], line=row["line_start"] + offset, preview=lines[offset][:500] if lines else ""))
         return results
 
-    def symbols(self, workspace_id: str, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
+    def symbols(self, workspace_id: str, query: str = "", *, kind: str | None = None, path: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         key = _workspace_key(self.workspace_service.root_for(workspace_id).resolve())
+        filters = ["workspace_key=%s", "name ILIKE %s"]
+        values: list[Any] = [key, f"%{query}%"]
+        if kind:
+            filters.append("kind=%s")
+            values.append(kind)
+        if path:
+            filters.append("path=%s")
+            values.append(path.replace("\\", "/"))
+        values.append(limit)
         with self.database.connection() as connection:
-            rows = connection.execute("SELECT path,name,kind,line_number AS line,column_number AS column,signature,container FROM code_index_symbols WHERE workspace_key=%s AND name ILIKE %s ORDER BY name,path,line_number LIMIT %s", (key, f"%{query}%", limit)).fetchall()
+            rows = connection.execute(f"SELECT path,name,kind,line_number AS line,column_number AS column,signature,container FROM code_index_symbols WHERE {' AND '.join(filters)} ORDER BY name,path,line_number LIMIT %s", tuple(values)).fetchall()
         return [dict(row) for row in rows]
 
     def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:

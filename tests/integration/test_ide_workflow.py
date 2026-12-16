@@ -76,7 +76,7 @@ def test_chat_works_without_open_workspace():
     client = TestClient(create_app(settings=Settings(groq_api_key=None), gateway=MockMantisGateway()))
     response = client.post("/api/v1/development/chat", json={"task_id": "no-workspace", "task": "Hi", "mode": "ask"})
     assert response.status_code == 200
-    assert response.json()["model_used"] == "qwen/qwen3.8-27b"
+    assert response.json()["model_used"] == "claude-sonnet-5-5"
     assert response.json()["answer"] == "Hi! How can I help you today?"
 
 

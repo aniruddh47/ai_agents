@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -128,6 +129,70 @@ class ConversationService:
             )
             connection.execute("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (_now(), conversation_id))
         return self.get(conversation_id)
+
+    def get_for_workspace(self, conversation_id: str, workspace_id: str | None) -> Conversation:
+        """Load a conversation only when its workspace binding matches.
+
+        A conversation is a capability-scoped record, not a global prompt cache.
+        Callers must validate the binding before using its messages as model input.
+        """
+        conversation = self.get(conversation_id)
+        if conversation.workspace_id != workspace_id:
+            raise KeyError("conversation_workspace_mismatch")
+        return conversation
+
+    def relevant_messages(
+        self,
+        conversation_id: str | None,
+        workspace_id: str | None,
+        *,
+        current_message: str = "",
+        supplied: list[dict[str, str]] | None = None,
+        max_messages: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[dict[str, str]]:
+        """Return deterministic, redacted, bounded history for one request.
+
+        Persisted history is authoritative when a conversation ID is supplied.
+        Client-supplied history is only used to cover the small race between the
+        UI's append request and its subsequent chat/agent request. Exact duplicate
+        messages and the current prompt are removed.
+        """
+        message_limit = max_messages or int(os.environ.get("MANTIS_HISTORY_MAX_MESSAGES", "20"))
+        char_limit = max_chars or int(os.environ.get("MANTIS_HISTORY_MAX_CHARS", "12000"))
+        persisted: list[dict[str, str]] = []
+        if conversation_id:
+            conversation = self.get_for_workspace(conversation_id, workspace_id)
+            persisted = [{"role": item.role, "content": _redact(item.content)} for item in conversation.messages]
+        candidates = persisted + [
+            {"role": item.get("role", "user"), "content": _redact(str(item.get("content", "")))}
+            for item in (supplied or [])
+            if item.get("role") in {"user", "assistant"} and str(item.get("content", "")).strip()
+        ]
+        current = " ".join(current_message.strip().split())
+        seen: set[tuple[str, str]] = set()
+        unique: list[dict[str, str]] = []
+        for item in candidates:
+            content = item["content"].strip()
+            key = (item["role"], content)
+            if not content or key in seen:
+                continue
+            if current and " ".join(content.split()) == current:
+                continue
+            seen.add(key)
+            unique.append({"role": item["role"], "content": content})
+        selected: list[dict[str, str]] = []
+        used = 0
+        for item in reversed(unique):
+            remaining = char_limit - used
+            if remaining <= 0:
+                break
+            content = item["content"][:remaining]
+            selected.append({"role": item["role"], "content": content})
+            used += len(content)
+            if len(selected) >= message_limit:
+                break
+        return list(reversed(selected))
 
     @staticmethod
     def _from_row(row: sqlite3.Row, messages: list[ConversationMessage]) -> Conversation:

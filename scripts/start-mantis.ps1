@@ -6,6 +6,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+$script:supervisorMutex = New-Object System.Threading.Mutex($false, "Local\MantisA06StartupSupervisor")
+$script:supervisorMutexOwned = $false
+try {
+    try {
+        $script:supervisorMutexOwned = $script:supervisorMutex.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $script:supervisorMutexOwned = $true
+    }
+    if (-not $script:supervisorMutexOwned) {
+        $script:supervisorMutex.Dispose()
+        throw "Another Mantis startup supervisor is already running. Stop it before starting a new one."
+    }
+} catch {
+    if ($null -ne $script:supervisorMutex) { $script:supervisorMutex.Dispose() }
+    throw
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\")).Path
 $python = Join-Path $root ".venv\Scripts\python.exe"
 $frontend = Join-Path $root "frontend\mantis"
@@ -122,4 +138,8 @@ try {
 finally {
     if (Test-Path $runtimeFile) { Remove-Item -LiteralPath $runtimeFile -Force -ErrorAction SilentlyContinue }
     Stop-MantisProcesses
+    if ($script:supervisorMutexOwned) {
+        $script:supervisorMutex.ReleaseMutex()
+        $script:supervisorMutex.Dispose()
+    }
 }
