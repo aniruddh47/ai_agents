@@ -238,6 +238,7 @@ async def workspace_ai_analysis(workspace_id: str, feature: str, payload: Coding
         context, context_files = request.app.state.context_service.build_context(
             workspace_id,
             current_file=payload.path,
+            current_content=payload.current_content,
             selection=payload.selection,
             context_refs=context_refs,
             terminal_output=payload.terminal_output,

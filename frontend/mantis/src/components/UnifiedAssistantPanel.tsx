@@ -377,6 +377,7 @@ export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: 
           const result = await api.workspaceAIAnalysis(workspaceId, aiFeature, {
             query: slash?.text ?? "",
             path: active?.path,
+            current_content: active?.content.slice(0, 20_000),
             selection: selection || (active?.dirty ? active.content.slice(0, 20_000) : undefined),
             context_refs: currentContext,
           });

@@ -483,6 +483,7 @@ class InlineCompletionRequest(BaseModel):
 class CodingAnalysisRequest(BaseModel):
     query: str = Field(default="", max_length=4_000)
     path: str | None = Field(default=None, max_length=4_000)
+    current_content: str | None = Field(default=None, max_length=20_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)

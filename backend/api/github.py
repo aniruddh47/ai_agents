@@ -65,8 +65,8 @@ class IssueChange(BaseModel):
     repository: str
     number: int
     state: str = "open"
-    title: str = ""
-    body: str = ""
+    title: str | None = None
+    body: str | None = None
     labels: list[str] | None = None
     assignees: list[str] | None = None
     confirmed: bool = False

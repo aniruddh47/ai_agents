@@ -386,13 +386,13 @@ class GitHubIntegration:
         item = await self.api("POST", self._repo_path(repository) + "/issues", json={"title": title, "body": body, "labels": labels, "assignees": assignees})
         return {"number": item["number"], "title": item["title"], "state": item["state"], "html_url": item["html_url"]}
 
-    async def update_issue(self, repository: str, number: int, state: str, title: str = "", body: str = "", labels: list[str] | None = None, assignees: list[str] | None = None) -> dict[str, Any]:
+    async def update_issue(self, repository: str, number: int, state: str, title: str | None = None, body: str | None = None, labels: list[str] | None = None, assignees: list[str] | None = None) -> dict[str, Any]:
         if state not in {"open", "closed"}:
             raise GitHubIntegrationError("Issue state must be open or closed")
         values: dict[str, Any] = {"state": state}
-        if title:
+        if title is not None:
             values["title"] = title
-        if body:
+        if body is not None:
             values["body"] = body
         if labels is not None:
             values["labels"] = labels
