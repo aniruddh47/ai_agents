@@ -1,15 +1,11 @@
-"""Shared PostgreSQL storage for multi-user Mantis deployments."""
+"""Optional PostgreSQL storage for Mantis deployments."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
-import psycopg
-from psycopg.rows import dict_row
-from psycopg import sql
-
-from backend.core.config import DatabaseSettings
+from backend.core.config import DatabaseSettings, Settings
 from backend.core.exceptions import ConfigurationError
 
 
@@ -78,7 +74,6 @@ CREATE TABLE IF NOT EXISTS code_symbols (
     container TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (workspace_key, path) REFERENCES code_files(workspace_key, path) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS code_symbols_lookup_idx ON code_symbols(workspace_key, name, kind);
 
 CREATE TABLE IF NOT EXISTS code_chunks (
     chunk_id BIGSERIAL PRIMARY KEY,
@@ -91,8 +86,6 @@ CREATE TABLE IF NOT EXISTS code_chunks (
     search_vector TSVECTOR NOT NULL DEFAULT ''::tsvector,
     FOREIGN KEY (workspace_key, path) REFERENCES code_files(workspace_key, path) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS code_chunks_lookup_idx ON code_chunks(workspace_key, path);
-CREATE INDEX IF NOT EXISTS code_chunks_search_idx ON code_chunks USING GIN(search_vector);
 
 CREATE TABLE IF NOT EXISTS code_indexes (
     workspace_key TEXT PRIMARY KEY,
@@ -145,37 +138,63 @@ CREATE INDEX IF NOT EXISTS diagnostics_created_idx ON diagnostics(created_at DES
 
 
 class PostgresDatabase:
-    def __init__(self, settings: DatabaseSettings, database_url: str | None = None):
+    def __init__(self, settings: Settings | DatabaseSettings):
         self.settings = settings
-        if not database_url and not settings.password:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
             raise ConfigurationError(
-                "PostgreSQL password is missing. Set DB_PASS or MANTIS_DB_PASSWORD in .env."
+                "PostgreSQL was selected but psycopg is not installed. Install requirements-postgresql.txt."
+            ) from exc
+
+        self._psycopg = psycopg
+        self._dict_row = dict_row
+
+        if isinstance(settings, Settings):
+            self.database_url = settings.database_url
+            self.host = settings.database_host
+            self.port = settings.database_port
+            self.database = settings.database_name
+            self.user = settings.database_user
+            self.password = settings.database_password
+            self.database_schema = settings.database_schema
+        else:
+            self.database_url = settings.url
+            self.host = settings.host
+            self.port = settings.port
+            self.database = settings.database
+            self.user = settings.user
+            self.password = settings.password
+            self.database_schema = settings.database_schema
+
+        password = self.password.get_secret_value() if self.password else None
+        if not self.database_url and not password:
+            raise ConfigurationError(
+                "PostgreSQL was selected but no password is configured. Set DATABASE_URL or DATABASE_PASSWORD."
             )
-        self.connection_kwargs = {
-            "host": settings.host,
-            "port": settings.port,
-            "dbname": settings.database,
-            "user": settings.user,
-            "password": settings.password.get_secret_value() if settings.password else None,
-            "sslmode": settings.sslmode,
+        self.connection_kwargs: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "dbname": self.database,
+            "user": self.user,
+            "password": password,
             "row_factory": dict_row,
         }
-        self.database_url = database_url
         self.initialize()
 
     @contextmanager
-    def connection(self) -> Iterator[psycopg.Connection]:
+    def connection(self) -> Iterator[Any]:
         connection = (
-            psycopg.connect(self.database_url, row_factory=dict_row)
+            self._psycopg.connect(self.database_url, row_factory=self._dict_row)
             if self.database_url
-            else psycopg.connect(**self.connection_kwargs)
+            else self._psycopg.connect(**self.connection_kwargs)
         )
         try:
-            connection.execute(
-                sql.SQL("SET search_path TO {}, public").format(
-                    sql.Identifier(self.settings.database_schema)
-                )
-            )
+            with connection.cursor() as cursor:
+                identifier = self._psycopg.sql.Identifier(self.database_schema)
+                cursor.execute(self._psycopg.sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(identifier))
+                cursor.execute(self._psycopg.sql.SQL("SET search_path TO {}, public").format(identifier))
             yield connection
             connection.commit()
         except Exception:
@@ -186,9 +205,4 @@ class PostgresDatabase:
 
     def initialize(self) -> None:
         with self.connection() as connection:
-            connection.execute(
-                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                    sql.Identifier(self.settings.database_schema)
-                )
-            )
             connection.execute(SCHEMA_SQL)

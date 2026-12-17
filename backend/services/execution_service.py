@@ -65,9 +65,14 @@ class ExecutionSession:
 
 
 class ExecutionService:
-    timeout_seconds = 10.0
+    # Interactive programs may pause at input() while the user is typing.
+    # The Stop control remains available for long-running programs.
+    timeout_seconds = 120.0
     max_output_chars = 20_000
-    supported_suffixes = {".py", ".js", ".mjs", ".cjs"}
+    supported_suffixes = {
+        ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx",
+        ".java", ".go", ".rb", ".php", ".ps1", ".sh", ".bash",
+    }
 
     def __init__(self, workspace_service: WorkspaceService, task_service: TaskService | None = None):
         self.workspace_service = workspace_service
@@ -77,17 +82,48 @@ class ExecutionService:
         suffix = path.suffix.lower()
         if suffix == ".py":
             return [sys.executable, "-u", str(source_path)], "python"
-        node = shutil.which("node")
-        if not node:
-            raise ExecutionError("Node.js is not installed or is not available on PATH", code="runtime_unavailable")
-        return [node, str(source_path)], "javascript"
+        if suffix in {".js", ".mjs", ".cjs"}:
+            runtime = shutil.which("node")
+            command = [runtime, str(source_path)] if runtime else None
+            language = "javascript"
+        elif suffix in {".ts", ".mts", ".cts", ".tsx", ".jsx"}:
+            runtime = shutil.which("npx")
+            command = [runtime, "--no-install", "tsx", str(source_path)] if runtime else None
+            language = "typescript"
+        elif suffix == ".java":
+            runtime = shutil.which("java")
+            command = [runtime, str(source_path)] if runtime else None
+            language = "java"
+        elif suffix == ".go":
+            runtime = shutil.which("go")
+            command = [runtime, "run", str(source_path)] if runtime else None
+            language = "go"
+        elif suffix == ".rb":
+            runtime = shutil.which("ruby")
+            command = [runtime, str(source_path)] if runtime else None
+            language = "ruby"
+        elif suffix == ".php":
+            runtime = shutil.which("php")
+            command = [runtime, str(source_path)] if runtime else None
+            language = "php"
+        elif suffix == ".ps1":
+            runtime = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+            command = [runtime, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(source_path)] if runtime else None
+            language = "powershell"
+        else:
+            runtime = shutil.which("bash") or shutil.which("sh")
+            command = [runtime, str(source_path)] if runtime else None
+            language = "shell"
+        if not command:
+            raise ExecutionError(f"The runtime for {language} is not installed or is not available on PATH", code="runtime_unavailable")
+        return command, language
 
     async def start(self, workspace_id: str, relative_path: str, content: str) -> ExecutionSession:
         path = self.workspace_service.safe_path(workspace_id, relative_path, must_exist=True)
         if not path.is_file():
             raise ExecutionError("Only files can be executed", code="not_a_file")
         if path.suffix.lower() not in self.supported_suffixes:
-            raise ExecutionError("Mantis currently runs Python and JavaScript files only", code="unsupported_language")
+            raise ExecutionError("This file type is not directly executable. Use the integrated terminal or configure a task.", code="unsupported_language")
         if len(content.encode("utf-8")) > self.workspace_service.max_read_bytes:
             raise ExecutionError("File exceeds the Mantis execution size limit", code="file_too_large")
 

@@ -36,10 +36,24 @@ class HistoryService:
             return []
 
     def _save(self, workspace_id: str, records: list[dict]) -> None:
-        path = self._file(workspace_id)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
+        payload = json.dumps(records, ensure_ascii=False)
+        candidates = [self.storage_path]
+        fallback = Path(tempfile.gettempdir()) / "Mantis" / "history"
+        if fallback != self.storage_path:
+            candidates.append(fallback)
+        last_error: OSError | None = None
+        for storage_path in candidates:
+            try:
+                storage_path.mkdir(parents=True, exist_ok=True)
+                path = storage_path / self._file(workspace_id).name if storage_path != self.storage_path else self._file(workspace_id)
+                temporary = path.with_suffix(".tmp")
+                temporary.write_text(payload, encoding="utf-8")
+                temporary.replace(path)
+                self.storage_path = storage_path
+                return
+            except (OSError, PermissionError) as exc:
+                last_error = exc
+        raise WorkspaceError("Local history storage is unavailable", code="history_unavailable") from last_error
 
     def record(self, workspace_id: str, relative_path: str, content: str) -> dict:
         path = self.workspace_service.safe_path(workspace_id, relative_path)

@@ -113,7 +113,8 @@ class LocalSessionMiddleware:
                 await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
                 await send({"type": "http.response.body", "body": body})
                 return
-            if path in {"/api/v1/models/test", "/api/v1/development/chat", "/api/v1/development/edit/propose", "/api/v1/development/agent/start"} and self._rate_limited(headers.get("x-development-token", ""), time.monotonic()):
+            model_route = path in {"/api/v1/models/test", "/api/v1/development/chat", "/api/v1/development/edit/propose", "/api/v1/development/agent/start"} or (path.startswith("/api/v1/development/agent/") and path.endswith("/debug/retry"))
+            if model_route and self._rate_limited(headers.get("x-development-token", ""), time.monotonic()):
                 body = b'{"detail":"Model request rate limit exceeded"}'
                 await send({"type": "http.response.start", "status": 429, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"retry-after", b"60")]})
                 await send({"type": "http.response.body", "body": body})

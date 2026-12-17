@@ -76,4 +76,13 @@ def test_chat_works_without_open_workspace():
     client = TestClient(create_app(settings=Settings(groq_api_key=None), gateway=MockMantisGateway()))
     response = client.post("/api/v1/development/chat", json={"task_id": "no-workspace", "task": "Hi", "mode": "ask"})
     assert response.status_code == 200
-    assert response.json()["model_used"] == "openai/gpt-oss-20b"
+    assert response.json()["model_used"] == "claude-sonnet-5-5"
+    assert response.json()["answer"] == "Hi! How can I help you today?"
+
+
+def test_chat_greeting_responses_are_context_appropriate():
+    client = TestClient(create_app(settings=Settings(groq_api_key=None), gateway=MockMantisGateway()))
+    thanks = client.post("/api/v1/development/chat", json={"task_id": "thanks", "task": "thanks bhai", "mode": "ask"})
+    good = client.post("/api/v1/development/chat", json={"task_id": "good", "task": "good", "mode": "ask"})
+    assert thanks.json()["answer"].startswith("You’re welcome!")
+    assert good.json()["answer"].startswith("Great!")

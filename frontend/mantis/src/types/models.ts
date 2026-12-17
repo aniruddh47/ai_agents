@@ -175,7 +175,8 @@ export interface ChangeSet {
 
 export interface AgentTask {
   task_id: string;
-  status: "running" | "pending_plan" | "awaiting_user" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
+  conversation_id?: string | null;
+  status: "queued" | "running" | "waiting_for_provider" | "waiting_for_user" | "waiting_for_approval" | "paused" | "pending_plan" | "awaiting_user" | "pending_command" | "pending_approval" | "applied" | "completed" | "rejected" | "cancelled" | "failed";
   progress: string[];
   plan: string;
   changes: ChangeSet | null;
@@ -189,6 +190,18 @@ export interface AgentTask {
   model_used?: string | null;
   memory_proposals: MemoryProposal[];
   memory_error?: string | null;
+  context_files_used?: string[];
+  memory_used?: number;
+  symbols_found?: number;
+  verification_status?: "not_applicable" | "passed" | "failed" | "pending";
+  debug_stage?: "idle" | "investigating" | "diagnosed" | "correcting" | "verifying";
+  diagnostics?: Array<{ id?: string; severity?: string; message: string }>;
+  correction_attempt?: number;
+  correction_budget?: { max_total_attempts?: number };
+  affected_files?: string[];
+  verification_command?: string[];
+  remaining_failures?: string[];
+  checkpoint_available?: boolean;
 }
 
 export interface AgentCommand {

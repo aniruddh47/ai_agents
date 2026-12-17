@@ -1,0 +1,13 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Mantis: Build extension",
+      "type": "shell",
+      "command": "npm.cmd run build",
+      "options": { "cwd": "${workspaceFolder}/vscode-extension" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "$tsc"
+    }
+  ]
+}

@@ -6,16 +6,21 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import secrets
 import hmac
+import tempfile
+import os
 
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
-from backend.core.config import PROJECT_ROOT, Settings, get_database_settings, get_settings
+from backend.core.config import PROJECT_ROOT, Settings, get_model_catalog, get_settings
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
+from backend.providers.mock_provider import MockProvider
 from backend.services.context_service import ContextService
+from backend.services.code_index_service import CodeIndexService
+from backend.services.workspace_index_coordinator import WorkspaceIndexCoordinator
 from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
@@ -24,16 +29,24 @@ from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
 from backend.services.agent_service import AgentService
+from backend.services.agent_task_store import AgentTaskStore
+from backend.services.run_store import RunStore
+from backend.services.run_workspace import RunWorkspaceManager
 from backend.services.git_service import GitService
 from backend.services.terminal_service import TerminalService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.lsp_service import LspService
+from backend.services.debugger_service import DebuggerService
+from backend.services.test_explorer_service import TestExplorerService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.memory_service import MemoryService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.code_index_service import CodeIndexService
 from backend.services.diagnostics_service import DiagnosticsService
+from backend.services.memory_service import MemoryService
+from backend.services.postgres_database import PostgresDatabase
+from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import (
@@ -95,21 +108,18 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
-    database_config = get_database_settings()
-    synchronization = (
-        runtime_settings.database_synchronization
-        if runtime_settings.database_synchronization is not None
-        else database_config.synchronization
+    # Extension-managed offline sessions must use the deterministic provider in
+    # the main API process as well as worker processes. This is opt-in and does
+    # not alter normal configured-provider startup.
+    runtime_gateway = gateway or (
+        ModelGateway(MockProvider(), settings=runtime_settings, catalog=get_model_catalog())
+        if os.environ.get("MANTIS_OFFLINE_MODE") == "1"
+        else ModelGateway(settings=runtime_settings)
     )
-    postgres = (
-        PostgresDatabase(database_config, runtime_settings.database_url)
-        if synchronization and database_config.backend == "postgresql"
-        else None
-    )
-    runtime_gateway = gateway or ModelGateway(settings=runtime_settings)
+    postgres = PostgresDatabase(runtime_settings) if runtime_settings.database_backend == "postgresql" else None
     configured_roots = None
     if runtime_settings.mantis_workspace_roots:
         configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
@@ -134,40 +144,54 @@ def create_app(
     app.add_middleware(LocalSessionMiddleware, session_token=session_token, allowed_origins=allowed_origins)
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
+    app.state.model_router = getattr(runtime_gateway, "model_router", None)
+    app.state.spending_manager = getattr(runtime_gateway, "spending_manager", None)
     app.state.registry = build_registry(runtime_gateway, development_agent)
     app.state.workspace_service = workspace_service
     app.state.code_runner = CodeRunner(workspace_service)
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
-    app.state.checkpoint_service = (
-        PostgresCheckpointService(workspace_service, postgres)
-        if postgres
-        else CheckpointService(workspace_service)
-    )
+    app.state.checkpoint_service = CheckpointService(workspace_service, checkpoint_storage_path)
     app.state.edit_service = EditService(runtime_gateway, workspace_service)
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
-    app.state.memory_service = (
-        PostgresMemoryService(workspace_service, postgres)
-        if postgres
-        else MemoryService(workspace_service, memory_db_path)
-    )
-    app.state.code_index = (
-        PostgresCodeIndexService(workspace_service, postgres)
-        if postgres
-        else CodeIndexService(workspace_service, code_index_db_path)
+    code_index = PostgresCodeIndexService(workspace_service, postgres) if postgres else CodeIndexService(workspace_service, code_index_db_path)
+    memory_service = PostgresMemoryService(workspace_service, postgres) if postgres else MemoryService(workspace_service, memory_db_path)
+    # Injected gateways are used by deterministic tests. Keep their run
+    # journals isolated unless a test explicitly supplies a database path;
+    # production uses the durable default below.
+    if gateway is not None and run_db_path is None:
+        run_db_path = Path(tempfile.gettempdir()) / f"mantis-test-runs-{secrets.token_hex(8)}.sqlite3"
+    worker_mode = bool(
+        getattr(runtime_gateway, "is_live_provider", False)
+        and (runtime_settings.development_agent_provider != "anthropic" or runtime_settings.anthropic_live_calls_enabled)
+    ) if worker_mode is None else worker_mode
+    run_workspace_manager = RunWorkspaceManager(
+        (Path(str(run_db_path) + ".runs")) if run_db_path is not None else None
     )
     app.state.agent_service = AgentService(
         runtime_gateway,
         workspace_service,
         app.state.edit_service,
         app.state.git_service,
-        app.state.memory_service,
-        PostgresAgentTaskStore(postgres) if postgres else AgentTaskStore(agent_task_db_path),
-        app.state.code_index,
+        AgentTaskStore(agent_task_db_path),
+        RunStore(run_db_path),
+        worker_mode=worker_mode,
+        run_workspace_manager=run_workspace_manager,
+        code_index=code_index,
+        memory_service=memory_service,
     )
     app.state.terminal_service = TerminalService(workspace_service)
     app.state.lsp_service = LspService(workspace_service)
+    # These services are extension-facing capabilities: the VS Code client
+    # can use Test Explorer over HTTP and Python debugging over DAP/WebSocket.
+    # They remain workspace-scoped and do not alter the existing agent loop.
+    app.state.test_explorer = TestExplorerService(workspace_service)
+    app.state.debugger_service = DebuggerService(workspace_service)
+    app.state.code_index = code_index
+    app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)
+    app.state.memory_service = memory_service
     app.state.context_service = ContextService(workspace_service, app.state.code_index)
+    app.state.context_service.set_memory_service(app.state.memory_service)
     app.state.productivity_service = ProductivityService(workspace_service)
     app.state.history_service = (
         PostgresHistoryService(workspace_service, postgres)
@@ -186,15 +210,45 @@ def create_app(
     )
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
+    app.state.startup_ready = False
     app.include_router(development_router)
+
+    @app.on_event("startup")
+    async def start_agent_supervisor() -> None:
+        app.state.agent_service.startup()
+        app.state.startup_ready = True
+        # Health checks are network operations. Keep automated/offline startup
+        # deterministic; production launchers can opt in explicitly.
+        if os.environ.get("MANTIS_STARTUP_HEALTH_CHECK") == "1" and runtime_gateway.is_live_provider and runtime_settings.anthropic_live_calls_enabled and runtime_settings.is_live_provider_configured:
+            app.state.model_health = await runtime_gateway.health_check(force=True)
+
+    @app.on_event("shutdown")
+    async def stop_agent_supervisor() -> None:
+        await app.state.index_coordinator.shutdown()
+        await app.state.agent_service.shutdown()
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return HealthResponse(
             status="ok",
             environment=runtime_settings.app_env,
-            provider=runtime_settings.model_provider,
+            # Report the effective adapter. Offline extension sessions use
+            # MockProvider even though the configured production provider
+            # remains Anthropic.
+            provider=runtime_gateway.provider_name,
         )
+
+    @app.get("/health/live")
+    async def live_health() -> dict[str, str]:
+        """Cheap process liveness probe; never touches workspace or provider state."""
+        return {"status": "ok", "service": "mantis", "provider": runtime_gateway.provider_name}
+
+    @app.get("/health/ready")
+    async def ready_health() -> dict[str, str]:
+        """Readiness reflects startup initialization, not background indexing."""
+        if not app.state.startup_ready:
+            raise HTTPException(status_code=503, detail={"code": "startup_incomplete", "message": "Mantis startup is still in progress."})
+        return {"status": "ready", "service": "mantis", "provider": runtime_gateway.provider_name}
 
     @app.get("/api/v1/session")
     async def session() -> dict[str, str]:
@@ -207,13 +261,33 @@ def create_app(
             "profiles": [
                 {
                     "name": name,
+                    "alias": profile.alias or name,
                     "model_id": profile.model_id,
                     "provider": profile.provider,
+                    "display_name": profile.display_name or name.title(),
+                    "family": profile.family,
                     "purpose": profile.purpose,
+                    "context_capacity": profile.context_capacity,
+                    "max_output_tokens": profile.max_output_tokens,
+                    "supports_streaming": profile.supports_streaming,
+                    "supports_tools": profile.supports_tools,
+                    "supports_vision": profile.supports_vision,
+                    "supports_json": profile.supports_json,
+                    "supports_reasoning": profile.supports_reasoning,
+                    "pricing": {
+                        "input_per_mtok": str(profile.input_price_per_mtok),
+                        "output_per_mtok": str(profile.output_price_per_mtok),
+                        "cache_creation_per_mtok": str(profile.cache_creation_price_per_mtok),
+                        "cache_read_per_mtok": str(profile.cache_read_price_per_mtok),
+                    },
                     "approved": profile.approved and profile.model_id in catalog.approved_models,
                 }
                 for name, profile in catalog.profiles.items()
-            ]
+            ],
+            "provider": runtime_settings.development_agent_provider,
+            "live_calls_enabled": runtime_settings.anthropic_live_calls_enabled,
+            "routing_mode": runtime_settings.anthropic_model_routing,
+            "spending": runtime_gateway.spending_manager.snapshot() if hasattr(runtime_gateway, "spending_manager") else {},
         }
 
     @app.get("/api/v1/agents")

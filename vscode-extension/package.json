@@ -1,0 +1,173 @@
+{
+  "name": "mantis",
+  "displayName": "Mantis",
+  "description": "AI-powered development assistant",
+  "version": "0.1.0",
+  "publisher": "mantis-local",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other", "Machine Learning"],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:mantis.assistantView",
+    "onCommand:mantis.openChat",
+    "onCommand:mantis.newChat",
+    "onCommand:mantis.checkBackend",
+    "onCommand:mantis.retryConnection",
+    "onCommand:mantis.startBackend",
+    "onCommand:mantis.restartBackend",
+    "onCommand:mantis.stopBackend",
+    "onCommand:mantis.showLogs",
+    "onCommand:mantis.showDiagnostics",
+    "onCommand:mantis.testBackendConnectivity",
+    "onCommand:mantis.selectWorkspace",
+    "onCommand:mantis.openSettings",
+    "onCommand:mantis.addSelection"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mantis",
+          "title": "Mantis",
+          "icon": "media/mantis.svg"
+        }
+      ]
+    },
+    "views": {
+      "mantis": [
+        {
+          "id": "mantis.assistantView",
+          "name": "Assistant",
+          "type": "webview",
+          "visibility": "visible"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "mantis.openChat", "title": "Mantis: Open Chat" },
+      { "command": "mantis.newChat", "title": "Mantis: New Chat" },
+      { "command": "mantis.checkBackend", "title": "Mantis: Check Backend Status" },
+      { "command": "mantis.retryConnection", "title": "Mantis: Retry Connection" },
+      { "command": "mantis.startBackend", "title": "Mantis: Start Backend" },
+      { "command": "mantis.restartBackend", "title": "Mantis: Restart Managed Backend" },
+      { "command": "mantis.stopBackend", "title": "Mantis: Stop Owned Backend" },
+      { "command": "mantis.showLogs", "title": "Mantis: Show Logs" },
+      { "command": "mantis.showDiagnostics", "title": "Mantis: Show Diagnostics" },
+      { "command": "mantis.testBackendConnectivity", "title": "Mantis: Test Backend Connectivity" },
+      { "command": "mantis.selectWorkspace", "title": "Mantis: Select Workspace" },
+      { "command": "mantis.openSettings", "title": "Mantis: Open Settings" },
+      { "command": "mantis.addSelection", "title": "Mantis: Add Selection to Chat" }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "mantis.addSelection",
+          "group": "navigation@10",
+          "when": "editorHasSelection"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Mantis",
+      "properties": {
+        "mantis.backend.mode": {
+          "type": "string",
+          "enum": ["managed", "existing"],
+          "enumDescriptions": ["Start the trusted local Mantis backend from this extension.", "Connect to an already running local Mantis backend."],
+          "default": "managed",
+          "description": "How the VS Code extension connects to Mantis."
+        },
+        "mantis.backend.installationDirectory": {
+          "type": "string",
+          "default": "",
+          "description": "Trusted Mantis backend directory. Empty uses the repository parent of this extension."
+        },
+        "mantis.backend.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Trusted Python interpreter. Empty uses .venv/Scripts/python.exe under the backend directory."
+        },
+        "mantis.backend.url": {
+          "type": "string",
+          "default": "http://127.0.0.1:8001",
+          "description": "Existing local backend URL when backend.mode is existing."
+        },
+        "mantis.backend.port": {
+          "type": "number",
+          "default": 8001,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Preferred loopback port for a managed backend. A free port is selected if occupied."
+        },
+        "mantis.backend.startupTimeoutSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 5,
+          "maximum": 120,
+          "description": "Maximum time to wait for backend readiness."
+        },
+        "mantis.backend.healthCheckIntervalSeconds": {
+          "type": "number",
+          "default": 0.5,
+          "minimum": 0.1,
+          "maximum": 30,
+          "description": "Interval used while waiting for backend readiness."
+        },
+        "mantis.backend.healthRequestTimeoutMilliseconds": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 100,
+          "maximum": 10000,
+          "description": "Timeout for an individual loopback health request."
+        },
+        "mantis.backend.shutdownTimeoutMilliseconds": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 100,
+          "maximum": 10000,
+          "description": "Maximum wait for an owned backend process to close."
+        },
+        "mantis.backend.automaticRestart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Restart an owned backend after an unexpected exit, subject to the bounded attempt limit."
+        },
+        "mantis.backend.maxAutomaticRestartAttempts": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Maximum bounded restart attempts after an unexpected owned backend exit."
+        },
+        "mantis.backend.offlineTestMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start managed backends with paid model calls disabled and MockProvider enabled."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "compile": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "package": "npm run build && npx --yes @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/vscode": "^1.96.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

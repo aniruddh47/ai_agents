@@ -9,6 +9,9 @@ from .base_provider import BaseProvider
 
 
 class MockProvider(BaseProvider):
+    name = "mock"
+    is_live = False
+
     def __init__(
         self,
         response_text: str = "Mock response",

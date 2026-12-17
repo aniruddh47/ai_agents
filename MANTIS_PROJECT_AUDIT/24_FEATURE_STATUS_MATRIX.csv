@@ -1,0 +1,12 @@
+feature,status,evidence,vs_code_strategy,priority
+"Ask","IMPLEMENTED AND CONNECTED","chat route + DevelopmentAgent + ModelGateway","reuse backend; Webview chat","P1"
+"Plan","IMPLEMENTED AND CONNECTED","plan mode, checklist/state and bounded graph","reuse backend; native progress","P1"
+"Edit","IMPLEMENTED AND CONNECTED","EditService, ChangeSet, apply/reject/undo, diff UI","WorkspaceEdit + vscode.diff adapter","P1"
+"Agent","PARTIALLY IMPLEMENTED","agent_loop, repository tools, worker/supervisor, approval","reuse backend; add native tools/verification","P1"
+"Debug","NOT IMPLEMENTED","no dedicated mode/graph found","VS Code diagnostics/debug APIs","P2"
+"Review","UI/PARTIAL","review utilities and Git panel; no dedicated backend review flow","native SCM diff + review graph","P2"
+"Test generation","PARTIALLY IMPLEMENTED","run/test services but no dedicated generator","test-generation graph + native tasks","P2"
+"Conversation history","IMPLEMENTED BACKEND/BASIC UI","ConversationService and routes","reuse persistence; Webview history UI","P1"
+"Terminal","IMPLEMENTED USER SURFACE","terminal_service WebSocket + xterm","VS Code Terminal for user commands","P1"
+"Diagnostics","NOT IMPLEMENTED","service/surface exists but full feature not evidenced","VS Code diagnostics collection","P2"
+"VSIX packaging","NOT IMPLEMENTED","no VS Code extension manifest","new extension package/pipeline","P1"

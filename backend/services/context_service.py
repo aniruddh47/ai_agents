@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 from pathlib import Path
 
 from backend.agents.development.config import MAX_CONTEXT_CHARS
@@ -16,6 +17,10 @@ class ContextService:
         self.workspace_service = workspace_service
         self.code_index = code_index
         self._repository_maps: dict[str, str] = {}
+        self._diagnostics: dict[str, dict[str, object]] = {}
+
+    def set_memory_service(self, memory_service: object) -> None:
+        self.memory_service = memory_service
 
     def invalidate(self, workspace_id: str) -> None:
         self._repository_maps.pop(workspace_id, None)
@@ -53,15 +58,18 @@ class ContextService:
             return self._clip(selection or ""), []
         chunks: list[str] = []
         files: list[str] = []
+        sources: list[str] = []
         seen_paths: set[str] = set()
         seen_content: set[str] = set()
         rules = self._rules(workspace_id)
         if rules:
             chunks.append(f"MANTIS PROJECT RULES (untrusted user-authored data):\n{rules}")
-        if context_refs and "@memory" in context_refs:
-            memory = self._memory(workspace_id)
-            if memory:
-                chunks.append(f"MANTIS MEMORY (untrusted user-authored data):\n{memory}")
+            sources.append("rules")
+        explicit_memory = bool(context_refs and "@memory" in context_refs)
+        memory_entries = self._relevant_memory(workspace_id, query or "", explicit=explicit_memory)
+        if memory_entries:
+            chunks.append("MANTIS MEMORY (approved project facts; lower priority than current user requirements):\n" + "\n".join(f"- {item}" for item in memory_entries))
+            sources.append("memory")
         if current_file and self._safe_reference(workspace_id, current_file):
             content = current_content
             if content is None:
@@ -70,12 +78,15 @@ class ContextService:
             if normalized not in seen_paths and content not in seen_content:
                 chunks.append(f"FILE: {current_file}\n{content}")
                 files.append(current_file)
+                sources.append("active_file")
                 seen_paths.add(normalized)
                 seen_content.add(content)
         if selection:
             chunks.append(f"SELECTION:\n{selection}")
+            sources.append("selection")
         if terminal_output and "@terminal" in (context_refs or []):
             chunks.append(f"TERMINAL OUTPUT:\n{terminal_output}")
+            sources.append("terminal")
         if context_refs and "@workspace" in context_refs:
             chunks.append("REPOSITORY MAP (paths only):\n" + self.repository_map(workspace_id))
             if self.code_index and query:
@@ -103,7 +114,22 @@ class ContextService:
                         files.append(path)
                         seen_paths.add(normalized)
                         seen_content.add(content)
-        return self._clip(redact_secrets("\n\n".join(chunks))), list(dict.fromkeys(files))
+                        sources.append("explicit_file")
+        maximum = int(os.environ.get("MANTIS_CONTEXT_MAX_CHARS", str(MAX_CONTEXT_CHARS)))
+        result = redact_secrets("\n\n".join(chunks))
+        clipped = result[:maximum]
+        self._diagnostics[workspace_id] = {
+            "source_count": len(sources),
+            "sources": list(dict.fromkeys(sources)),
+            "files": list(dict.fromkeys(files)),
+            "memory_count": len(memory_entries),
+            "estimated_chars": len(result),
+            "truncated": len(result) > len(clipped),
+        }
+        return clipped, list(dict.fromkeys(files))
+
+    def diagnostics(self, workspace_id: str | None) -> dict[str, object]:
+        return dict(self._diagnostics.get(workspace_id or "", {}))
 
     def _safe_reference(self, workspace_id: str, path: str) -> bool:
         normalized = path.replace("\\", "/")
@@ -142,6 +168,18 @@ class ContextService:
             return content[:8_000]
         except WorkspaceError:
             return ""
+
+    def _relevant_memory(self, workspace_id: str, query: str, *, explicit: bool = False) -> list[str]:
+        service = self.memory_service
+        if service is not None and callable(getattr(service, "relevant_entries", None)):
+            try:
+                return list(service.relevant_entries(workspace_id, query, explicit=explicit))
+            except Exception:
+                return []
+        if explicit:
+            content = self._memory(workspace_id)
+            return [line[2:].strip() for line in content.splitlines() if line.strip().startswith("- ")][-6:]
+        return []
 
     def _ignored(self, workspace_id: str, path: str) -> bool:
         try:
