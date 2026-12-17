@@ -5,9 +5,12 @@ import { MantisViewProvider } from "./views/mantisViewProvider";
 
 let activeBackend: BackendManager | undefined;
 
+declare const __MANTIS_BUILD_ID__: string | undefined;
+const buildIdentity = typeof __MANTIS_BUILD_ID__ === "undefined" ? "dev-unbundled" : __MANTIS_BUILD_ID__;
+
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("Mantis");
-  output.appendLine(`[Mantis ${new Date().toISOString()}] Extension activated. build=1.0.1-startup-fix`);
+  output.appendLine(`[Mantis ${new Date().toISOString()}] Extension activated. build=${buildIdentity} extensionPath=${context.extensionPath}`);
   const backend = new BackendManager(context, output);
   activeBackend = backend;
   const client = new MantisClient(() => backend.url, output);
@@ -17,7 +20,7 @@ export function activate(context: vscode.ExtensionContext): void {
   status.tooltip = "Mantis backend status";
 
   const updateStatus = (value = backend.currentStatus): void => {
-    const icon = value.state === "connected" ? "$(pass-filled)" : value.state === "starting" || value.state === "connecting" || value.state === "waiting" || value.state === "authenticating" || value.state === "registering-workspace" || value.state === "reconnecting" ? "$(sync~spin)" : "$(circle-slash)";
+    const icon = value.state === "connected" ? "$(pass-filled)" : value.state === "starting" || value.state === "connecting" || value.state === "waiting" || value.state === "authenticating" || value.state === "registering-workspace" || value.state === "reconnecting" || value.state === "recovering" || value.state === "degraded" ? "$(sync~spin)" : "$(circle-slash)";
     status.text = `${icon} Mantis: ${value.state}`;
     status.backgroundColor = value.state === "connected" ? undefined : new vscode.ThemeColor("statusBarItem.warningBackground");
     status.show();
@@ -57,6 +60,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (editor && !editor.selection.isEmpty) provider.setComposerContext(editor.document.getText(editor.selection));
       else void vscode.window.showInformationMessage("Select code before adding it to Mantis.");
     }),
+    ...(process.env.MANTIS_EXTENSION_TEST_MODE === "1" ? [
+      vscode.commands.registerCommand("mantis.__testExtensionHostSmoke", () => provider.runExtensionHostSmokeTest())
+    ] : []),
     vscode.workspace.onDidChangeWorkspaceFolders(() => void provider.handleWorkspaceChange()),
     vscode.workspace.onDidGrantWorkspaceTrust(() => void provider.handleWorkspaceChange())
   );

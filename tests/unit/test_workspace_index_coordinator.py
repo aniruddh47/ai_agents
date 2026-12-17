@@ -1,8 +1,12 @@
 import asyncio
 
+from fastapi.testclient import TestClient
+
 from backend.services.code_index_service import CodeIndexService
 from backend.services.workspace_index_coordinator import WorkspaceIndexCoordinator
 from backend.services.workspace_service import WorkspaceService
+from backend.core.config import Settings
+from backend.main import create_app
 
 
 def test_workspace_traversal_prunes_generated_directories_and_reports_limits(tmp_path):
@@ -42,3 +46,9 @@ def test_index_coordinator_deduplicates_and_cancels_background_jobs(tmp_path):
             await coordinator.shutdown()
 
     asyncio.run(run())
+
+
+def test_live_and_ready_health_endpoints_are_lightweight(mock_gateway):
+    with TestClient(create_app(settings=Settings(), gateway=mock_gateway)) as client:
+        assert client.get("/health/live").json()["status"] == "ok"
+        assert client.get("/health/ready").json()["status"] == "ready"

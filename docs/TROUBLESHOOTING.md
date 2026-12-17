@@ -2,20 +2,21 @@
 
 ## Backend authentication errors
 
-Restart the backend and reload the page. The session token is generated per
-backend process and is held in renderer memory (or supplied through the
-Electron preload bridge). Do not copy it into `.env` or source code.
+Restart the backend and use `Mantis: Retry Connection` in VS Code. The session
+token is generated per backend process and held by the extension host. Do not
+copy it into `.env`, the Webview or source code.
 
 ## Port already in use
 
 Inspect the listener before stopping anything:
 
 ```powershell
-Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 5173,8001
+Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 8001
 ```
 
-Use `scripts/start-mantis.ps1 -BackendPort 8011 -FrontendPort 5178` for an
-alternate pair. Stop only a session recorded by `scripts/stop-mantis.ps1`.
+Use `scripts/start-mantis.ps1 -BackendPort 8011` for an alternate backend
+port. Stop only a session recorded by `scripts/stop-mantis.ps1`. In VS Code,
+use the managed backend settings or `Mantis: Restart Managed Backend`.
 
 ## Workspace rejected
 

@@ -1,17 +1,30 @@
-# Phase 1 Architecture
+# Mantis architecture
 
 The backend is organized around one stable execution boundary:
 
 ```text
-FastAPI -> AgentRegistry -> BaseAgent -> ModelGateway -> BaseProvider -> Groq/LiteLLM
-                                              \-> MockProvider (offline tests)
+VS Code Extension -> Extension Host client -> FastAPI -> AgentRegistry
+                                      -> DevelopmentAgent -> AgentLoop
+                                      -> ModelGateway -> Anthropic / MockProvider
 ```
 
-`ModelGateway` owns profile selection, the approved-model allowlist, retries, safe fallback, JSON parsing, token telemetry, and latency measurement. Agents do not import LiteLLM or call external APIs.
+The VS Code extension owns the assistant surface, backend lifecycle, session
+authentication and workspace selection. FastAPI owns authorization, context,
+indexing, agent execution, approvals, verification, persistence and provider
+access. `ModelGateway` owns profile selection, the approved-model allowlist,
+retries, fallback policy, JSON parsing, token telemetry and latency measurement.
+Agents do not import provider SDKs or call external APIs directly.
 
-The four configured profiles are `general` and `coding` on Qwen3.8 27B, plus `reasoning` and `planning` on GPT-OSS 20B. YAML is the source of truth for model and agent metadata. LangGraph is included as a future workflow dependency; Phase 1 workflows remain intentionally minimal.
+Anthropic Haiku, Sonnet and Opus are the production profiles. MockProvider is
+used for offline tests and local extension development. Groq remains isolated
+as a legacy compatibility adapter because existing provider-contract tests and
+explicit legacy configuration still reference it; it is not the Mantis default
+and cross-provider fallback remains disabled.
 
 ## Phase 1 boundaries
 
-The sample agent is implemented. The 11 production agent packages are scaffolds. There is no frontend, production database, RAG pipeline, n8n workflow, local model download, or paid-provider integration.
+The browser IDE and Electron shell were retired in Phase 1.0.5. The backend
+does not serve static frontend files and can start without a `frontend`
+directory. The extension Webview is built independently under
+`vscode-extension/webview`.
 

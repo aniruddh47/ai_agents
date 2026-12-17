@@ -212,11 +212,11 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
-# Mantis desktop build outputs and dependencies
-frontend/mantis/node_modules/
-frontend/mantis/dist/
-frontend/mantis/dist-electron/
-frontend/mantis/.vite/
+# Mantis VS Code extension build output and local packaging/test state
+vscode-extension/node_modules/
+vscode-extension/dist/
+vscode-extension/.vscode-test/
+vscode-extension/*.vsix
 
 # Ruff stuff:
 .ruff_cache/

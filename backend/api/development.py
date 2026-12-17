@@ -172,7 +172,16 @@ def _conversation_history(request: Request, conversation_id: str | None, workspa
 
 @router.get("/health", response_model=DevelopmentHealth)
 async def development_health(request: Request) -> DevelopmentHealth:
-    return DevelopmentHealth(model_id=_configured_model_id(request), provider=str(getattr(request.app.state.gateway, "provider_name", "configured")))
+    gateway = request.app.state.gateway
+    provider = str(getattr(gateway, "provider_name", "configured"))
+    return DevelopmentHealth(
+        model_id=_configured_model_id(request),
+        provider=provider,
+        runtime_instance_id=getattr(request.app.state, "runtime_instance_id", None),
+        protocol_version=str(getattr(request.app.state, "protocol_version", "1")),
+        backend_version=getattr(request.app, "version", None),
+        offline_mode=provider == "mock",
+    )
 
 
 @router.get("/capabilities", response_model=DevelopmentCapabilities)
