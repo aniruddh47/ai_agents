@@ -9,7 +9,10 @@
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Other", "Machine Learning"],
+  "categories": [
+    "Other",
+    "Machine Learning"
+  ],
   "main": "./dist/extension.js",
   "activationEvents": [
     "onView:mantis.assistantView",
@@ -48,19 +51,58 @@
       ]
     },
     "commands": [
-      { "command": "mantis.openChat", "title": "Mantis: Open Chat" },
-      { "command": "mantis.newChat", "title": "Mantis: New Chat" },
-      { "command": "mantis.checkBackend", "title": "Mantis: Check Backend Status" },
-      { "command": "mantis.retryConnection", "title": "Mantis: Retry Connection" },
-      { "command": "mantis.startBackend", "title": "Mantis: Start Backend" },
-      { "command": "mantis.restartBackend", "title": "Mantis: Restart Managed Backend" },
-      { "command": "mantis.stopBackend", "title": "Mantis: Stop Owned Backend" },
-      { "command": "mantis.showLogs", "title": "Mantis: Show Logs" },
-      { "command": "mantis.showDiagnostics", "title": "Mantis: Show Diagnostics" },
-      { "command": "mantis.testBackendConnectivity", "title": "Mantis: Test Backend Connectivity" },
-      { "command": "mantis.selectWorkspace", "title": "Mantis: Select Workspace" },
-      { "command": "mantis.openSettings", "title": "Mantis: Open Settings" },
-      { "command": "mantis.addSelection", "title": "Mantis: Add Selection to Chat" }
+      {
+        "command": "mantis.openChat",
+        "title": "Mantis: Open Chat"
+      },
+      {
+        "command": "mantis.newChat",
+        "title": "Mantis: New Chat"
+      },
+      {
+        "command": "mantis.checkBackend",
+        "title": "Mantis: Check Backend Status"
+      },
+      {
+        "command": "mantis.retryConnection",
+        "title": "Mantis: Retry Connection"
+      },
+      {
+        "command": "mantis.startBackend",
+        "title": "Mantis: Start Backend"
+      },
+      {
+        "command": "mantis.restartBackend",
+        "title": "Mantis: Restart Managed Backend"
+      },
+      {
+        "command": "mantis.stopBackend",
+        "title": "Mantis: Stop Owned Backend"
+      },
+      {
+        "command": "mantis.showLogs",
+        "title": "Mantis: Show Logs"
+      },
+      {
+        "command": "mantis.showDiagnostics",
+        "title": "Mantis: Show Diagnostics"
+      },
+      {
+        "command": "mantis.testBackendConnectivity",
+        "title": "Mantis: Test Backend Connectivity"
+      },
+      {
+        "command": "mantis.selectWorkspace",
+        "title": "Mantis: Select Workspace"
+      },
+      {
+        "command": "mantis.openSettings",
+        "title": "Mantis: Open Settings"
+      },
+      {
+        "command": "mantis.addSelection",
+        "title": "Mantis: Add Selection to Chat"
+      }
     ],
     "menus": {
       "editor/context": [
@@ -76,8 +118,14 @@
       "properties": {
         "mantis.backend.mode": {
           "type": "string",
-          "enum": ["managed", "existing"],
-          "enumDescriptions": ["Start the trusted local Mantis backend from this extension.", "Connect to an already running local Mantis backend."],
+          "enum": [
+            "managed",
+            "existing"
+          ],
+          "enumDescriptions": [
+            "Start the trusted local Mantis backend from this extension.",
+            "Connect to an already running local Mantis backend."
+          ],
           "default": "managed",
           "description": "How the VS Code extension connects to Mantis."
         },
@@ -156,6 +204,8 @@
     "compile": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
+    "test:host": "node tests/run-extension-host.mjs",
+    "test:stability": "node tests/phase104-stability.mjs",
     "package": "npm run build && npx --yes @vscode/vsce package --no-dependencies"
   },
   "dependencies": {
@@ -167,6 +217,7 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@types/vscode": "^1.96.0",
+    "@vscode/test-electron": "^4.0.0",
     "esbuild": "^0.24.2",
     "typescript": "^5.7.2"
   }

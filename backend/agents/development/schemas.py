@@ -485,6 +485,10 @@ class DevelopmentHealth(BaseModel):
     agent_id: str = "A06"
     model_id: str
     provider: str = "configured"
+    runtime_instance_id: str | None = None
+    protocol_version: str = "1"
+    backend_version: str | None = None
+    offline_mode: bool | None = None
 
 
 class ChatResult(BaseModel):

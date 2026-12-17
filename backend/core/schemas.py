@@ -91,4 +91,8 @@ class HealthResponse(BaseModel):
     status: str
     environment: str
     provider: str
+    runtime_instance_id: str | None = None
+    protocol_version: str = "1"
+    backend_version: str | None = None
+    offline_mode: bool | None = None
 

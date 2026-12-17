@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
-import { fetchWithTimeout } from "./http";
+import { fetchWithTimeout, transportFor } from "./http";
 import { request as nodeRequest } from "node:http";
 import type { ChatResult, Conversation, WorkspaceResponse } from "../types";
 
@@ -19,6 +19,10 @@ export interface BackendHealth {
   agent_id: string;
   model_id: string;
   provider: string;
+  runtime_instance_id?: string;
+  protocol_version?: string;
+  backend_version?: string;
+  offline_mode?: boolean;
 }
 
 export interface Capabilities {
@@ -154,9 +158,10 @@ export class MantisClient {
 
   private async requestOnce<T>(path: string, init: RequestInit): Promise<T> {
     try {
-      this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP request started: ${(init.method ?? "GET").toUpperCase()} ${path}`);
+      const target = `${this.getBaseUrl()}${path}`;
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP request started: ${(init.method ?? "GET").toUpperCase()} ${path} transport=${transportFor(target)}`);
       const token = await this.session.getToken(init.signal ?? undefined);
-      const response = await fetchWithTimeout(`${this.getBaseUrl()}${path}`, {
+      const response = await fetchWithTimeout(target, {
         ...init,
         headers: { Accept: "application/json", "Content-Type": "application/json", "X-Development-Token": token, ...(init.headers ?? {}) }
       }, 30_000);
@@ -178,7 +183,7 @@ export class MantisClient {
     const started = Date.now();
     const result: ConnectivityProbe = { transport: "fetch", path, started_at: new Date(started).toISOString(), duration_ms: 0, headers_received: false, parsed: false };
     try {
-      const response = await fetchWithTimeout(`${this.getBaseUrl()}${path}`, { headers: token ? { "X-Development-Token": token } : {} }, 3_000);
+      const response = await fetchWithTimeout(`${this.getBaseUrl()}${path}`, { headers: token ? { "X-Development-Token": token } : {} }, 3_000, "fetch");
       result.status = response.status;
       result.headers_received = true;
       await response.json();

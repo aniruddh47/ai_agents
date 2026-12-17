@@ -50,6 +50,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         if (status.state === "reconnecting") this.connectionGeneration += 1;
       }
       this.post({ type: "backend", status });
+      // A recovered backend is healthy before the webview has a fresh session.
+      // Re-run the normal authenticated/workspace handshake without replaying
+      // any mutating task or paid model request.
+      if (status.state === "waiting" && !this.connectionPromise) {
+        void this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
+      }
     });
   }
 
@@ -98,6 +104,25 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] diagnostics: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /** Used only by the isolated VS Code Extension Host integration harness. */
+  public async runExtensionHostSmokeTest(): Promise<Record<string, unknown>> {
+    await this.refreshConnection();
+    if (this.backend.currentStatus.state !== "connected") throw new Error(`Extension did not reach connected state: ${this.backend.currentStatus.message ?? this.backend.currentStatus.state}`);
+    if (!this.workspaceId) throw new Error("Extension host smoke test requires a trusted workspace.");
+    const conversation = await this.client.createConversation("Extension Host smoke test", this.workspaceId);
+    const common = { workspace_id: this.workspaceId, conversation_id: conversation.conversation_id, model_profile: "general" } as const;
+    const ask = await this.client.chat({ ...common, task_id: randomUUID(), task: "Reply with a short offline smoke-test confirmation.", mode: "ask" });
+    const plan = await this.client.chat({ ...common, task_id: randomUUID(), task: "Give a two-step offline smoke-test plan.", mode: "plan" });
+    return {
+      status: this.backend.currentStatus,
+      workspace_id: this.workspaceId,
+      workspace_path: this.workspacePath,
+      conversation_id: conversation.conversation_id,
+      ask: { answer: ask.answer, model: ask.model_used, usage: ask.usage },
+      plan: { answer: plan.answer, model: plan.model_used, usage: plan.usage },
+    };
   }
 
   private async handleMessage(raw: unknown): Promise<void> {

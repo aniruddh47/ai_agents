@@ -6,6 +6,8 @@ export type BackendState =
   | "authenticating"
   | "registering-workspace"
   | "connected"
+  | "degraded"
+  | "recovering"
   | "reconnecting"
   | "unavailable"
   | "failed"
@@ -23,6 +25,9 @@ export interface BackendStatus {
   message?: string;
   provider?: string;
   attempt?: number;
+  runtimeId?: string;
+  recoveryAttempt?: number;
+  lastHealthyAt?: string;
 }
 
 export interface ConversationMessage {

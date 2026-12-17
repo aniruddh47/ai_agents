@@ -2,18 +2,19 @@
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import secrets
 import hmac
 import tempfile
 import os
+import uuid
+from datetime import datetime, timezone
 
 from backend.agents.development import DevelopmentAgent
 from backend.api.development import router as development_router
 from backend.agents.sample_agent import SampleAgent
 from backend.core.agent_registry import AgentMetadata, AgentRegistry
-from backend.core.config import PROJECT_ROOT, Settings, get_model_catalog, get_settings
+from backend.core.config import Settings, get_model_catalog, get_settings
 from backend.core.exceptions import FrameworkError
 from backend.core.schemas import HealthResponse, ModelTestRequest
 from backend.providers.model_gateway import ModelGateway
@@ -114,12 +115,17 @@ def create_app(
     development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
     session_token = secrets.token_urlsafe(32)
+    runtime_instance_id = os.environ.get("MANTIS_RUNTIME_INSTANCE_ID") or str(uuid.uuid4())
+    protocol_version = os.environ.get("MANTIS_RUNTIME_PROTOCOL_VERSION", "1")
     allowed_origins = frozenset(
         item.strip()
         for item in (runtime_settings.mantis_allowed_origins or "").replace(",", ";").split(";")
         if item.strip()
     ) or DEFAULT_ALLOWED_ORIGINS
     app.state.session_token = session_token
+    app.state.runtime_instance_id = runtime_instance_id
+    app.state.protocol_version = protocol_version
+    app.state.runtime_started_at = datetime.now(timezone.utc).isoformat()
     app.state.allowed_origins = allowed_origins
     app.add_middleware(
         CORSMiddleware,
@@ -211,19 +217,39 @@ def create_app(
             # MockProvider even though the configured production provider
             # remains Anthropic.
             provider=runtime_gateway.provider_name,
+            runtime_instance_id=runtime_instance_id,
+            protocol_version=protocol_version,
+            backend_version=app.version,
+            offline_mode=runtime_gateway.provider_name == "mock",
         )
+
+    @app.get("/")
+    async def root_metadata() -> dict[str, str | bool]:
+        """Return backend metadata for local clients.
+
+        The browser IDE was retired in favour of the VS Code extension.  Keep
+        a lightweight root response for health probes and operators without
+        coupling backend startup to a frontend build directory.
+        """
+        return {
+            "application": "Mantis",
+            "status": "ok",
+            "client": "vscode-extension",
+            "provider": runtime_gateway.provider_name,
+            "offline_mode": runtime_gateway.provider_name == "mock",
+        }
 
     @app.get("/health/live")
     async def live_health() -> dict[str, str]:
         """Cheap process liveness probe; never touches workspace or provider state."""
-        return {"status": "ok", "service": "mantis", "provider": runtime_gateway.provider_name}
+        return {"status": "ok", "service": "mantis", "provider": runtime_gateway.provider_name, "runtime_instance_id": runtime_instance_id, "protocol_version": protocol_version}
 
     @app.get("/health/ready")
     async def ready_health() -> dict[str, str]:
         """Readiness reflects startup initialization, not background indexing."""
         if not app.state.startup_ready:
             raise HTTPException(status_code=503, detail={"code": "startup_incomplete", "message": "Mantis startup is still in progress."})
-        return {"status": "ready", "service": "mantis", "provider": runtime_gateway.provider_name}
+        return {"status": "ready", "service": "mantis", "provider": runtime_gateway.provider_name, "runtime_instance_id": runtime_instance_id, "protocol_version": protocol_version}
 
     @app.get("/api/v1/session")
     async def session() -> dict[str, str]:
@@ -309,13 +335,6 @@ def create_app(
             "usage": response.usage.model_dump(),
             "latency_ms": response.latency_ms,
         }
-
-    # The production web build is optional so backend tests and development
-    # remain independent of Node. When present, FastAPI serves the same-origin
-    # browser application after the API routes have been registered.
-    web_dist = PROJECT_ROOT / "frontend" / "mantis" / "dist"
-    if web_dist.is_dir() and (web_dist / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=web_dist, html=True), name="mantis-web")
 
     return app
 
