@@ -21,6 +21,7 @@ from backend.core.security import redact_secrets
 from backend.services.edit_service import EditService
 from backend.services.checkpoint_service import content_hash
 from backend.services.workspace_service import WorkspaceService
+from backend.services.code_index_service import CodeIndexService
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 
 AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
@@ -94,6 +95,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "description": "Text to search for"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_symbols",
+            "description": "Find functions, classes, methods, interfaces, and definitions in the authorized workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["function", "class", "method", "interface", "type", "definition"]},
+                    "path": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
                 "required": ["query"],
             },
         },
@@ -296,12 +314,22 @@ class AgentLoop:
         edit_service: EditService,
         command_service: AgentCommandService | None = None,
         git_service: Any | None = None,
+        code_index: CodeIndexService | None = None,
     ):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.command_service = command_service or AgentCommandService(workspace_service)
         self.git_service = git_service
+        self.code_index = code_index
+
+    @staticmethod
+    def _select_tools(task: str, allow_edits: bool) -> list[dict[str, Any]]:
+        by_name = {item["function"]["name"]: item for item in TOOL_SCHEMAS}
+        if allow_edits:
+            return list(TOOL_SCHEMAS)
+        preferred = ["search_code", "search_symbols", "read_file", "list_files", "git_diff", "git_log", "ask_user", "update_plan", "finish"]
+        return [by_name[name] for name in preferred if name in by_name]
 
     async def run(
         self,
@@ -312,6 +340,7 @@ class AgentLoop:
         context: str,
         progress: list[str],
         is_cancelled: Callable[[], bool],
+        conversation_id: str | None = None,
         initial_staged: dict[str, dict[str, str]] | None = None,
         continuation: str = "",
         allow_edits: bool = True,
@@ -358,9 +387,8 @@ class AgentLoop:
         checklist: list[dict[str, str]] = [dict(item) for item in (initial_checklist or [])]
         web_sources: list[dict[str, str]] = []
         inspected_files: set[str] = set()
-        read_only_names = {"list_files", "search_code", "read_file", "git_diff", "git_log", "ask_user", "update_plan", "finish"}
         if workspace_id:
-            tools = TOOL_SCHEMAS if allow_edits else [item for item in TOOL_SCHEMAS if item["function"]["name"] in read_only_names]
+            tools = self._select_tools(task, allow_edits)
         else:
             tools = [TOOL_SCHEMAS[0], TOOL_SCHEMAS[-1]]
         if not allow_commands:
@@ -388,6 +416,7 @@ class AgentLoop:
                 tools=tools,
                 tool_choice="auto",
                 allow_fallback=True,
+                optimization_context={"workspace_id": workspace_id, "conversation_id": conversation_id, "task": task, "user_key": extension_profile_id, "request_key": task_id},
             )
             calls += 1
             model_used = response.model_used
@@ -592,7 +621,7 @@ class AgentLoop:
     # ------------------------------------------------------------------ tools
 
     def _dispatch(
-        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str], checklist: list[dict[str, str]] | None = None
+        self, workspace_id: str, staged: dict[str, dict[str, str]], name: str, args: dict[str, Any], progress: list[str], checklist: list[dict[str, str]] | None = None, *, read_cache: dict[str, dict[str, Any]] | None = None
     ) -> dict[str, Any]:
         try:
             if name == "list_files":
@@ -608,6 +637,18 @@ class AgentLoop:
                 results = self.workspace_service.search(workspace_id, SearchRequest(query=query, max_results=40))
                 return {"results": [item.model_dump() for item in results]}
 
+            if name == "search_symbols":
+                query = str(args.get("query", "")).strip()
+                if not query:
+                    return {"error": "query is required"}
+                kind = str(args.get("kind", "")).strip() or None
+                restriction = str(args.get("path", "")).strip() or None
+                limit = max(1, min(int(args.get("max_results", 20)), 50))
+                symbols = self.code_index.symbols(workspace_id, query, kind=kind, path=restriction, limit=limit) if self.code_index else []
+                if not symbols:
+                    symbols = self._fallback_symbols(workspace_id, query, kind=kind, path=restriction, limit=limit)
+                return {"count": len(symbols), "symbols": symbols}
+
             path = self._normalize(str(args.get("path", "")))
             if path is None:
                 return {"error": "path must be a workspace-relative path without '..'"}
@@ -620,11 +661,22 @@ class AgentLoop:
                 lines = content.splitlines()
                 start = max(int(args.get("start_line") or 1), 1)
                 end = min(int(args.get("end_line") or len(lines)), len(lines))
+                cache_key = f"{path}:{start}:{end}:{content_hash(content)}"
+                if read_cache is not None and cache_key in read_cache:
+                    return {**read_cache[cache_key], "cached": True}
                 numbered = "\n".join(f"{n}| {lines[n - 1]}" for n in range(start, end + 1))
-                return {"path": path, "total_lines": len(lines), "staged": path in staged, "content": numbered}
+                result = {"path": path, "total_lines": len(lines), "staged": path in staged, "content": numbered}
+                if read_cache is not None:
+                    read_cache[cache_key] = result
+                return result
 
             if name == "edit_file":
-                return self._edit(workspace_id, staged, path, args, progress)
+                result = self._edit(workspace_id, staged, path, args, progress)
+                if read_cache is not None:
+                    for key in list(read_cache):
+                        if key.startswith(f"{path}:"):
+                            read_cache.pop(key, None)
+                return result
 
             if name == "create_file":
                 return self._create(workspace_id, staged, path, args, progress)
@@ -632,6 +684,43 @@ class AgentLoop:
             return {"error": f"unknown tool: {name}"}
         except Exception as exc:  # returned to the model so it can recover
             return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def _fallback_symbols(self, workspace_id: str, query: str, *, kind: str | None, path: str | None, limit: int) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        pattern = re.compile(r"^\s*(?:(?:async\s+)?def\s+([A-Za-z_]\w*)|class\s+([A-Za-z_]\w*))\b")
+        for file in self.workspace_service.list_files(workspace_id):
+            if file.kind != "file" or (path and file.path != path) or self.workspace_service._is_sensitive(self.workspace_service.root_for(workspace_id) / file.path):
+                continue
+            if not file.path.lower().endswith(".py"):
+                continue
+            try:
+                content, _ = self.workspace_service.read_file(workspace_id, file.path)
+            except Exception:
+                continue
+            current_class = ""
+            class_indent = -1
+            for line_number, line in enumerate(content.splitlines(), 1):
+                found = pattern.match(line)
+                if not found:
+                    continue
+                indent = len(line) - len(line.lstrip())
+                if found.group(2):
+                    current_class = found.group(2)
+                    class_indent = indent
+                    name, symbol_kind, container = current_class, "class", ""
+                else:
+                    name = found.group(1)
+                    container = current_class if current_class and indent > class_indent else ""
+                    if not container and current_class and indent <= class_indent:
+                        current_class = ""
+                        class_indent = -1
+                    symbol_kind = "method" if container else "function"
+                if query.casefold() not in name.casefold() or (kind and kind != symbol_kind):
+                    continue
+                matches.append({"path": file.path, "name": name, "kind": symbol_kind, "line": line_number, "column": indent, "signature": line.strip(), "container": container})
+                if len(matches) >= limit:
+                    return matches
+        return matches
 
     async def _dispatch_git(self, name: str, args: dict[str, Any], workspace_id: str, progress: list[str]) -> dict[str, Any]:
         if self.git_service is None:
@@ -778,6 +867,9 @@ class AgentLoop:
         ]
         # Reuses the existing validation: path safety, hashes, diff stats, size limits.
         changes, validation_results = self.edit_service._validate_changes(workspace_id, proposed)
+        optimizer = getattr(self.gateway, "optimization_service", None)
+        if optimizer is not None:
+            optimizer.mark_validation(workspace_id, "passed" if all(change.validation_status == "valid" for change in changes) else "failed", request_key=task_id)
         elapsed = (perf_counter() - started) * 1000
         return ChangeSet(
             task_id=task_id,

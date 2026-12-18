@@ -95,8 +95,8 @@ class SpendingManager:
     @staticmethod
     def estimate_cost(profile: ModelProfile, input_tokens: int, output_tokens: int) -> Decimal:
         return _money(
-            (Decimal(input_tokens) / Decimal(1_000_000)) * profile.input_price_per_mtok
-            + (Decimal(output_tokens) / Decimal(1_000_000)) * profile.output_price_per_mtok
+            (Decimal(input_tokens) / Decimal(1_000_000)) * Decimal(str(profile.input_price_per_mtok))
+            + (Decimal(output_tokens) / Decimal(1_000_000)) * Decimal(str(profile.output_price_per_mtok))
         )
 
     def _limits(self) -> dict[str, Decimal]:

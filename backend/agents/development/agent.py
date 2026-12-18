@@ -55,6 +55,12 @@ class DevelopmentAgent(BaseAgent):
                 "user_request": task,
                 "context_files": context_files,
                 "messages": messages,
+                "optimization_context": {
+                    "workspace_id": str(input_data.get("workspace_id") or ""),
+                    "conversation_id": str(input_data.get("conversation_id") or ""),
+                    "task": task,
+                    "user_key": str(input_data.get("user_key") or ""),
+                },
             }
         )
         if state.get("errors"):

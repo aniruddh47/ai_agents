@@ -244,6 +244,7 @@ class ChangeSet(BaseModel):
 class EditRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=128)
     workspace_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
     task: str = Field(min_length=1, max_length=20_000)
     current_file: str | None = Field(default=None, max_length=4_000)
     selection: str | None = Field(default=None, max_length=20_000)
@@ -344,6 +345,7 @@ class AgentAnswerRequest(BaseModel):
 
 class AgentContinueRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
 
 
 class AgentTaskResponse(BaseModel):
@@ -363,7 +365,7 @@ class AgentTaskResponse(BaseModel):
     sources: list[dict[str, str]] = Field(default_factory=list)
     inspected_files: list[str] = Field(default_factory=list)
     modified_files: list[str] = Field(default_factory=list)
-    verification_status: Literal["not_started", "awaiting_approval", "running", "passed", "failed", "skipped"] = "not_started"
+    verification_status: Literal["not_started", "pending", "awaiting_approval", "running", "passed", "failed", "skipped"] = "not_started"
     verification_attempts: list[VerificationAttempt] = Field(default_factory=list)
     pending_command_purpose: Literal["agent", "verification"] = "agent"
     repair_attempts: int = Field(default=0, ge=0)
@@ -468,6 +470,7 @@ class DevelopmentChatRequest(BaseModel):
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
+    conversation_id: str | None = Field(default=None, max_length=128)
     model_profile: str = Field(default="reasoning", min_length=1, max_length=64)
     internet_access: bool = True
 

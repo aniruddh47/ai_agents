@@ -178,7 +178,7 @@ export async function streamAgentEvents(taskId: string, onEvent: (event: AgentTa
 }
 
 export type ChatPayload = {
-  task_id: string; task: string; mode: "ask" | "plan"; workspace_id?: string;
+  task_id: string; task: string; mode: "ask" | "plan"; workspace_id?: string; conversation_id?: string;
   current_file?: string; selection?: string; context_refs?: string[]; terminal_output?: string;
   prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; internet_access?: boolean;
 };
@@ -454,12 +454,12 @@ export const api = {
   gitReset: (workspaceId: string, commit: string, mode: "soft" | "mixed") => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/reset`, { method: "POST", body: JSON.stringify({ commit, mode, confirmed: true }) }),
   gitConflictStages: (workspaceId: string, path: string) => request<{ base: string | null; current: string | null; incoming: string | null }>(`/development/workspaces/${workspaceId}/git/conflict?path=${encodeURIComponent(path)}`),
   gitResolveConflict: (workspaceId: string, path: string, resolution: "current" | "incoming" | "both" | "manual", content?: string) => request<{ output: string }>(`/development/workspaces/${workspaceId}/git/conflict/resolve`, { method: "POST", body: JSON.stringify({ path, resolution, content, confirmed: true }) }),
-  proposeEdit: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; current_content?: string; selection?: string; context_refs?: string[] }) => request<ChangeSet>("/development/edit/propose", { method: "POST", body: JSON.stringify(payload) }),
+  proposeEdit: (payload: { task_id: string; workspace_id: string; conversation_id?: string; task: string; current_file?: string; current_content?: string; selection?: string; context_refs?: string[] }) => request<ChangeSet>("/development/edit/propose", { method: "POST", body: JSON.stringify(payload) }),
   applyEdit: (taskId: string, paths: string[] = [], unsavedPaths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/apply`, { method: "POST", body: JSON.stringify({ paths, unsaved_paths: unsavedPaths }) }),
   rejectEdit: (taskId: string, paths: string[] = []) => request<ChangeSet>(`/development/edit/${taskId}/reject`, { method: "POST", body: JSON.stringify({ paths }) }),
   undoEdit: (taskId: string) => request<{ status: string; task_id: string }>(`/development/edit/${taskId}/undo`, { method: "POST", body: JSON.stringify({}) }),
-  startAgent: (payload: { task_id: string; workspace_id: string; task: string; current_file?: string; selection?: string; context_refs?: string[]; prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; internet_access?: boolean }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
-  continueAgentTask: (workspaceId: string, previousTaskId: string, taskId: string) => request<AgentTask>(`/development/workspaces/${workspaceId}/agent-tasks/${encodeURIComponent(previousTaskId)}/continue`, { method: "POST", body: JSON.stringify({ task_id: taskId }) }),
+  startAgent: (payload: { task_id: string; workspace_id: string; conversation_id?: string; task: string; current_file?: string; selection?: string; context_refs?: string[]; prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string; internet_access?: boolean }) => request<AgentTask>("/development/agent/start", { method: "POST", body: JSON.stringify(payload) }),
+  continueAgentTask: (workspaceId: string, previousTaskId: string, taskId: string, conversationId?: string) => request<AgentTask>(`/development/workspaces/${workspaceId}/agent-tasks/${encodeURIComponent(previousTaskId)}/continue`, { method: "POST", body: JSON.stringify({ task_id: taskId, conversation_id: conversationId }) }),
   getAgent: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}`),
   approveAgentPlan: (taskId: string) => request<AgentTask>(`/development/agent/${taskId}/plan/approve`, { method: "POST", body: JSON.stringify({}) }),
   answerAgent: (taskId: string, answer: string) => request<AgentTask>(`/development/agent/${taskId}/answer`, { method: "POST", body: JSON.stringify({ answer }) }),
@@ -483,6 +483,7 @@ export const api = {
     task: string;
     mode: "ask" | "plan";
     workspace_id?: string;
+    conversation_id?: string;
     current_file?: string;
     selection?: string;
     context_refs?: string[];

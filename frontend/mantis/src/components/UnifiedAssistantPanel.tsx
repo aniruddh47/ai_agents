@@ -76,7 +76,7 @@ function formatTestDraft(data: { framework: string; rationale: string; test_path
   return `## Draft tests\n\n**Framework:** ${data.framework}\n\n**Suggested file:** \`${data.test_path}\`\n\n${data.rationale || "Drafted from the active file and the detected test setup."}\n\n\`\`\`${language}\n${data.test_content}\n\`\`\`\n\nThis is a draft; no workspace files were changed.`;
 }
 
-export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: boolean }) {
+export function UnifiedAssistantPanel({ historyReady = true, promptRequest }: { historyReady?: boolean; promptRequest?: { id: number; text: string } | null }) {
   const { workspaceId, activePath, tabs, selection, files, messages, conversationId, addMessage, clearMessages, setConversation, setMessages, openTab, setFiles, refreshGit } = useMantisStore();
   const [assistantWidth, setAssistantWidth] = useState(() => {
     let saved = Number.NaN;
@@ -112,6 +112,12 @@ export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: 
   const active = tabs.find((tab) => tab.path === activePath);
   const running = Boolean(task && ["running", "pending_command"].includes(task.status));
   const busy = analysisBusy || running || task?.status === "pending_plan" || task?.status === "awaiting_user";
+
+  useEffect(() => {
+    if (!promptRequest) return;
+    setInput(promptRequest.text);
+    window.requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".codex-composer textarea")?.focus());
+  }, [promptRequest?.id]);
 
   useEffect(() => {
     document.querySelector<HTMLElement>(".workspace-layout")?.style.setProperty("--assistant-width", `${assistantWidth}px`);
@@ -287,7 +293,7 @@ export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: 
       if (!workspaceId) {
         let answer = "";
         const priorMessages = messages.slice(-100).map((message) => ({ role: message.role, content: message.content }));
-        const result = await api.streamChat({ task_id: taskId, task: taskText, mode: "ask", model_profile: profile, internet_access: internetAccess, current_file: active?.path, selection: selection || undefined, context_refs: currentContext, prior_messages: priorMessages }, (token) => {
+        const result = await api.streamChat({ task_id: taskId, task: taskText, mode: "ask", conversation_id: useMantisStore.getState().conversationId ?? undefined, model_profile: profile, internet_access: internetAccess, current_file: active?.path, selection: selection || undefined, context_refs: currentContext, prior_messages: priorMessages }, (token) => {
           answer += token;
           setMessages([...useMantisStore.getState().messages.filter((message) => message.id !== `${taskId}-stream`), { id: `${taskId}-stream`, role: "assistant", content: answer }]);
         }, undefined, setStreamStatus);
@@ -299,7 +305,7 @@ export function UnifiedAssistantPanel({ historyReady = true }: { historyReady?: 
       }
       const priorMessages = messages.slice(-100).map((message) => ({ role: message.role, content: message.content }));
       const combinedSelection = [selection, additionalSelection].filter(Boolean).join("\n\n").slice(0, 20_000);
-      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, task: taskText, model_profile: profile, internet_access: internetAccess, current_file: active?.path, selection: combinedSelection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"], prior_messages: priorMessages });
+      const next = await api.startAgent({ task_id: taskId, workspace_id: workspaceId, conversation_id: useMantisStore.getState().conversationId ?? undefined, task: taskText, model_profile: profile, internet_access: internetAccess, current_file: active?.path, selection: combinedSelection || undefined, context_refs: currentContext.length ? currentContext : ["@workspace"], prior_messages: priorMessages });
       setTask(next);
     } catch (reason) {
       setStreamStatus("");

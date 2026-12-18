@@ -17,4 +17,5 @@ class DevelopmentState(TypedDict, total=False):
     model_used: str
     usage: dict[str, int]
     latency_ms: float
+    optimization_context: dict[str, str]
 

@@ -15,6 +15,21 @@ async def usage_summary(request: Request):
     return request.app.state.usage_service.summary()
 
 
+@router.get("/optimization")
+async def optimization_summary(request: Request):
+    summary = request.app.state.optimization_service.summary()
+    usage = request.app.state.usage_service.summary()["all_time"]
+    summary["estimated_cost_usd"] = usage["cost_usd"]
+    summary["cache_savings_estimate_usd"] = usage["cache_savings_usd"]
+    return summary
+
+
+@router.get("/cache-diagnostics")
+async def claude_cache_diagnostics(request: Request):
+    """Aggregate Claude cache diagnostics without returning conversation data."""
+    return request.app.state.optimization_service.claude_diagnostics_summary()
+
+
 @router.put("/budget")
 async def update_usage_budget(payload: BudgetRequest, request: Request):
     return request.app.state.usage_service.update_budget(payload.daily_limit, payload.monthly_limit, payload.warning_percent)

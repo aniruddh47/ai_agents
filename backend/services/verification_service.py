@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,19 @@ class VerificationService:
         if python_changed and has_python_tests:
             python = self._python_executable(self.workspace.root_for(workspace_id))
             checks.append(self._check(workspace_id, "Python tests", [python, "-m", "pytest", "-q"]))
+        if python_changed:
+            root = self.workspace.root_for(workspace_id)
+            ruff = shutil.which("ruff")
+            if not ruff:
+                for candidate in (".venv/Scripts/ruff.exe", ".venv/bin/ruff", "venv/Scripts/ruff.exe", "venv/bin/ruff"):
+                    if (root / candidate).is_file():
+                        ruff = candidate
+                        break
+            python_paths = [path for path in changed_paths if Path(path).suffix.lower() == ".py"]
+            if ruff and python_paths:
+                # Commands are queued through AgentService's explicit approval flow;
+                # verification never runs project code on its own.
+                checks.append(self._check(workspace_id, "Ruff", [ruff, "check", *python_paths]))
 
         package_dirs = self._package_directories(files)
         frontend_changed = bool(extensions & {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html"})

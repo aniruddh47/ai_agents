@@ -49,6 +49,8 @@ class ProviderRequest(BaseModel):
     tool_choice: dict[str, Any] | str | None = None
     timeout: float = Field(default=60.0, gt=0)
     max_tokens: int = Field(default=2048, ge=1, le=16384)
+    diagnostics_previous_message_id: str | None = None
+    diagnostics_enabled: bool = False
 
 
 class TokenUsage(BaseModel):
@@ -65,6 +67,8 @@ class ProviderResponse(BaseModel):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     raw: Any = None
+    message_id: str | None = None
+    diagnostics: dict[str, Any] | None = None
 
 
 class ModelResponse(BaseModel):

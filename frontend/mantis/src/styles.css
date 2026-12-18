@@ -197,8 +197,11 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .titlebar-brand .mantis-mark { color: var(--text-muted); }
 .titlebar-brand .mantis-mark svg { width: 17px; height: 17px; }
 .titlebar-separator { color: var(--text-faint); }
-.workspace-title { position: absolute; left: 50%; max-width: 45%; overflow: hidden; transform: translateX(-50%); color: var(--text-muted); text-overflow: ellipsis; white-space: nowrap; }
+.workspace-title { position: static; flex: 0 1 200px; max-width: 200px; overflow: hidden; color: var(--text-muted); text-overflow: ellipsis; white-space: nowrap; }
 .titlebar-center { position: absolute; left: 50%; max-width: 45%; overflow: hidden; transform: translateX(-50%); color: var(--text-muted); text-overflow: ellipsis; white-space: nowrap; }
+.feature-shortcuts { display: flex; align-items: center; gap: 3px; margin-left: auto; margin-right: 8px; }
+.feature-shortcuts button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 28px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--radius); color: var(--text-muted); background: transparent; font-size: 11px; white-space: nowrap; }
+.feature-shortcuts button:hover, .feature-shortcuts button.active { border-color: var(--border); color: var(--text); background: var(--surface); }
 .titlebar-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .titlebar-actions button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius); color: var(--text-muted); }
 .titlebar-actions button:hover { color: var(--text); background: var(--hover); }
@@ -630,8 +633,15 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 @media (max-width: 900px) {
   .titlebar-center { display: none; }
+  .feature-shortcuts { gap: 1px; margin-right: 4px; }
+  .feature-shortcuts button { padding: 0 5px; gap: 3px; font-size: 10px; }
   .workspace-layout { grid-template-columns: 190px minmax(260px, 1fr) 340px; }
   .workspace-layout:not(.assistant-visible) { grid-template-columns: 190px minmax(260px, 1fr) 0; }
   .terminal-actions input, .terminal-actions button[title="Run selected text in terminal"] { display: none; }
+}
+@media (max-width: 680px) {
+  .feature-shortcuts button { width: 30px; padding: 0; font-size: 0; }
+  .feature-shortcuts button svg { width: 15px; height: 15px; }
+  .workspace-title { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }

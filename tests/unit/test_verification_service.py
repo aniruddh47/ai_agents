@@ -39,3 +39,15 @@ def test_verification_does_not_invent_checks_or_run_for_unrelated_files(tmp_path
     verifier = VerificationService(workspace, AgentCommandService(workspace))
 
     assert verifier.plan(workspace_id, ["README.md"]) == []
+
+
+def test_python_verification_queues_ruff_without_running_it(tmp_path, monkeypatch):
+    (tmp_path / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / "test_main.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    monkeypatch.setattr("backend.services.verification_service.shutil.which", lambda name: "ruff" if name == "ruff" else None)
+    verifier = VerificationService(workspace, AgentCommandService(workspace))
+    checks = verifier.plan(workspace_id, ["main.py"])
+    ruff = next(check for check in checks if check["name"] == "Ruff")
+    assert ruff["command"].command == ["ruff", "check", "main.py"]

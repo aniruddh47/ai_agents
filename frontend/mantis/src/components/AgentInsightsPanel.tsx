@@ -16,6 +16,7 @@ function formatDuration(value: number): string {
 
 export function AgentInsightsPanel() {
   const workspaceId = useMantisStore((state) => state.workspaceId);
+  const conversationId = useMantisStore((state) => state.conversationId);
   const [metrics, setMetrics] = useState<AgentMetrics>(emptyMetrics);
   const [tasks, setTasks] = useState<AgentTaskHistory[]>([]);
   const [memory, setMemory] = useState("");
@@ -67,7 +68,7 @@ export function AgentInsightsPanel() {
     if (!workspaceId) return;
     setError("");
     try {
-      const started = await api.continueAgentTask(workspaceId, task.task_id, globalThis.crypto?.randomUUID?.() ?? `continue-${Date.now()}`);
+      const started = await api.continueAgentTask(workspaceId, task.task_id, globalThis.crypto?.randomUUID?.() ?? `continue-${Date.now()}`, conversationId ?? undefined);
       setContinued(started);
       setNotice(`Continuation started: ${started.task_id}`);
       await refresh();

@@ -25,6 +25,12 @@ class ModelProfile(BaseModel):
     approved: bool = True
     supports_json: bool = True
     supports_tools: bool = True
+    input_price_per_mtok: float = 0
+    output_price_per_mtok: float = 0
+    cache_creation_price_per_mtok: float = 0
+    cache_read_price_per_mtok: float = 0
+    max_output_tokens: int = 8192
+    context_capacity: int = 128000
 
 
 class ModelCatalog(BaseModel):
@@ -65,6 +71,15 @@ class Settings(BaseSettings):
     anthropic_monthly_limit_usd: float = Field(default=0, ge=0)
     anthropic_warning_percent: int = Field(default=80, ge=1, le=100)
     anthropic_model_pricing_json: str = Field(default="", repr=False)
+    anthropic_live_calls_enabled: bool = False
+    anthropic_prompt_caching_enabled: bool = True
+    token_optimization_enabled: bool = True
+    token_optimization_max_input_tokens: int = Field(default=96_000, ge=4_000, le=1_000_000)
+    anthropic_max_request_cost_usd: float = Field(default=0, ge=0)
+    anthropic_max_session_cost_usd: float = Field(default=0, ge=0)
+    anthropic_max_daily_cost_usd: float = Field(default=0, ge=0)
+    anthropic_max_total_cost_usd: float = Field(default=0, ge=0)
+    development_agent_model: str = "sonnet"
     brave_search_api_key: str | None = Field(default=None, repr=False)
     default_model_profile: str = "general"
     allow_paid_models: bool = False
@@ -102,10 +117,27 @@ class Settings(BaseSettings):
         return (self.model_provider.lower() == "groq" and bool(self.groq_api_key)) or (self.model_provider.lower() == "anthropic" and bool(self.anthropic_api_key))
 
     def model_pricing(self) -> dict[str, dict[str, float]]:
-        defaults = {
-            "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_write": 0.125, "cache_read": 0.01},
-            "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_write": 2.5, "cache_read": 0.1},
-        }
+        defaults: dict[str, dict[str, float]] = {}
+        try:
+            catalog = get_model_catalog()
+            for profile in catalog.profiles.values():
+                if profile.provider.lower() != "anthropic":
+                    continue
+                rates = {
+                    "input": profile.input_price_per_mtok,
+                    "output": profile.output_price_per_mtok,
+                    "cache_write": profile.cache_creation_price_per_mtok,
+                    "cache_read": profile.cache_read_price_per_mtok,
+                }
+                if any(rates.values()):
+                    defaults[profile.model_id] = rates
+        except (ConfigurationError, AttributeError):
+            pass
+        if not defaults:
+            defaults = {
+                "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_write": 0.125, "cache_read": 0.01},
+                "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_write": 2.5, "cache_read": 0.1},
+            }
         if self.anthropic_model_pricing_json:
             try:
                 overrides = json.loads(self.anthropic_model_pricing_json)

@@ -7,7 +7,7 @@ from html import escape
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from backend.integrations.github import GitHubIntegration, GitHubIntegrationError
@@ -164,6 +164,20 @@ def oauth_start(request: Request, response: Response, select_account: bool = Fal
         raise GitHubAPIError(exc) from None
     response.set_cookie("github_oauth_state", state, max_age=600, httponly=True, secure=request.url.scheme == "https", samesite="lax")
     return {"authorization_url": url}
+
+
+@router.get("/oauth/authorize")
+def oauth_authorize(request: Request) -> RedirectResponse:
+    """Start OAuth in the system browser so its callback carries the state cookie."""
+    integration = _client(request)
+    state = secrets.token_urlsafe(32)
+    try:
+        url = integration.authorization_url(state)
+    except GitHubIntegrationError as exc:
+        raise GitHubAPIError(exc) from None
+    response = RedirectResponse(url, status_code=302)
+    response.set_cookie("github_oauth_state", state, max_age=600, httponly=True, secure=request.url.scheme == "https", samesite="lax")
+    return response
 
 
 @router.get("/oauth/callback", response_class=HTMLResponse)

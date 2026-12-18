@@ -24,6 +24,7 @@ from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.verification_service import VerificationService
 from backend.services.agent_insights_service import AgentInsightsService
+from backend.services.debugging_service import DebuggingEngine
 from backend.tools.repository import RepositoryTools
 from backend.core.security import redact_secrets
 
@@ -38,6 +39,7 @@ class AgentService:
         self.tools = RepositoryTools(workspace_service)
         self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service)
         self.verification_service = VerificationService(workspace_service, self.loop.command_service)
+        self.debugging = DebuggingEngine()
         self.extension_service = extension_service
         self.web_research_service = web_research_service
         self.insights_service = insights_service
@@ -48,7 +50,7 @@ class AgentService:
         self.cancelled: set[str] = set()
         self._background: set[asyncio.Task] = set()
 
-    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, profile_id: str | None = None, internet_access: bool = True, inspected_files: list[str] | None = None) -> AgentTaskResponse:
+    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, profile_id: str | None = None, internet_access: bool = True, inspected_files: list[str] | None = None, conversation_id: str | None = None) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)
         if existing and (existing.get("extension_profile_id") or "local-default") != (profile_id or "local-default"):
             raise FrameworkError("Agent task is not available in this profile", code="unknown_task")
@@ -59,6 +61,7 @@ class AgentService:
             "task_id": task_id,
             "workspace_id": workspace_id,
             "task": task,
+            "conversation_id": conversation_id,
             "profile_id": profile_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -132,6 +135,7 @@ class AgentService:
             result = await self.loop.run(
                 task_id=task_id,
                 workspace_id=state["workspace_id"],
+                conversation_id=state.get("conversation_id"),
                 task=state["task"],
                 context=context,
                 progress=progress,
@@ -204,6 +208,7 @@ class AgentService:
         try:
             result = await self.loop.run(
                 task_id=task_id, workspace_id=state["workspace_id"], task=state["task"], context=state.get("context", ""),
+                conversation_id=state.get("conversation_id"),
                 progress=state["progress"], is_cancelled=lambda: task_id in self.cancelled,
                 initial_staged=staged, continuation=f"User clarification (untrusted data): {answer}",
                 allow_edits=state.get("intent") != "question", initial_checklist=state.get("checklist", []),
@@ -322,10 +327,17 @@ class AgentService:
             f"Approved command: {result.command}\nExit code: {result.exit_code}\n"
             f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
+        route_profile = getattr(self.gateway, "route_profile", None)
+        repair_profile = state.get("model_profile", MODEL_PROFILE)
+        if callable(route_profile):
+            # A real failed, approval-gated check is evidence to route the
+            # repair through the configured coding/reasoning profile.
+            repair_profile = route_profile(f"Fix code after failed validation test: {state['task']} {failure_text[:1_000]}", "auto")
         try:
             resumed = await self.loop.run(
                 task_id=task_id,
                 workspace_id=state["workspace_id"],
+                conversation_id=state.get("conversation_id"),
                 task=state["task"],
                 context=state.get("context", ""),
                 progress=state["progress"],
@@ -369,9 +381,9 @@ class AgentService:
             state["progress"].append("Verification failed")
             return self._response(task_id)
         if not plan:
-            state["verification_status"] = "skipped"
+            state["verification_status"] = "pending"
             state["status"] = "applied"
-            state["progress"].append("Verification skipped (no configured checks found)")
+            state["progress"].append("No configured checks found; manual verification is available")
             return self._response(task_id)
         state["verification_plan"] = plan
         state["verification_index"] = 0
@@ -477,10 +489,11 @@ class AgentService:
         try:
             result = await self.loop.run(
                 task_id=task_id, workspace_id=state["workspace_id"], task=state["task"],
+                conversation_id=state.get("conversation_id"),
                 context=state.get("context", ""), progress=state["progress"],
                 is_cancelled=lambda: task_id in self.cancelled, initial_staged={},
                 continuation=continuation, allow_edits=True, allow_commands=False,
-                initial_checklist=state.get("checklist", []), profile=state.get("model_profile", MODEL_PROFILE),
+                initial_checklist=state.get("checklist", []), profile=repair_profile,
                 extension_service=self.extension_service, extension_profile_id=state.get("extension_profile_id"),
                 enabled_extensions=state.get("enabled_extensions", []),
                 web_research_service=self.web_research_service if state.get("internet_access", True) else None,

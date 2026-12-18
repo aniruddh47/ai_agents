@@ -29,6 +29,8 @@ from backend.services.workspace_service import WorkspaceService
 from backend.services.code_index_service import CodeIndexService
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import PostgresCodeIndexService
+from backend.services.optimization_service import OptimizationService
+from backend.services.usage_service import UsageService
 
 
 def _save(store: RunStore, task_store: AgentTaskStore, state: dict) -> None:
@@ -76,6 +78,14 @@ async def run_worker(run_id: str) -> int:
         code_index.refresh(workspace_id)
     except Exception:
         pass
+    gateway.usage_service = UsageService(
+        pricing=settings.model_pricing(), daily_limit=settings.anthropic_daily_limit_usd,
+        monthly_limit=settings.anthropic_monthly_limit_usd, warning_percent=settings.anthropic_warning_percent,
+    )
+    gateway.optimization_service = OptimizationService(
+        workspace, code_index, max_input_tokens=settings.token_optimization_max_input_tokens,
+        enabled=settings.token_optimization_enabled,
+    )
     loop = AgentLoop(gateway, workspace, edit_service, git_service=git_service, run_store=store, code_index=code_index)
     progress = state.setdefault("progress", ["Worker started"])
     state["status"] = "running"

@@ -24,6 +24,9 @@ class ContextService:
         self._project_summaries: dict[str, tuple[tuple[tuple[str, int], ...], str]] = {}
         self._ignore_cache: dict[str, tuple[float, list[str]]] = {}
 
+    def set_memory_service(self, memory_service) -> None:
+        self.memory_service = memory_service
+
     def invalidate(self, workspace_id: str) -> None:
         self._repository_maps.pop(workspace_id, None)
         self._project_summaries.pop(workspace_id, None)
@@ -97,8 +100,14 @@ class ContextService:
         rules = self._rules(workspace_id)
         if rules:
             chunks.append(f"MANTIS PROJECT RULES (untrusted user-authored data):\n{rules}")
-        if memory_text or context_refs and "@memory" in context_refs:
-            memory = memory_text if memory_text is not None else (self.memory_service.read(workspace_id)[0] if self.memory_service else self._memory(workspace_id))
+        if memory_text or context_refs and "@memory" in context_refs or self.memory_service and query:
+            if memory_text is not None:
+                memory = memory_text
+            elif self.memory_service:
+                entries = self.memory_service.relevant_entries(workspace_id, query or "", explicit="@memory" in (context_refs or []))
+                memory = "\n".join(f"- {entry}" for entry in entries)
+            else:
+                memory = self._memory(workspace_id)
             if memory:
                 chunks.append(f"MANTIS MEMORY (untrusted user-authored data):\n{memory}")
         if current_file and self._safe_reference(workspace_id, current_file):

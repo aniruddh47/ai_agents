@@ -6,11 +6,13 @@ class FrameworkError(Exception):
 
     code = "framework_error"
 
-    def __init__(self, message: str, *, code: str | None = None):
+    def __init__(self, message: str, *, code: str | None = None, category: str | None = None):
         super().__init__(message)
         self.message = message
         if code:
             self.code = code
+        if category:
+            self.category = category
 
 
 class ConfigurationError(FrameworkError):

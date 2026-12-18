@@ -22,6 +22,7 @@ def build_development_graph(gateway: Any, model_profile: str = MODEL_PROFILE) ->
             state["messages"],
             profile=model_profile,
             allow_fallback=False,
+            optimization_context=state.get("optimization_context"),
         )
         return {
             "answer": response.content,

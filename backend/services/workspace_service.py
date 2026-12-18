@@ -9,6 +9,7 @@ import base64
 import fnmatch
 import mimetypes
 import os
+import time
 from pathlib import Path
 
 from backend.core.exceptions import FrameworkError
@@ -183,6 +184,63 @@ class WorkspaceService:
                     continue
         output.sort(key=lambda item: item.path)
         return output
+
+    def list_files_with_metadata(
+        self, workspace_id: str, *, include_excluded: bool = False,
+        max_files: int = 20_000, max_duration_seconds: float = 10.0,
+        max_total_bytes: int = 100_000_000, cancel_check=None,
+    ) -> tuple[list[WorkspaceFile], dict[str, int | bool]]:
+        """Return a bounded workspace walk and report whether it completed."""
+        root = self.root_for(workspace_id)
+        patterns = self._gitignore_patterns(root)
+        output: list[WorkspaceFile] = []
+        total_bytes = files_discovered = files_skipped = 0
+        complete = True
+        started = time.monotonic()
+        pending = [root]
+        while pending:
+            if files_discovered >= max_files or time.monotonic() - started >= max_duration_seconds or total_bytes >= max_total_bytes or (cancel_check and cancel_check()):
+                complete = False
+                break
+            current_path = pending.pop()
+            try:
+                with os.scandir(current_path) as entries:
+                    children = sorted(entries, key=lambda entry: entry.name.casefold())
+            except OSError:
+                files_skipped += 1
+                continue
+            for entry in children:
+                if files_discovered >= max_files and entry.is_file(follow_symlinks=False) or time.monotonic() - started >= max_duration_seconds or total_bytes >= max_total_bytes or (cancel_check and cancel_check()):
+                    complete = False
+                    break
+                path = Path(entry.path)
+                relative = path.relative_to(root)
+                try:
+                    if entry.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                        files_skipped += 1
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if not include_excluded and (entry.name in self.ignored_directories or self._is_gitignored(root, relative, patterns)):
+                            continue
+                        output.append(WorkspaceFile(path=relative.as_posix(), kind="directory"))
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False):
+                        files_discovered += 1
+                        if self._is_sensitive(path) or (not include_excluded and self._is_gitignored(root, relative, patterns)):
+                            files_skipped += 1
+                            continue
+                        size = entry.stat(follow_symlinks=False).st_size
+                        if size > self.max_read_bytes or total_bytes + size > max_total_bytes:
+                            files_skipped += 1
+                            continue
+                        output.append(WorkspaceFile(path=relative.as_posix(), kind="file", size=size))
+                        total_bytes += size
+                except OSError:
+                    files_skipped += 1
+            if not complete:
+                break
+        output.sort(key=lambda item: item.path)
+        return output, {"complete": complete, "files_discovered": files_discovered, "files_skipped": files_skipped, "total_bytes": total_bytes}
 
     def preview_file(self, workspace_id: str, relative_path: str) -> FilePreviewResponse:
         path = self.safe_path(workspace_id, relative_path, must_exist=True)

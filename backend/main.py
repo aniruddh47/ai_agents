@@ -46,6 +46,7 @@ from backend.services.project_memory_service import ProjectMemoryService
 from backend.services.web_research_service import WebResearchService
 from backend.services.agent_insights_service import AgentInsightsService
 from backend.services.usage_service import UsageService
+from backend.services.optimization_service import OptimizationService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 
 
@@ -65,7 +66,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, extensions_db_path: str | Path | None = None, project_memory_db_path: str | Path | None = None, agent_insights_db_path: str | Path | None = None, usage_db_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, run_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, extensions_db_path: str | Path | None = None, project_memory_db_path: str | Path | None = None, agent_insights_db_path: str | Path | None = None, usage_db_path: str | Path | None = None, optimization_db_path: str | Path | None = None, app_env: str | None = None, development_api_token: str | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     updates: dict[str, object] = {}
@@ -91,6 +92,12 @@ def create_app(
     else:
         code_index = CodeIndexService(workspace_service, code_index_db_path)
         memory_service = MemoryService(workspace_service, memory_db_path)
+    optimization_service = OptimizationService(
+        workspace_service, code_index, db_path=optimization_db_path,
+        max_input_tokens=runtime_settings.token_optimization_max_input_tokens,
+        enabled=runtime_settings.token_optimization_enabled,
+    )
+    runtime_gateway.optimization_service = optimization_service
     development_agent = DevelopmentAgent(runtime_gateway)
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -118,6 +125,7 @@ def create_app(
     app.state.github = GitHubIntegration(settings=runtime_settings)
     app.state.gateway = runtime_gateway
     app.state.usage_service = usage_service
+    app.state.optimization_service = optimization_service
     app.state.registry = build_registry(runtime_gateway, development_agent)
     app.state.workspace_service = workspace_service
     app.state.code_runner = CodeRunner(workspace_service)
@@ -158,7 +166,7 @@ def create_app(
         return HealthResponse(
             status="ok",
             environment=runtime_settings.app_env,
-            provider=runtime_settings.model_provider,
+            provider=runtime_gateway.provider_name,
         )
 
     @app.get("/api/v1/session")

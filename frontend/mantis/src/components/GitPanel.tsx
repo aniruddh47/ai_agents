@@ -107,7 +107,7 @@ export function GitPanel({ onOpen }: { onOpen: (path: string) => void }) {
       const result = await api.chat({ task_id: crypto.randomUUID(), task: summary
         ? "Summarize the staged Git changes in 2 to 4 concise bullet points. Do not suggest edits."
         : "Write one concise imperative Git commit message for the staged changes. Return only the message, no quotes or explanation.",
-        mode: "ask", workspace_id: workspaceId, selection: stagedDiff, model_profile: "general" });
+        mode: "ask", workspace_id: workspaceId, conversation_id: useMantisStore.getState().conversationId ?? undefined, selection: stagedDiff, model_profile: "general" });
       if (summary) setAiSummary(result.answer);
       else setMessage(result.answer.trim().split("\n").find((line) => line.trim())?.replace(/^[-*#`\s]+|[`\s]+$/g, "") ?? "");
     }, summary ? "Staged change summary is ready." : "Commit message suggestion is ready.");

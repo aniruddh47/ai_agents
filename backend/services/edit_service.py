@@ -27,6 +27,8 @@ class EditState(TypedDict, total=False):
     task_id: str
     workspace_id: str
     task: str
+    conversation_id: str | None
+    user_key: str | None
     context: str
     progress: list[str]
     errors: list[str]
@@ -100,6 +102,7 @@ class EditService:
                         profile="sonnet",
                         response_format={"type": "json_object"},
                         allow_fallback=False,
+                        optimization_context={"workspace_id": state["workspace_id"], "conversation_id": state.get("conversation_id"), "user_key": state.get("user_key"), "task": state["task"], "request_key": state["task_id"]},
                     )
                 except Exception as exc:
                     code = getattr(exc, "code", "")
@@ -111,6 +114,7 @@ class EditService:
                                 messages,
                                 profile="sonnet",
                                 allow_fallback=False,
+                                optimization_context={"workspace_id": state["workspace_id"], "conversation_id": state.get("conversation_id"), "user_key": state.get("user_key"), "task": state["task"], "request_key": state["task_id"]},
                             )
                             parsed = self._parse_json_text(response.content)
                             response = response.model_copy(update={"structured_data": parsed})
@@ -148,6 +152,9 @@ class EditService:
                 return {"errors": ["GPT-OSS returned an invalid structured change set."], "progress": [*state.get("progress", []), "Invalid model output"]}
 
             changes, validation_results = self._validate_changes(state["workspace_id"], model_set.changes)
+            optimizer = getattr(self.gateway, "optimization_service", None)
+            if optimizer is not None:
+                optimizer.mark_validation(state["workspace_id"], "passed" if all(item.validation_status == "valid" for item in changes) else "failed", request_key=state["task_id"])
             if not changes:
                 return {"errors": ["The model returned no usable file changes."], "progress": [*state.get("progress", []), "Validating changes"]}
             change_set = ChangeSet(
@@ -252,8 +259,8 @@ class EditService:
                 deletions += 1
         return additions, deletions
 
-    async def propose(self, task_id: str, workspace_id: str, task: str, context: str) -> ChangeSet:
-        state = await self.graph.ainvoke({"task_id": task_id, "workspace_id": workspace_id, "task": redact_secrets(task), "context": redact_secrets(context), "progress": [], "started": perf_counter()})
+    async def propose(self, task_id: str, workspace_id: str, task: str, context: str, *, conversation_id: str | None = None, user_key: str | None = None) -> ChangeSet:
+        state = await self.graph.ainvoke({"task_id": task_id, "workspace_id": workspace_id, "conversation_id": conversation_id, "user_key": user_key, "task": redact_secrets(task), "context": redact_secrets(context), "progress": [], "started": perf_counter()})
         if state.get("errors") or not state.get("change_set"):
             raise InvalidModelResponseError(state.get("errors", ["Unable to generate a valid change set"])[0])
         change_set = state["change_set"]
