@@ -59,6 +59,38 @@ export interface ChatResult {
   metadata?: Record<string, unknown>;
 }
 
+export interface UsageSnapshot {
+  authorized?: boolean;
+  live_calls_enabled?: boolean;
+  active_model_profile?: string;
+  connection_status?: string;
+  session_cost_usd?: string;
+  daily_cost_usd?: string;
+  total_cost_usd?: string;
+  remaining_demo_budget_usd?: string;
+  limits_usd?: Record<string, string>;
+  provider_balance_available?: boolean;
+  purchased_credit_reference_usd?: string | null;
+  estimated_remaining_purchased_credits_usd?: string | null;
+  reserved_cost_usd?: string;
+  reconciled_cost_usd?: string;
+  total_requests?: number;
+  successful_requests?: number;
+  failed_requests?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  average_latency_ms?: number;
+  model_usage?: Array<Record<string, unknown>>;
+  request_history?: Array<Record<string, unknown>>;
+  daily_usage?: Array<Record<string, unknown>>;
+  session_usage?: Record<string, number | string>;
+  today_usage?: Record<string, number | string>;
+  month_usage?: Record<string, number | string>;
+}
+
 export interface WorkspaceResponse {
   workspace_id: string;
   name: string;

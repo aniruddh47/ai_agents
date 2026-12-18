@@ -2,12 +2,13 @@
   "name": "mantis",
   "displayName": "Mantis",
   "description": "AI-powered development assistant",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "publisher": "mantis-local",
   "license": "UNLICENSED",
   "private": true,
+  "icon": "media/mantis-icon.png",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.96.0"
   },
   "categories": [
     "Other",
@@ -28,6 +29,7 @@
     "onCommand:mantis.testBackendConnectivity",
     "onCommand:mantis.selectWorkspace",
     "onCommand:mantis.openSettings",
+    "onCommand:mantis.configureBackend",
     "onCommand:mantis.addSelection"
   ],
   "contributes": {
@@ -36,7 +38,7 @@
         {
           "id": "mantis",
           "title": "Mantis",
-          "icon": "media/mantis.svg"
+          "icon": "media/mantis-activity.svg"
         }
       ]
     },
@@ -100,6 +102,10 @@
         "title": "Mantis: Open Settings"
       },
       {
+        "command": "mantis.configureBackend",
+        "title": "Mantis: Configure Backend"
+      },
+      {
         "command": "mantis.addSelection",
         "title": "Mantis: Add Selection to Chat"
       }
@@ -131,13 +137,15 @@
         },
         "mantis.backend.installationDirectory": {
           "type": "string",
+          "scope": "machine",
           "default": "",
-          "description": "Trusted Mantis backend directory. Empty uses the repository parent of this extension."
+          "description": "Trusted Mantis backend repository directory. Required for a locally installed VSIX unless the extension is running from a Mantis source checkout."
         },
         "mantis.backend.pythonPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
-          "description": "Trusted Python interpreter. Empty uses .venv/Scripts/python.exe under the backend directory."
+          "description": "Trusted Python interpreter. Empty uses .venv/Scripts/python.exe under the configured backend directory."
         },
         "mantis.backend.url": {
           "type": "string",
@@ -206,7 +214,8 @@
     "test": "node --test tests/*.test.mjs",
     "test:host": "node tests/run-extension-host.mjs",
     "test:stability": "node tests/phase104-stability.mjs",
-    "package": "npm run build && npx --yes @vscode/vsce package --no-dependencies"
+    "package:vsix": "npm run build && node scripts/package-vsix.mjs",
+    "package": "npm run package:vsix"
   },
   "dependencies": {
     "react": "^18.3.1",

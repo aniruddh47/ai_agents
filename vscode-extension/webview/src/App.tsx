@@ -2,111 +2,119 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
 
-type BackendState = { state: string; url: string; offlineTestMode: boolean; message?: string };
-type Message = { role: "user" | "assistant"; content: string; model?: string; usage?: { total_tokens?: number }; latencyMs?: number };
-const vscode = acquireVsCodeApi();
+type BackendState = { state: string; url: string; offlineTestMode: boolean; provider?: string; message?: string };
+type UsageRecord = Record<string, unknown>;
+type UsageSnapshot = {
+  active_model_profile?: string; session_cost_usd?: string; daily_cost_usd?: string; total_cost_usd?: string; remaining_demo_budget_usd?: string;
+  limits_usd?: Record<string, string>; provider_balance_available?: boolean; estimated_remaining_purchased_credits_usd?: string | null;
+  reserved_cost_usd?: string; reconciled_cost_usd?: string; total_requests?: number; successful_requests?: number; failed_requests?: number;
+  input_tokens?: number; output_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number;
+  average_latency_ms?: number; model_usage?: UsageRecord[]; request_history?: UsageRecord[]; daily_usage?: UsageRecord[];
+  session_usage?: UsageRecord; today_usage?: UsageRecord; month_usage?: UsageRecord;
+};
+type Message = { role: "user" | "assistant"; content: string; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number };
+type Mode = "ask" | "plan" | "edit" | "agent";
+type ModelOption = { name: string; display_name?: string; alias?: string; provider?: string; model_id?: string; purpose?: string; approved?: boolean };
+type LocalUsage = { input: number; output: number; total: number; requests: number; latency: number };
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character);
+const vscode = acquireVsCodeApi();
+const initialLocalUsage: LocalUsage = { input: 0, output: 0, total: 0, requests: 0, latency: 0 };
+
+function escapeHtml(value: string): string { return value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character); }
+
+function MantisMark({ size = 24 }: { size?: number }): JSX.Element {
+  return <svg className="mantis-mark" width={size} height={size} viewBox="0 0 256 256" aria-hidden="true">
+    <g fill="currentColor" fillRule="evenodd">
+      <path d="M157 65C173 58 194 61 210 71l3 31c-18-3-36-9-49-19l-7-18ZM174 70c-7 2-12 7-12 13s7 13 16 16c9 3 18 1 20-5 2-6-4-14-13-19-4-2-8-4-11-5Z" />
+      <path d="M154 83 133 92l-29 54 17-9 18-23 17-27Z" />
+      <path d="m134 112-15 31 15 16 18-57-7 18Z" />
+      <path d="m118 139-94 80 71-35 27-21 17-24Z" />
+      <path d="m92 182-48 37 70-25 20-25-16-4Z" />
+      <path d="m116 164-31 45-12 31h9l30-38 31 3 17-33-14-15-21 13Z" />
+      <path d="m145 151 18-20 48-38-5 37-57 39-21 17-13-14Z" />
+      <path d="m202 93 20 31-29 64-2-57Z" />
+      <path d="m154 173 22-6 38 69h-9l-42-51-18 8Z" />
+    </g>
+    <g fill="none" stroke="currentColor" strokeLinecap="round"><path d="M174 67c-11-16-25-28-39-36" strokeWidth="5" /><path d="M188 66c-4-17-10-31-18-43" strokeWidth="5" /></g>
+  </svg>;
+}
+
+function Icon({ name, size = 16 }: { name: "plus" | "history" | "usage" | "settings" | "send" | "stop" | "chevron" | "close" | "copy" | "refresh" | "more"; size?: number }): JSX.Element {
+  const paths: Record<string, JSX.Element> = {
+    plus: <><path d="M8 3v10M3 8h10" /></>, history: <><path d="M3 8a5 5 0 1 0 1.4-3.5" /><path d="M3 3v3h3M8 5v3l2 1" /></>, usage: <><path d="M3 12V7M8 12V3M13 12V5" /><path d="M2 13h12" /></>,
+    settings: <><circle cx="8" cy="8" r="2.4" /><path d="m8 1.7.7 1.5 1.5.6 1.6-.5 1 1.1-.7 1.5.6 1.5 1.4.8-.2 1.5-1.6.3-1 1.3.1 1.6-1.4.7-1.1-1.1-1.6.2-1.1 1.2-1.4-.7.2-1.6-1-1.3-1.6-.3-.2-1.5 1.4-.8.6-1.5-.7-1.5 1-1.1 1.6.5 1.5-.6Z" /></>,
+    send: <path d="m2 8 12-6-3 12-3.2-4.2Z" />, stop: <rect x="4" y="4" width="8" height="8" rx="1" />, chevron: <path d="m5 6 3 3 3-3" />, close: <><path d="m4 4 8 8M12 4l-8 8" /></>, copy: <><rect x="5" y="5" width="7" height="7" rx="1" /><path d="M3 9V3h6" /></>, refresh: <><path d="M13 5a5 5 0 1 0 1 4" /><path d="M13 2v3h-3" /></>, more: <><circle cx="3" cy="8" r=".7" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r=".7" fill="currentColor" stroke="none" /><circle cx="13" cy="8" r=".7" fill="currentColor" stroke="none" /></>,
+  };
+  return <svg className="ui-icon" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.4" aria-hidden="true">{paths[name]}</svg>;
 }
 
 function Markdown({ content }: { content: string }): JSX.Element {
   const chunks = content.split(/```([\w-]*)\n?([\s\S]*?)```/g);
   const elements: JSX.Element[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
-    if (index % 3 === 0) {
-      const text = chunks[index];
-      if (text) elements.push(<span key={index} dangerouslySetInnerHTML={{ __html: escapeHtml(text).replace(/\n/g, "<br />") }} />);
-    } else if (index % 3 === 2) {
-      const code = chunks[index];
-      elements.push(<CodeBlock key={index} code={code} language={chunks[index - 1]} />);
-    }
+    if (index % 3 === 0) { if (chunks[index]) elements.push(<span key={index} dangerouslySetInnerHTML={{ __html: escapeHtml(chunks[index]).replace(/\n/g, "<br />") }} />); }
+    else if (index % 3 === 2) elements.push(<CodeBlock key={index} code={chunks[index]} language={chunks[index - 1]} />);
   }
   return <>{elements}</>;
 }
 
 function CodeBlock({ code, language }: { code: string; language: string }): JSX.Element {
   const copy = async (): Promise<void> => { await navigator.clipboard?.writeText(code); };
-  return <div className="code-block"><div className="code-header"><span>{language || "code"}</span><button onClick={() => void copy()}>Copy</button></div><pre><code>{code}</code></pre></div>;
+  return <div className="code-block"><div className="code-header"><span>{language || "code"}</span><button className="text-button" onClick={() => void copy()} title="Copy code"><Icon name="copy" size={13} /> Copy</button></div><pre><code>{code}</code></pre></div>;
 }
 
+function numberOf(record: UsageRecord | undefined, key: string): number { return Number(record?.[key] ?? 0); }
+function cost(value: unknown): string { return typeof value === "string" && value ? `$${Number(value).toFixed(4)}` : "$0.0000"; }
+function tokens(value: unknown): string { return Number(value ?? 0).toLocaleString(); }
+
 export function App(): JSX.Element {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState("");
-  const [mode, setMode] = useState<"ask" | "plan">("ask");
-  const [model, setModel] = useState("auto");
-  const [backend, setBackend] = useState<BackendState>({ state: "initializing", url: "", offlineTestMode: true });
-  const [workspace, setWorkspace] = useState("No workspace selected");
-  const [indexing, setIndexing] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const [usage, setUsage] = useState<{ model?: string; totalTokens?: number; latencyMs?: number }>({});
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [messages, setMessages] = useState<Message[]>([]); const [input, setInput] = useState(""); const [mode, setMode] = useState<Mode>("ask"); const [model, setModel] = useState("auto");
+  const [backend, setBackend] = useState<BackendState>({ state: "initializing", url: "", offlineTestMode: true }); const [workspace, setWorkspace] = useState("No workspace selected"); const [indexing, setIndexing] = useState<string>();
+  const [busy, setBusy] = useState(false); const [error, setError] = useState<string>(); const [usageOpen, setUsageOpen] = useState(false); const [historyOpen, setHistoryOpen] = useState(false); const [settingsOpen, setSettingsOpen] = useState(false); const [modeOpen, setModeOpen] = useState(false); const [modelOpen, setModelOpen] = useState(false);
+  const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot>(); const [localUsage, setLocalUsage] = useState<LocalUsage>(initialLocalUsage); const [models, setModels] = useState<ModelOption[]>([]); const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     const listener = (event: MessageEvent): void => {
       const message = event.data as Record<string, unknown>;
       switch (message.type) {
         case "backend": setBackend(message.status as BackendState); break;
-        case "workspace": {
-          setWorkspace(message.selected ? String(message.name ?? message.path ?? "Workspace") : String(message.message ?? message.path ?? "No workspace selected"));
-          const job = message.indexing as { job_status?: string } | undefined;
-          setIndexing(message.selected && job?.job_status && job.job_status !== "completed" ? job.job_status.replaceAll("-", " ") : undefined);
-          break;
-        }
+        case "models": setModels((message.models as ModelOption[]) ?? []); break;
+        case "workspace": { setWorkspace(message.selected ? String(message.name ?? message.path ?? "Workspace") : String(message.message ?? "No workspace selected")); const job = message.indexing as { job_status?: string } | undefined; setIndexing(message.selected && job?.job_status && !["completed", "partial", "cancelled", "failed"].includes(job.job_status) ? job.job_status.replaceAll("-", " ") : undefined); break; }
         case "user": setMessages((current) => [...current, { role: "user", content: String(message.content ?? "") }]); break;
-        case "assistant":
-          setMessages((current) => [...current, { role: "assistant", content: String(message.content ?? ""), model: String(message.model ?? ""), usage: message.usage as Message["usage"], latencyMs: Number(message.latencyMs ?? 0) }]);
-          setUsage({ model: String(message.model ?? ""), totalTokens: Number((message.usage as { total_tokens?: number } | undefined)?.total_tokens ?? 0), latencyMs: Number(message.latencyMs ?? 0) });
-          break;
+        case "assistant": { const responseUsage = message.usage as Message["usage"]; setMessages((current) => [...current, { role: "assistant", content: String(message.content ?? ""), model: String(message.model ?? ""), provider: String(message.provider ?? "configured"), offline: Boolean(message.offline), responseSource: String(message.responseSource ?? "backend"), usage: responseUsage, latencyMs: Number(message.latencyMs ?? 0) }]); if (responseUsage) setLocalUsage((current) => ({ input: current.input + Number(responseUsage.prompt_tokens ?? 0), output: current.output + Number(responseUsage.completion_tokens ?? 0), total: current.total + Number(responseUsage.total_tokens ?? 0), requests: current.requests + 1, latency: Number(message.latencyMs ?? 0) })); break; }
+        case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); break;
+        case "usageError": setError(String(message.message ?? "Usage data is unavailable.")); break;
         case "busy": setBusy(Boolean(message.value)); break;
         case "error": setError(String(message.message ?? "Mantis request failed.")); setBusy(false); break;
-        case "newChat": setMessages([]); setError(undefined); setUsage({}); break;
-        case "historyLoaded": {
-          const conversation = message.conversation as { messages?: Message[] };
-          setMessages(conversation.messages ?? []);
-          break;
-        }
+        case "newChat": setMessages([]); setError(undefined); setLocalUsage(initialLocalUsage); break;
+        case "historyLoaded": setMessages(((message.conversation as { messages?: Message[] }).messages ?? [])); break;
         case "composerContext": setInput((current) => current || `${String(message.value ?? "")}\n`); inputRef.current?.focus(); break;
       }
     };
-    window.addEventListener("message", listener);
-    vscode.postMessage({ type: "ready" });
-    return () => window.removeEventListener("message", listener);
+    window.addEventListener("message", listener); vscode.postMessage({ type: "ready" }); return () => window.removeEventListener("message", listener);
   }, []);
 
-  const statusLabel = useMemo(() => {
-    if (backend.state === "connected") return "Connected";
-    if (backend.state === "waiting") return "Waiting for backend";
-    if (backend.state === "authentication-failed") return "Authentication failed";
-    return backend.state.replaceAll("-", " ");
-  }, [backend.state]);
-  const send = (): void => {
-    const text = input.trim();
-    if (!text || busy || backend.state !== "connected") return;
-    setError(undefined);
-    setInput("");
-    vscode.postMessage({ type: "send", text, mode, model });
-  };
-  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); }
-  };
+  const statusLabel = useMemo(() => { if (backend.offlineTestMode && ["connected", "waiting"].includes(backend.state)) return "Offline"; if (backend.state === "connected") return "Connected"; if (backend.state === "waiting") return "Waiting"; if (backend.state === "authentication-failed") return "Auth failed"; return backend.state.replaceAll("-", " "); }, [backend]);
+  const effectiveProvider = backend.offlineTestMode || backend.provider === "mock" ? "MockProvider" : (backend.provider ?? "Claude"); const workspaceLabel = workspace.split(/[\\/]/).pop() || workspace; const selectedModel = models.find((item) => item.name === model || item.alias === model); const modeLabel = mode === "ask" ? "Ask" : mode === "plan" ? "Plan" : mode === "edit" ? "Edit" : "Agent";
+  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected" || mode === "edit" || mode === "agent") return; setError(undefined); setInput(""); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
+  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "backend", action: "check" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
+  const refreshUsage = (): void => { setUsageOpen(true); vscode.postMessage({ type: "usage" }); }; const session = usageSnapshot?.session_usage; const month = usageSnapshot?.month_usage; const sessionTokens = backend.offlineTestMode ? localUsage.total : numberOf(session, "total_tokens"); const budgetLimit = Number(usageSnapshot?.limits_usd?.total ?? 0); const budgetUsed = Number(usageSnapshot?.total_cost_usd ?? 0); const budgetPercent = budgetLimit > 0 ? Math.min(100, Math.round((budgetUsed / budgetLimit) * 100)) : 0;
 
   return <main className="app">
-    <header className="header">
-      <div className="brand"><span className="logo">M</span><strong>Mantis</strong><span className="badge">AI</span></div>
-      <div className="header-actions"><button title="Start a new conversation" onClick={() => vscode.postMessage({ type: "newChat" })}>New Chat</button><button title="Conversation history" onClick={() => vscode.postMessage({ type: "history" })}>History</button><button title="Mantis settings" onClick={() => vscode.postMessage({ type: "openSettings" })}>Settings</button></div>
-    </header>
-    <section className="status-strip"><span className={backend.state === "connected" ? "dot online" : "dot"} /> <span>{statusLabel}</span><span className="separator">•</span><span>{workspace}</span>{indexing && <span className="status-message">Indexing: {indexing}</span>}{backend.message && backend.state !== "connected" && <span className="status-message" title={backend.message}>{backend.message}</span>}{backend.offlineTestMode && <span className="test-badge">Offline MockProvider</span>}{backend.state !== "connected" && !busy && <button className="retry" onClick={() => vscode.postMessage({ type: "retryConnection" })}>Retry</button>}</section>
-    <section className="chat" aria-live="polite">
-      {messages.length === 0 && <div className="welcome"><div className="welcome-icon">✦</div><h1>How can Mantis help?</h1><p>Ask about your code, request a plan, or explain a selected section.</p><div className="suggestions"><button onClick={() => setInput("Explain this project simply.")}>Explain this project</button><button onClick={() => setInput("Find the main issue in the current file.")}>Review current file</button></div></div>}
-      {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : "Mantis"}</div><div className="message-body"><Markdown content={message.content} /></div>{message.role === "assistant" && message.model && <div className="message-meta">{message.model}{message.usage?.total_tokens ? ` • ${message.usage.total_tokens} tokens` : ""}</div>}</article>)}
-      {busy && <div className="typing"><span /> <span /> <span /> Mantis is thinking…</div>}
-      {error && <div className="error" role="alert">{error}<button onClick={() => setError(undefined)}>Dismiss</button></div>}
-    </section>
-    <footer className="composer-wrap">
-      <div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Message Mantis…" : "Waiting for the backend…"} rows={3} aria-label="Message Mantis" /><div className="composer-toolbar"><div className="selectors"><select value={mode} onChange={(event) => setMode(event.target.value as "ask" | "plan")} aria-label="Mode"><option value="ask">Ask</option><option value="plan">Plan</option><option value="edit" disabled>Edit (approval)</option><option value="agent" disabled>Agent (approval)</option></select><select value={model} onChange={(event) => setModel(event.target.value)} aria-label="Model"><option value="auto">Auto</option><option value="haiku">Claude Haiku</option><option value="sonnet">Claude Sonnet</option><option value="opus">Claude Opus</option></select><button className="disabled-control" disabled title="Attachments will be connected in a later phase">Attach</button></div><button className="send" onClick={send} disabled={!input.trim() || busy || backend.state !== "connected"} aria-label="Send message">{busy ? "Stop" : "Send"}</button></div></div>
-      <div className="footer-meta"><span>{usage.model ? `${usage.model} • ${usage.totalTokens ?? 0} tokens` : "No request yet"}</span><span>{usage.latencyMs ? `${Math.round(usage.latencyMs)} ms` : ""}</span></div>
-    </footer>
+    <header className="header"><div className="brand"><span className="brand-mark"><MantisMark size={22} /></span><strong>Mantis</strong></div><div className="header-actions"><button className="icon-button" title="New chat" aria-label="New chat" onClick={() => vscode.postMessage({ type: "newChat" })}><Icon name="plus" /></button><button className={`icon-button ${historyOpen ? "active" : ""}`} title="Conversation history" aria-label="Conversation history" onClick={() => { setHistoryOpen((value) => !value); setSettingsOpen(false); vscode.postMessage({ type: "history" }); }}><Icon name="history" /></button><button className={`icon-button ${usageOpen ? "active" : ""}`} title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`icon-button ${settingsOpen ? "active" : ""}`} title="Settings" aria-label="Settings" onClick={() => setSettingsOpen((value) => !value)}><Icon name="settings" /></button></div></header>
+    <section className="status-strip" aria-label="Mantis status"><span className={`status-dot ${backend.state === "connected" ? "online" : ""}`} /><span className="status-primary">{statusLabel}</span><span className="status-divider">•</span><span className="workspace-name" title={workspace}>{workspaceLabel}</span>{indexing && <span className="status-indexing">{indexing}…</span>}<span className="provider-label" title={backend.offlineTestMode ? "Responses are generated locally by MockProvider. No billable provider request is made." : `Effective provider: ${effectiveProvider}`}>{effectiveProvider}</span>{backend.state !== "connected" && !busy && <button className="status-action" onClick={() => vscode.postMessage({ type: "retryConnection" })}>Retry</button>}</section>
+    {usageOpen && <UsagePanel snapshot={usageSnapshot} localUsage={localUsage} sessionTokens={sessionTokens} budgetPercent={budgetPercent} onClose={() => setUsageOpen(false)} />}
+    {settingsOpen && <section className="popover settings-panel" role="dialog" aria-label="Mantis settings"><div className="panel-heading"><strong>Settings</strong><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><Icon name="close" /></button></div><div className="settings-row"><span>Provider</span><strong>{effectiveProvider}</strong></div><div className="settings-row"><span>Backend</span><strong>{statusLabel}</strong></div><div className="settings-row"><span>Mode</span><strong>{backend.offlineTestMode ? "Offline testing" : "Configured"}</strong></div><div className="panel-actions"><button onClick={() => vscode.postMessage({ type: "openSettings" })}>Open VS Code settings</button><button onClick={() => vscode.postMessage({ type: "showDiagnostics" })}>Show diagnostics</button></div></section>}
+    <section className="chat" aria-live="polite">{messages.length === 0 && <div className="welcome"><div className="welcome-mark"><MantisMark size={42} /></div><h1>What shall we build?</h1><p>Ask questions, explore your code or plan a change.</p><div className="suggestions"><button onClick={() => setInput("Explain this project simply.")}>Explain this project</button><button onClick={() => setInput("Review the current file.")}>Review current file</button><button onClick={() => setInput("Find potential bugs.")}>Find potential bugs</button><button onClick={() => setInput("Plan a new feature.")}>Plan a feature</button></div>{!workspace.startsWith("No workspace") && backend.state === "connected" ? <span className="welcome-hint">{workspaceLabel} is ready</span> : <button className="open-workspace" onClick={() => vscode.postMessage({ type: "selectWorkspace" })}>Open a workspace</button>}</div>}{messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div><div className="message-body"><Markdown content={message.content} /></div>{message.role === "assistant" && message.model && <div className="message-meta">{message.offline ? `Local MockProvider • Simulated ${tokens(message.usage?.total_tokens)} tokens • $0.00` : `${message.provider ?? "Provider"} • ${message.model} • ${tokens(message.usage?.total_tokens)} tokens`}{message.latencyMs ? ` • ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}{busy && <div className="typing"><span /><span /><span /> Mantis is thinking…</div>}{error && <div className="error" role="alert">{error}<button className="text-button" onClick={() => setError(undefined)}>Dismiss</button></div>}</section>
+    <footer className="composer-wrap"><div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Not connected", disabled: true }, { value: "agent", label: "Agent · approval required", description: "Not connected", disabled: true }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected" || mode === "edit" || mode === "agent"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{backend.offlineTestMode ? "Offline · simulated tokens · $0.00" : `${effectiveProvider} · ${model === "auto" ? "Auto routing" : model}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
   </main>;
 }
+
+function Selector({ open, setOpen, label, items, onSelect }: { open: boolean; setOpen: (value: boolean) => void; label: string; items: Array<{ value: string; label: string; description: string; disabled?: boolean }>; onSelect: (value: string) => void }): JSX.Element { return <div className="selector-wrap"><button className="selector-button" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label}<Icon name="chevron" size={13} /></button>{open && <div className="selector-menu" role="menu">{items.map((item) => <button key={item.value} role="menuitem" disabled={item.disabled} onClick={() => { onSelect(item.value); setOpen(false); }}><span>{item.label}</span><small>{item.description}</small></button>)}</div>}</div>; }
+
+function UsagePanel({ snapshot, localUsage, sessionTokens, budgetPercent, onClose }: { snapshot?: UsageSnapshot; localUsage: LocalUsage; sessionTokens: number; budgetPercent: number; onClose: () => void }): JSX.Element {
+  const modelUsage = snapshot?.model_usage ?? []; const history = snapshot?.request_history ?? []; const daily = snapshot?.daily_usage ?? []; const session = snapshot?.session_usage; const month = snapshot?.month_usage;
+  return <section className="usage-panel" role="dialog" aria-label="Usage and cost dashboard"><div className="panel-heading"><div><strong>Usage & cost</strong><small>Authoritative local ledger</small></div><button className="icon-button" aria-label="Close usage" onClick={onClose}><Icon name="close" /></button></div><div className="usage-notice">{snapshot?.provider_balance_available ? "Provider balance is available from the configured source." : "Provider balance unavailable"}</div><section className="usage-section"><h2>Current session</h2><div className="metric-grid"><Metric label="Tokens" value={tokens(sessionTokens)} detail={localUsage.requests ? "Mock simulation" : `${tokens(numberOf(session, "input_tokens"))} in · ${tokens(numberOf(session, "output_tokens"))} out`} /><Metric label="Requests" value={tokens(snapshot?.session_usage ? numberOf(session, "requests") : localUsage.requests)} /><Metric label="Cost" value={snapshot?.session_usage ? cost(session?.cost_usd) : "$0.0000"} detail={snapshot ? "Recorded ledger" : "Awaiting data"} /><Metric label="Latency" value={snapshot?.average_latency_ms ? `${Math.round(snapshot.average_latency_ms)} ms` : localUsage.latency ? `${Math.round(localUsage.latency)} ms` : "—"} /></div></section><section className="usage-section"><h2>Budget status</h2><div className="budget-line"><span>Configured total limit</span><strong>{snapshot?.limits_usd?.total ? cost(snapshot.limits_usd.total) : "Not configured"}</strong></div><div className="progress-track"><span style={{ width: `${budgetPercent}%` }} /></div><div className="budget-line muted"><span>{budgetPercent}% used · remaining authorized budget</span><strong>{snapshot?.remaining_demo_budget_usd ? cost(snapshot.remaining_demo_budget_usd) : "Unavailable"}</strong></div><div className="budget-line muted"><span>Reserved / reconciled</span><span>{cost(snapshot?.reserved_cost_usd)} / {cost(snapshot?.reconciled_cost_usd)}</span></div></section><section className="usage-section period-grid"><div><h2>Today</h2><strong>{tokens(numberOf(snapshot?.today_usage, "total_tokens"))} tokens</strong><small>{tokens(numberOf(snapshot?.today_usage, "requests"))} requests · {cost(snapshot?.daily_cost_usd)}</small></div><div><h2>This month</h2><strong>{tokens(numberOf(month, "total_tokens"))} tokens</strong><small>{tokens(numberOf(month, "requests"))} requests · {cost(String(month?.cost_usd ?? "0"))}</small></div></section><section className="usage-section"><h2>By model</h2>{modelUsage.length ? <div className="usage-list">{modelUsage.map((item, index) => <div className="usage-list-row" key={`${String(item.model_id)}-${index}`}><span>{String(item.model_id ?? "Unknown model")}</span><span>{tokens(item.total_tokens)} tokens</span><span>{cost(item.cost_usd)}</span></div>)}</div> : <p className="empty-note">No billable provider usage recorded.</p>}</section><section className="usage-section"><h2>Recent requests</h2>{history.length ? <div className="usage-history">{history.slice(0, 8).map((item, index) => <div className="history-row" key={`${String(item.request_id)}-${index}`}><span className={`history-state ${String(item.status)}`}>{String(item.status ?? "unknown")}</span><span>{String(item.model_id ?? "model")}</span><span>{tokens(item.total_tokens)} tokens</span><span>{cost(item.cost_usd)}</span></div>)}</div> : <p className="empty-note">No recorded requests. Offline responses are local simulations.</p>}</section><section className="usage-section"><h2>History</h2>{daily.length ? <div className="daily-bars">{daily.slice(0, 7).map((item, index) => <div className="daily-bar" key={`${String(item.day)}-${index}`}><span style={{ height: `${Math.max(8, Math.min(100, Number(item.total_tokens ?? 0) / Math.max(1, Number(daily[0].total_tokens ?? 1)) * 100))}%` }} /><small>{String(item.day ?? "")}</small></div>)}</div> : <p className="empty-note">Historical usage will appear after recorded provider requests.</p>}</section></section>;
+}
+
+function Metric({ label, value, detail }: { label: string; value: string; detail?: string }): JSX.Element { return <div className="metric"><small>{label}</small><strong>{value}</strong>{detail && <span>{detail}</span>}</div>; }

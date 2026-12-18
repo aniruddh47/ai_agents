@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
 import { fetchWithTimeout, transportFor } from "./http";
 import { request as nodeRequest } from "node:http";
-import type { ChatResult, Conversation, WorkspaceResponse } from "../types";
+import type { ChatResult, Conversation, UsageSnapshot, WorkspaceResponse } from "../types";
 
 export interface ModelProfile {
   name: string;
@@ -140,8 +140,8 @@ export class MantisClient {
     });
   }
 
-  public async spending(signal?: AbortSignal): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>("/api/v1/development/spending", { signal });
+  public async spending(signal?: AbortSignal): Promise<UsageSnapshot> {
+    return this.request<UsageSnapshot>("/api/v1/development/spending", { signal });
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {

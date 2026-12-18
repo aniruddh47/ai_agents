@@ -4,6 +4,7 @@ import { MantisClient } from "./client/mantisClient";
 import { MantisViewProvider } from "./views/mantisViewProvider";
 
 let activeBackend: BackendManager | undefined;
+let setupPromptShown = false;
 
 declare const __MANTIS_BUILD_ID__: string | undefined;
 const buildIdentity = typeof __MANTIS_BUILD_ID__ === "undefined" ? "dev-unbundled" : __MANTIS_BUILD_ID__;
@@ -25,6 +26,7 @@ export function activate(context: vscode.ExtensionContext): void {
     status.backgroundColor = value.state === "connected" ? undefined : new vscode.ThemeColor("statusBarItem.warningBackground");
     status.show();
   };
+  const openBackendSettings = (): Thenable<unknown> => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis backend");
 
   context.subscriptions.push(
     output,
@@ -42,6 +44,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("mantis.stopBackend", async () => { await backend.stop(); updateStatus(); }),
     vscode.commands.registerCommand("mantis.showLogs", () => output.show(true)),
     vscode.commands.registerCommand("mantis.showDiagnostics", () => provider.showDiagnostics()),
+    vscode.commands.registerCommand("mantis.configureBackend", () => openBackendSettings()),
     vscode.commands.registerCommand("mantis.testBackendConnectivity", async () => {
       output.show(true);
       output.appendLine(`[Mantis ${new Date().toISOString()}] Connectivity diagnostic started for ${backend.url}.`);
@@ -67,7 +70,15 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidGrantWorkspaceTrust(() => void provider.handleWorkspaceChange())
   );
   updateStatus();
-  void backend.ensureStarted().catch((error: unknown) => output.appendLine(`[startup] ${error instanceof Error ? error.message : String(error)}`));
+  void backend.ensureStarted().catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    output.appendLine(`[startup] ${message}`);
+    if (!setupPromptShown && backend.currentStatus.state === "configuration-required") {
+      setupPromptShown = true;
+      const choice = await vscode.window.showErrorMessage("Mantis needs a trusted backend installation directory before it can start.", "Open Mantis Settings");
+      if (choice) await openBackendSettings();
+    }
+  });
 }
 
 export async function deactivate(): Promise<void> {

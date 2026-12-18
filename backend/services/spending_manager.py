@@ -216,7 +216,9 @@ class SpendingManager:
         return _money(actual)
 
     def snapshot(self, *, session_key: str = "default") -> dict[str, Any]:
-        day_key = datetime.now(timezone.utc).date().isoformat()
+        now = datetime.now(timezone.utc)
+        day_key = now.date().isoformat()
+        month_key = now.strftime("%Y-%m")
         scopes = ["total", f"daily:{day_key}", f"session:{session_key}"]
         with self._connect() as connection:
             rows = {row["scope"]: row for row in connection.execute("SELECT * FROM spending_ledger WHERE scope IN (?, ?, ?)", scopes).fetchall()}
@@ -245,6 +247,7 @@ class SpendingManager:
             ).fetchall()
             history_rows = connection.execute(
                 """SELECT request_id, model_id, status, started_at, finished_at, attempt,
+                    session_key,
                     input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
                     cache_creation_input_tokens, cost_usd, latency_ms, error
                     FROM spending_requests ORDER BY started_at DESC LIMIT 50"""
@@ -254,8 +257,38 @@ class SpendingManager:
                     COALESCE(SUM(total_tokens), 0) AS total_tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd
                     FROM spending_requests GROUP BY day ORDER BY day DESC LIMIT 30"""
             ).fetchall()
+            period_rows = connection.execute(
+                """SELECT
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN input_tokens ELSE 0 END), 0) AS session_input_tokens,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN output_tokens ELSE 0 END), 0) AS session_output_tokens,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN total_tokens ELSE 0 END), 0) AS session_total_tokens,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN cache_read_input_tokens ELSE 0 END), 0) AS session_cache_read_input_tokens,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN cache_creation_input_tokens ELSE 0 END), 0) AS session_cache_creation_input_tokens,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN cost_usd ELSE 0 END), 0) AS session_cost_usd,
+                    COALESCE(SUM(CASE WHEN session_key = ? THEN 1 ELSE 0 END), 0) AS session_requests,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 10) = ? THEN input_tokens ELSE 0 END), 0) AS today_input_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 10) = ? THEN output_tokens ELSE 0 END), 0) AS today_output_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 10) = ? THEN total_tokens ELSE 0 END), 0) AS today_total_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 10) = ? THEN cost_usd ELSE 0 END), 0) AS today_cost_usd,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 10) = ? THEN 1 ELSE 0 END), 0) AS today_requests,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 7) = ? THEN input_tokens ELSE 0 END), 0) AS month_input_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 7) = ? THEN output_tokens ELSE 0 END), 0) AS month_output_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 7) = ? THEN total_tokens ELSE 0 END), 0) AS month_total_tokens,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 7) = ? THEN cost_usd ELSE 0 END), 0) AS month_cost_usd,
+                    COALESCE(SUM(CASE WHEN substr(started_at, 1, 7) = ? THEN 1 ELSE 0 END), 0) AS month_requests
+                    FROM spending_requests""",
+                (session_key, session_key, session_key, session_key, session_key, session_key, session_key,
+                 day_key, day_key, day_key, day_key, day_key,
+                 month_key, month_key, month_key, month_key, month_key),
+            ).fetchone()
+            pending = connection.execute(
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0) AS reserved_cost_usd FROM spending_requests WHERE status='pending'"
+            ).fetchone()
+            reconciled = connection.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS reconciled_cost_usd FROM spending_requests WHERE status IN ('succeeded', 'failed')"
+            ).fetchone()
         total_cost = Decimal(rows.get(scopes[0], {"amount": "0"})["amount"])
-        purchased_reference = Decimal("20")
+        purchased_reference = self.settings.purchased_credit_reference_usd
         total_requests = int(total_row["requests"] if total_row else 0)
         failed_requests = int(total_row["failed_requests"] if total_row else 0)
         model_usage = [dict(row) | {"cost_usd": str(_money(Decimal(str(row["cost_usd"]))))} for row in model_rows]
@@ -298,8 +331,34 @@ class SpendingManager:
             "cache_creation_input_tokens": int(aggregate["cache_creation_input_tokens"] if aggregate else 0),
             "average_latency_ms": round(float(aggregate["average_latency_ms"] if aggregate else 0), 2),
             "remaining_demo_budget_usd": str(_money(max(Decimal("0"), limits["total"] - total_cost))),
-            "purchased_credit_reference_usd": str(purchased_reference),
-            "estimated_remaining_purchased_credits_usd": str(_money(max(Decimal("0"), purchased_reference - total_cost))),
+            "provider_balance_available": False,
+            "purchased_credit_reference_usd": str(_money(purchased_reference)) if purchased_reference is not None else None,
+            "estimated_remaining_purchased_credits_usd": str(_money(max(Decimal("0"), purchased_reference - total_cost))) if purchased_reference is not None else None,
+            "reserved_cost_usd": str(_money(Decimal(str(pending["reserved_cost_usd"] if pending else 0)))),
+            "reconciled_cost_usd": str(_money(Decimal(str(reconciled["reconciled_cost_usd"] if reconciled else 0)))),
+            "session_usage": {
+                "requests": int(period_rows["session_requests"] if period_rows else 0),
+                "input_tokens": int(period_rows["session_input_tokens"] if period_rows else 0),
+                "output_tokens": int(period_rows["session_output_tokens"] if period_rows else 0),
+                "total_tokens": int(period_rows["session_total_tokens"] if period_rows else 0),
+                "cache_read_input_tokens": int(period_rows["session_cache_read_input_tokens"] if period_rows else 0),
+                "cache_creation_input_tokens": int(period_rows["session_cache_creation_input_tokens"] if period_rows else 0),
+                "cost_usd": str(_money(Decimal(str(period_rows["session_cost_usd"] if period_rows else 0)))),
+            },
+            "today_usage": {
+                "requests": int(period_rows["today_requests"] if period_rows else 0),
+                "input_tokens": int(period_rows["today_input_tokens"] if period_rows else 0),
+                "output_tokens": int(period_rows["today_output_tokens"] if period_rows else 0),
+                "total_tokens": int(period_rows["today_total_tokens"] if period_rows else 0),
+                "cost_usd": str(_money(Decimal(str(period_rows["today_cost_usd"] if period_rows else 0)))),
+            },
+            "month_usage": {
+                "requests": int(period_rows["month_requests"] if period_rows else 0),
+                "input_tokens": int(period_rows["month_input_tokens"] if period_rows else 0),
+                "output_tokens": int(period_rows["month_output_tokens"] if period_rows else 0),
+                "total_tokens": int(period_rows["month_total_tokens"] if period_rows else 0),
+                "cost_usd": str(_money(Decimal(str(period_rows["month_cost_usd"] if period_rows else 0)))),
+            },
             "model_usage": model_usage,
             "request_history": [dict(row) for row in history_rows],
             "daily_usage": daily_usage,

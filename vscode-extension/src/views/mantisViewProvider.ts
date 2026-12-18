@@ -9,16 +9,18 @@ type HostMessage =
   | { type: "send"; text: string; mode: "ask" | "plan"; model: string }
   | { type: "newChat" }
   | { type: "history" }
+  | { type: "usage" }
   | { type: "openSettings" }
   | { type: "retryConnection" }
   | { type: "showDiagnostics" }
+  | { type: "selectWorkspace" }
   | { type: "backend"; action: "start" | "restart" | "stop" | "check" }
   | { type: "addSelection" };
 
 function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
-  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "addSelection") return true;
+  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection") return true;
   if (message.type === "send") return typeof message.text === "string" && (message.mode === "ask" || message.mode === "plan") && typeof message.model === "string";
   if (message.type === "backend") return message.action === "start" || message.action === "restart" || message.action === "stop" || message.action === "check";
   return false;
@@ -141,12 +143,16 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.newChat();
       } else if (message.type === "history") {
         await this.showHistory();
+      } else if (message.type === "usage") {
+        await this.showUsage();
       } else if (message.type === "openSettings") {
         await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis");
       } else if (message.type === "retryConnection") {
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
       } else if (message.type === "showDiagnostics") {
         await this.showDiagnostics();
+      } else if (message.type === "selectWorkspace") {
+        await vscode.commands.executeCommand("mantis.selectWorkspace");
       } else if (message.type === "backend") {
         await this.runBackendCommand(message.action);
       } else if (message.type === "addSelection") {
@@ -187,6 +193,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       context_refs: currentFile ? [`@file:${currentFile}`] : [],
     });
     this.postResult(result);
+    await this.showUsage();
     this.post({ type: "busy", value: false });
   }
 
@@ -199,6 +206,16 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const conversation = await this.client.getConversation(this.conversationId);
     this.post({ type: "historyLoaded", conversation });
     this.reveal();
+  }
+
+  private async showUsage(): Promise<void> {
+    try {
+      const snapshot = await this.client.spending();
+      this.post({ type: "usage", snapshot });
+    } catch (error: unknown) {
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] usage unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      this.post({ type: "usageError", message: "Usage data is unavailable while the backend is disconnected." });
+    }
   }
 
   private async runBackendCommand(action: Extract<HostMessage, { type: "backend" }>["action"]): Promise<void> {
@@ -230,6 +247,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     if (generation !== this.connectionGeneration) { clearTimeout(timer); return; }
     this.output.appendLine(`[Mantis ${new Date().toISOString()}] Capabilities loaded.`);
     this.output.appendLine(`[Mantis ${new Date().toISOString()}] Session authentication successful; provider=${connection.health.provider}.`);
+    try {
+      const modelMetadata = await this.client.models(controller.signal);
+      this.post({ type: "models", models: modelMetadata.profiles });
+    } catch (error: unknown) {
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] model metadata unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
     this.backend.setConnectionState("registering-workspace", "Registering the active VS Code workspace.", connection.health.provider);
     try {
       await this.syncWorkspace(controller.signal);
@@ -322,7 +345,18 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postResult(result: ChatResult): void {
-    this.post({ type: "assistant", content: result.answer, model: result.model_used, usage: result.usage, latencyMs: result.latency_ms, contextFiles: result.context_files });
+    const offline = this.backend.currentStatus.offlineTestMode || this.backend.currentStatus.provider === "mock";
+    this.post({
+      type: "assistant",
+      content: result.answer,
+      model: result.model_used,
+      provider: offline ? "mock" : (this.backend.currentStatus.provider ?? "configured"),
+      offline,
+      responseSource: offline ? "local" : "backend",
+      usage: result.usage,
+      latencyMs: result.latency_ms,
+      contextFiles: result.context_files,
+    });
   }
 
   private post(message: Record<string, unknown>): void { void this.view?.webview.postMessage(message); }
