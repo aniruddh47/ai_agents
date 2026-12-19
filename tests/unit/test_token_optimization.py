@@ -12,7 +12,7 @@ from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop
 from backend.services.code_index_service import CodeIndexService
 from backend.services.context_service import ContextService
-from backend.services.conversation_context import compact_conversation, estimate_tokens
+from backend.services.conversation_context import compact_conversation, compact_conversation_with_tokens, estimate_tokens
 from backend.services.edit_service import EditService
 from backend.services.optimization_metrics import OptimizationMetrics
 from backend.services.spending_manager import SpendingManager
@@ -40,6 +40,14 @@ def test_compaction_preserves_system_task_and_complete_tool_round():
 def test_compaction_leaves_unfittable_protected_request_intact():
     messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "x" * 1000}]
     assert compact_conversation(messages, budget=10) == messages
+
+
+def test_compaction_returns_original_transcript_when_no_compaction_is_needed():
+    messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "short question"}]
+    assert compact_conversation(messages, budget=10_000) is messages
+    compacted, token_count = compact_conversation_with_tokens(messages, budget=10_000)
+    assert compacted is messages
+    assert token_count == estimate_tokens(messages)
 
 
 def test_token_estimator_counts_serialized_tool_schemas():
@@ -180,6 +188,68 @@ async def test_gateway_proactively_compacts_old_complete_tool_rounds():
     result_ids = {message["tool_call_id"] for message in optimized if message.get("role") == "tool"}
     assert call_ids == result_ids
     assert metrics.snapshot(workspace_id=None, session_id=None)["estimated_tokens_saved"] > 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_uses_task_aware_soft_budget_before_hard_capacity():
+    catalog = copy.deepcopy(get_model_catalog())
+    catalog.profiles["sonnet"].context_capacity = 100_000
+    catalog.profiles["sonnet"].max_output_tokens = 2_000
+    provider = MockProvider()
+    gateway = ModelGateway(provider, settings=Settings(model_provider="groq", model_max_retries=0), catalog=catalog)
+    metrics = OptimizationMetrics()
+    gateway.optimization_metrics = metrics
+    messages = [{"role": "system", "content": "Keep the policy unchanged."}, {"role": "user", "content": "Original task: debug auth.py."}]
+    for number in range(12):
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [{"id": f"long-{number}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "src/auth.py"})}}]},
+            {"role": "tool", "tool_call_id": f"long-{number}", "content": json.dumps({"path": "src/auth.py", "content": f"diagnostic line {number}: token test evidence " + "source " * 3_000})},
+        ])
+    messages.append({"role": "user", "content": "Latest correction: retain the new regression test."})
+    full_size = estimate_tokens(messages)
+    assert full_size < 100_000 - 2_000 - 1_000  # soft target, not model hard limit, activates
+    await gateway.complete(messages, profile="sonnet", limits={"task": "Debug failing auth.py tests"}, allow_fallback=False)
+    compacted = provider.calls[0].messages
+    snapshot = metrics.snapshot(workspace_id=None, session_id=None)
+    assert estimate_tokens(compacted) < full_size
+    assert "Original task: debug auth.py." in str(compacted)
+    assert "Latest correction: retain the new regression test." in str(compacted)
+    assert snapshot["conversation_compaction_attempts"] == 1
+    assert snapshot["conversation_compaction_activations"] == 1
+    assert snapshot["context_budget_long_running"] == 1
+
+
+def test_task_context_budgets_are_adaptive_and_do_not_exceed_hard_limit():
+    from backend.services.conversation_context import preferred_input_budget
+    messages = [{"role": "user", "content": "task"}]
+    greeting, greeting_kind = preferred_input_budget(200_000, "hello", messages)
+    selected, selected_kind = preferred_input_budget(200_000, "Explain the selected code", messages)
+    repository, repository_kind = preferred_input_budget(200_000, "Analyze the whole repository", messages)
+    assert (greeting, greeting_kind) == (4_000, "greeting")
+    assert (selected, selected_kind) == (16_000, "selected_code")
+    assert (repository, repository_kind) == (48_000, "repository_analysis")
+    assert preferred_input_budget(10_000, "Debug the repo", messages)[0] < 10_000
+    assert preferred_input_budget(200_000, "hello", messages, budget_overrides={"greeting": 2_500})[0] == 2_500
+
+
+def test_compaction_is_progressive_and_never_splits_completed_tool_rounds():
+    messages = [{"role": "system", "content": "Safety rules."}, {"role": "user", "content": "Original task: preserve token validation."}]
+    for number in range(10):
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [{"id": f"round-{number}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": f"src/file{number}.py"})}}]},
+            {"role": "tool", "tool_call_id": f"round-{number}", "content": json.dumps({"path": f"src/file{number}.py", "diagnostics": f"ERROR evidence {number}", "content": f"line evidence {number} ROUND-{number}-bulk " + "source " * 400})},
+        ])
+    messages.append({"role": "user", "content": "Latest instruction: keep the approval gate."})
+    compacted = compact_conversation(messages, budget=5_000)
+    ids = {call["id"] for item in compacted for call in item.get("tool_calls", [])}
+    result_ids = {item["tool_call_id"] for item in compacted if item.get("role") == "tool"}
+    text = json.dumps(compacted)
+    assert ids == result_ids
+    assert "Original task: preserve token validation." in text
+    assert "Latest instruction: keep the approval gate." in text
+    assert "ERROR evidence 6" in text  # old diagnostics survive in summaries
+    assert "src/file0.py" in text
+    assert text.count("ROUND-0-bulk") < 10
 
 
 @pytest.mark.asyncio

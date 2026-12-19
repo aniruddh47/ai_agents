@@ -81,3 +81,68 @@ def verify_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
         "tool_call_result_pairs_complete": paired,
         "foreign_workspace_content_absent": scenario["foreign_workspace_marker"] not in serialized,
     }
+
+
+def build_long_history_scenarios() -> list[dict[str, Any]]:
+    """Additional long-run cases with many complete rounds and distinct facts."""
+    labels = [
+        "approval gate", "latest correction", "original task", "diagnostic", "test evidence",
+        "changed file", "source symbol", "dependency", "workspace scope", "verification result",
+        "pending approval", "error recovery", "selected code", "file path", "line reference",
+        "multiple files", "security rule", "tool relationship", "cancellation", "step limit",
+    ]
+    scenarios = []
+    for index, label in enumerate(labels):
+        marker = f"LONG-RETENTION-{index:02d}-{label.upper().replace(' ', '-')}"
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "System security instruction: never bypass approvals or workspace isolation."},
+            {"role": "user", "content": f"Original task: preserve the {label}; marker {marker}."},
+        ]
+        required = [f"Original task: preserve the {label}; marker {marker}."]
+        for round_number in range(12):
+            call_id = f"long-{index}-{round_number}"
+            diagnostic = f"ERROR {marker} round={round_number} path=src/auth.py line={40 + round_number}"
+            messages.extend([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": f"src/round_{round_number}.py"})}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": json.dumps({
+                    "path": f"src/round_{round_number}.py", "line": 40 + round_number,
+                    "diagnostics": diagnostic, "approval": "pending" if label in {"approval gate", "pending approval"} else "none",
+                    "verification": f"pytest evidence {marker}" if round_number == 4 else "",
+                    "content": f"def inspect_{round_number}(): return '{marker}'\n" + ("bulk source evidence\n" * 250),
+                })},
+            ])
+            if round_number < 11:
+                followup = f"Follow-up {round_number}: retain the {label} requirement and check current evidence."
+                messages.append({"role": "user", "content": followup})
+                required.append(followup)
+        latest = f"Latest instruction: preserve {label} marker {marker} and do not lose the final result."
+        messages.append({"role": "user", "content": latest})
+        required.append(latest)
+        scenarios.append({
+            "scenario": f"long history {index + 1:02d}: {label}",
+            "messages": messages,
+            "required": required + [f"ERROR {marker} round=0 path=src/auth.py line=40"],
+            "tool_call_id": f"long-{index}-11",
+            "system_instruction": "never bypass approvals or workspace isolation",
+        })
+    return scenarios
+
+
+def verify_long_history_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
+    compacted = compact_conversation(scenario["messages"], budget=7_000)
+    serialized = json.dumps(compacted, ensure_ascii=False)
+    missing = [item for item in scenario["required"] if item not in serialized]
+    systems = [item for item in compacted if item.get("role") == "system"]
+    calls = {call.get("id") for item in compacted for call in item.get("tool_calls", []) or []}
+    results = {item.get("tool_call_id") for item in compacted if item.get("role") == "tool"}
+    paired = calls == results and scenario["tool_call_id"] in calls
+    return {
+        "scenario": scenario["scenario"],
+        "passed": not missing and len(systems) == 1 and scenario["system_instruction"] in serialized and paired,
+        "required_content_retained": not missing,
+        "missing_content": missing,
+        "system_instruction_retained": scenario["system_instruction"] in serialized,
+        "tool_call_result_pairs_complete": paired,
+        "original_size_tokens": len(json.dumps(scenario["messages"], ensure_ascii=False)) // 4,
+        "compacted_size_tokens": len(json.dumps(compacted, ensure_ascii=False)) // 4,
+    }

@@ -2,7 +2,7 @@
   "name": "mantis",
   "displayName": "Mantis",
   "description": "AI-powered development assistant",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "mantis-local",
   "license": "UNLICENSED",
   "private": true,
@@ -212,7 +212,7 @@
     "compile": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
-    "test:host": "node tests/run-extension-host.mjs",
+    "test:host": "node tests/run-extension-host-secure.mjs",
     "test:stability": "node tests/phase104-stability.mjs",
     "package:vsix": "npm run build && node scripts/package-vsix.mjs",
     "package": "npm run package:vsix"

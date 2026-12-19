@@ -16,7 +16,7 @@ from backend.core.schemas import ModelResponse, ProviderRequest, ProviderRespons
 from backend.core.security import redact_secrets
 from backend.services.model_router import TaskComplexityRouter
 from backend.services.spending_manager import SpendingManager
-from backend.services.conversation_context import compact_conversation, estimate_tokens
+from backend.services.conversation_context import compact_conversation, compact_conversation_with_tokens, estimate_tokens, preferred_input_budget
 
 from .adapters import LLMAdapter, NormalizedResponse
 from .anthropic_provider import AnthropicProvider
@@ -204,13 +204,27 @@ class ModelGateway:
         candidates = self._candidates(selected_profile, allow_fallback, require_tools=bool(tools))
         errors: list[ProviderError] = []
         request_messages = list(messages)
+        uncompacted_request_messages = request_messages
         # Fit before reservation/provider invocation. Keep all system messages,
         # the active request, tools, and complete tool-call/result groups.
         capacity = max(1, int(getattr(profile_metadata, "context_capacity", 200_000)))
         output_reserve = max(1, int(getattr(profile_metadata, "max_output_tokens", 8_192)))
         safety_margin = max(512, capacity // 100)
         input_before = estimate_tokens(request_messages, tools)
-        input_budget = max(1, capacity - output_reserve - safety_margin)
+        hard_input_budget = max(1, capacity - output_reserve - safety_margin)
+        preferred_budget, budget_category = preferred_input_budget(
+            capacity,
+            str(request_limits.get("task", "")),
+            request_messages,
+            output_reserve=output_reserve,
+            safety_margin=safety_margin,
+            estimated_input_tokens=input_before,
+            budget_overrides=request_limits.get("context_budgets"),
+        )
+        # The adaptive target controls when history compaction starts. It does
+        # not truncate protected content; the hard model limit remains the
+        # final safety boundary for provider invocation.
+        input_budget = min(hard_input_budget, preferred_budget)
         unique_system_text: set[str] = set()
         duplicate_systems: list[dict[str, Any]] = []
         for item in request_messages:
@@ -220,9 +234,13 @@ class ModelGateway:
                     duplicate_systems.append(item)
                 else:
                     unique_system_text.add(content)
-        if input_before > input_budget or duplicate_systems:
-            request_messages = compact_conversation(request_messages, budget=input_budget, tools=tools)
-        input_after = input_before if request_messages is messages or request_messages == messages else estimate_tokens(request_messages, tools)
+        compaction_attempted = input_before > input_budget or bool(duplicate_systems)
+        if compaction_attempted:
+            request_messages, input_after = compact_conversation_with_tokens(
+                request_messages, budget=input_budget, tools=tools, known_input_tokens=input_before,
+            )
+        else:
+            input_after = input_before
         metrics = self.optimization_metrics
         workspace_id = request_limits.get("workspace_id")
         session_id = request_limits.get("session_id")
@@ -232,6 +250,10 @@ class ModelGateway:
                 messages, request_messages, tools=tools, workspace_id=workspace_id,
                 session_id=session_id, context_capacity=capacity, duplicate_tokens=duplicate_tokens,
                 input_tokens_before=input_before, input_tokens_after=input_after,
+                compaction_attempted=compaction_attempted,
+                compaction_activated=request_messages is not uncompacted_request_messages,
+                context_budget_target=input_budget,
+                context_budget_category=budget_category,
             )
         for candidate_index, candidate in enumerate(candidates):
             candidate_format = response_format
@@ -314,10 +336,10 @@ class ModelGateway:
                         continue
                     if normalized.category == "malformed_tool_call" and malformed_corrections < 2:
                         malformed_corrections += 1
-                        request_messages.append({
+                        request_messages = [*request_messages, {
                             "role": "user",
                             "content": f"Your previous tool call was invalid: {_safe_reason(normalized)}. Return one valid tool call with a JSON object of arguments.",
-                        })
+                        }]
                         if metrics is not None:
                             metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                         continue

@@ -336,7 +336,10 @@ class AgentLoop:
                     tools=tools,
                     tool_choice="auto",
                     allow_fallback=allow_fallback,
-                    limits={"workspace_id": workspace_id, "session_id": metrics_session_id, "task": task},
+                    limits={
+                        "workspace_id": workspace_id, "session_id": metrics_session_id, "task": task,
+                        "context_budgets": limits.get("context_budgets"),
+                    },
                     checkpoint_callback=(
                         (lambda model_id, reason: self.run_store.checkpoint(
                             task_id, f"{reason}:{model_id}", len(messages), staged

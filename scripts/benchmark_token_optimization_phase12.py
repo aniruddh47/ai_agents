@@ -153,7 +153,10 @@ def attribute_request(messages: list[dict[str, Any]], tools: list[dict[str, Any]
             category = category_for_context(content)
         else:
             category = "conversation_history"
-            if isinstance(content, str) and "earlier conversation facts" in content.casefold():
+            if isinstance(content, str) and (
+                "earlier conversation facts" in content.casefold()
+                or "earlier completed tool rounds" in content.casefold()
+            ):
                 category = "conversation_summaries"
         chars[category] += serialized_content
 
@@ -191,6 +194,7 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
         OptimizationMetrics = None
     component_mode = os.environ.get("MANTIS_BENCH_COMPONENT_MODE", "combined")
     fast_ablation = os.environ.get("MANTIS_BENCH_FAST", "0") == "1"
+    longrun_suite = os.environ.get("MANTIS_BENCH_SUITE") == "longrun"
     if component_mode not in {"combined", "quality_matched"}:
         import backend.providers.model_gateway as gateway_module
         import backend.services.agent_loop as agent_loop_module
@@ -218,15 +222,32 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
                 + ["", "def validate_access_token(token):", "    if not token:", "        raise ValueError('missing token')", "    return token.startswith('access-')"]
             )
             (fixture / "src" / "auth.py").write_text(source, encoding="utf-8")
-            fixture_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            fixture_files = {"src/auth.py": source}
+            if longrun_suite:
+                fixture_files.update({
+                    "src/session.py": "def require_token(token):\n    if not token: raise ValueError('missing session token')\n    return token\n" + "# session evidence\n" * 300,
+                    "tests/test_auth.py": "def test_expired_token():\n    assert expires_at < now\n# FAILED evidence: expected expired token rejection\n" + "# test diagnostic\n" * 300,
+                    "src/token_store.py": "def load_access_token(store):\n    return store.get('access_token')\n" + "# repository evidence\n" * 300,
+                })
+                fixture_files.update({
+                    f"src/module_{index}.py": f"def inspect_module_{index}(token):\n    return token\n# distinct module evidence {index}\n" + "# module context\n" * 120
+                    for index in range(30)
+                })
+                for relative, content in fixture_files.items():
+                    target = fixture / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+            fixture_hash = hashlib.sha256(json.dumps(fixture_files, sort_keys=True).encode("utf-8")).hexdigest()
             workspace = WorkspaceService()
             workspace_id, _ = workspace.open_workspace(str(fixture))
             catalog = get_model_catalog()
             provider_responses: list[dict[str, Any] | Exception] = []
-            if number == "16":
+            if number == "16" or (longrun_suite and number == "09"):
                 provider_responses.append(ProviderError("temporary mock network failure", code="network_unavailable", category="network"))
+            long_paths = ["src/auth.py", "src/session.py", "tests/test_auth.py", "src/token_store.py", *(f"src/module_{index}.py" for index in range(30))]
             for i in range(tool_rounds):
-                provider_responses.append({"tool_calls": [{"id": f"read-{number}-{i}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "src/auth.py"})}}]})
+                path = long_paths[i % len(long_paths)] if longrun_suite else "src/auth.py"
+                provider_responses.append({"tool_calls": [{"id": f"read-{number}-{i}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": path})}}]})
             provider_responses.append({"tool_calls": [{"id": f"finish-{number}", "type": "function", "function": {"name": "finish", "arguments": json.dumps({"summary": f"Finished {title}; preserved requirements and verified available evidence."})}}]})
             script_fingerprint = hashlib.sha256(json.dumps([
                 {"type": "error", "code": item.code, "category": item.category, "message": str(item)} if isinstance(item, Exception) else item
@@ -289,9 +310,23 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
             async def execute(*, measure_memory: bool, capture_requests: bool = False):
                 provider = CapturingMockProvider(capture_requests)
                 gateway = ModelGateway(provider, settings=Settings(model_provider="groq", model_max_retries=1), catalog=catalog)
+                optimization_metrics = None
                 if OptimizationMetrics is not None:
-                    gateway.optimization_metrics = OptimizationMetrics()
+                    optimization_metrics = OptimizationMetrics()
+                    gateway.optimization_metrics = optimization_metrics
                 loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), code_index=index)
+                injected_correction = False
+                gateway_call_count = 0
+                original_complete = gateway.complete
+                async def complete_with_mid_task_correction(messages, *args, **kwargs):
+                    nonlocal injected_correction, gateway_call_count
+                    if longrun_suite and number == "12" and not injected_correction and gateway_call_count >= max(1, tool_rounds // 2):
+                        messages.append({"role": "user", "content": "Mid-task correction: keep the existing approval gate and add the regression test before finishing."})
+                        injected_correction = True
+                    gateway_call_count += 1
+                    return await original_complete(messages, *args, **kwargs)
+                if longrun_suite and number == "12":
+                    gateway.complete = complete_with_mid_task_correction
                 if measure_memory:
                     tracemalloc.start()
                 started = perf_counter()
@@ -305,19 +340,22 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
                 if measure_memory:
                     _, peak = tracemalloc.get_traced_memory()
                     tracemalloc.stop()
-                return provider, result, elapsed, peak
+                metric_snapshot = optimization_metrics.snapshot(workspace_id=workspace_id, session_id=f"benchmark-{number}") if optimization_metrics is not None else {}
+                return provider, result, elapsed, peak, metric_snapshot
 
             if fast_ablation:
-                provider, result, elapsed_ms, peak_memory = await execute(measure_memory=False, capture_requests=True)
+                provider, result, elapsed_ms, peak_memory, metric_snapshot = await execute(measure_memory=False, capture_requests=True)
             else:
-                _, _, _, peak_memory = await execute(measure_memory=True, capture_requests=False)
+                _, _, _, peak_memory, _ = await execute(measure_memory=True, capture_requests=False)
                 timed_runs = [await execute(measure_memory=False, capture_requests=False) for _ in range(2)]
                 elapsed_ms = statistics.median(item[2] for item in timed_runs)
-                provider, result, _, _ = await execute(measure_memory=False, capture_requests=True)
+                provider, result, _, _, metric_snapshot = await execute(measure_memory=False, capture_requests=True)
             bound_requests = provider.bound_requests
             request_details = []
+            provider_bound_content = []
             for request in bound_requests:
                 messages = request.messages
+                provider_bound_content.extend(str(message.get("content", "")) for message in messages)
                 payload = {"messages": messages, "tools": request.tools or []}
                 canonical = json.dumps(payload, ensure_ascii=False, default=str)
                 request_tokens, components = attribute_request(messages, request.tools)
@@ -333,9 +371,12 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
                     "payload_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
                     "system_chars": sum(len(str(item.get("content") or "")) for item in by_role["system"]),
                     "tool_call_count": sum(len(item.get("tool_calls") or []) for item in by_role["assistant"]),
+                    "user_content_sha256": hashlib.sha256("\n".join(str(item.get("content", "")) for item in by_role["user"]).encode("utf-8")).hexdigest(),
+                    "source_paths": sorted({match for content in (str(item.get("content", "")) for item in messages) for match in re.findall(r"(?:src|tests)/[A-Za-z0-9_./-]+", content)}),
+                    "user_instruction_count": len(by_role["user"]),
                 })
             serialized_tokens = sum(item["tokens"] for item in request_details)
-            content = "\n".join(str(item.get("content", "")) for call in bound_requests for item in call.messages)
+            content = "\n".join(provider_bound_content)
             task_retained = task in content
             complete_protocol = all(protocol_valid(call.messages) for call in bound_requests)
             retry_count = max(0, len(bound_requests) - result.model_calls)
@@ -344,7 +385,7 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
                     if message.get("role") == "user" and str(message.get("content", "")).startswith("Task:"))
                 for request in bound_requests
             ) if bound_requests else not quality_evidence
-            results.append({
+            row = {
                 "id": number, "workload": title, "estimated_input_before": serialized_tokens,
                 "estimated_input_after": serialized_tokens, "estimated_tokens_saved": 0,
                 "reduction_percent": 0.0, "provider_requests": len(bound_requests),
@@ -366,7 +407,17 @@ async def run_worker(repo_root: Path, destination: Path) -> None:
                     "context_chars": len(retrieved_context),
                     "latency_ms": round(retrieval_latency_ms, 3),
                 },
-            })
+            }
+            if longrun_suite:
+                row["optimization_metrics"] = metric_snapshot
+                row["input_tokens_by_iteration"] = [item["tokens"] for item in request_details]
+                all_user_text = "\n".join(
+                    str(message.get("content", ""))
+                    for request in bound_requests for message in request.messages
+                    if message.get("role") == "user"
+                )
+                row["mid_task_correction_injected"] = number != "12" or "Mid-task correction" in all_user_text
+            results.append(row)
     destination.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 
@@ -408,8 +459,10 @@ def main() -> None:
     parser.add_argument("--worker-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--regression-root", type=Path, help="Optional preserved Phase 1.2C source snapshot for a three-way comparison")
+    parser.add_argument("--phase12c1-commit", default="HEAD", help="Commit containing the corrected Phase 1.2C.1 implementation (default: HEAD)")
     parser.add_argument("--ablations", action="store_true", help="Run isolated current-branch component ablations")
     parser.add_argument("--quality-matched", action="store_true", help="Run three-way comparison with identical explicit source evidence")
+    parser.add_argument("--output", type=Path, help="Optional report path; defaults to the Phase 1.2C.1 report location")
     args = parser.parse_args()
     if args.worker_root:
         os.environ["MANTIS_OFFLINE_MODE"] = "1"
@@ -424,37 +477,64 @@ def main() -> None:
         extracted.mkdir()
         with tarfile.open(archive) as bundle:
             bundle.extractall(extracted, filter="data")
+        c1_archive = temp / "phase12c1.tar"
+        subprocess.run(["git", "archive", "--format=tar", args.phase12c1_commit], cwd=ROOT, stdout=c1_archive.open("wb"), check=True)
+        c1_root = temp / "phase12c1-corrected"
+        c1_root.mkdir()
+        with tarfile.open(c1_archive) as bundle:
+            bundle.extractall(c1_root, filter="data")
         implementations = [("baseline", extracted)]
         if args.regression_root:
-            implementations.append(("regression", args.regression_root.resolve()))
+            implementations.append(("pre_fix_regression", args.regression_root.resolve()))
+        implementations.append(("phase12c1_corrected", c1_root))
         implementations.append(("optimized", ROOT))
-        outputs = []
+        outputs: dict[str, list[dict[str, Any]]] = {}
         for name, repo in implementations:
             destination = temp / f"{name}.json"
             subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker-root", str(repo), "--worker-output", str(destination)], cwd=repo, check=True, env={**os.environ, "MANTIS_OFFLINE_MODE": "1"})
-            outputs.append(json.loads(destination.read_text(encoding="utf-8")))
-        report = compare_rows(outputs[0], outputs[1])
+            outputs[name] = json.loads(destination.read_text(encoding="utf-8"))
+        baseline_rows = outputs["baseline"]
+        corrected_rows = outputs["optimized"]
+        c1_rows = outputs["phase12c1_corrected"]
+        report = compare_rows(baseline_rows, corrected_rows)
+        report["phase12c1_corrected_source"] = {
+            "commit": subprocess.check_output(["git", "rev-parse", args.phase12c1_commit], cwd=ROOT, text=True).strip(),
+            "estimated_input": sum(row["estimated_input_before"] for row in c1_rows),
+            "provider_requests": sum(row["provider_requests"] for row in c1_rows),
+            "retry_count": sum(row["retry_count"] for row in c1_rows),
+            "source_isolated": all(row["equivalence"]["backend_import_isolated"] for row in c1_rows),
+        }
+        for row, c1_row in zip(report["workloads"], c1_rows, strict=True):
+            row["phase12c1_corrected_estimated_input"] = c1_row["estimated_input_before"]
+            row["phase12c1_corrected_requests"] = c1_row["provider_requests"]
+            row["phase12c1_corrected_retry_count"] = c1_row["retry_count"]
+            row["phase12c1_corrected_latency_ms"] = c1_row["latency_ms"]
+            row["phase12c1_corrected_peak_memory_bytes"] = c1_row["peak_traced_memory_bytes"]
+        report["optimized_savings_vs_phase12c1_corrected"] = report["phase12c1_corrected_source"]["estimated_input"] - report["aggregate"]["optimized_estimated_input"]
+        report["optimized_savings_vs_phase12c1_corrected_percent"] = round(
+            100 * report["optimized_savings_vs_phase12c1_corrected"] / max(1, report["phase12c1_corrected_source"]["estimated_input"]), 2
+        )
         if args.regression_root:
-            report = compare_rows(outputs[0], outputs[2])
-            regression = outputs[1]
+            regression = outputs["pre_fix_regression"]
             for row, regression_row in zip(report["workloads"], regression, strict=True):
-                row["regression_estimated_input"] = regression_row["estimated_input_before"]
-                row["regression_requests"] = regression_row["provider_requests"]
-                row["regression_retry_count"] = regression_row["retry_count"]
-                row["regression_latency_ms"] = regression_row["latency_ms"]
-                row["regression_peak_traced_memory_bytes"] = regression_row["peak_traced_memory_bytes"]
-                row["regression_request_details"] = regression_row["requests"]
-            report["regression_implementation"] = {
+                row["pre_fix_regression_estimated_input"] = regression_row["estimated_input_before"]
+                row["pre_fix_regression_requests"] = regression_row["provider_requests"]
+                row["pre_fix_regression_retry_count"] = regression_row["retry_count"]
+                row["pre_fix_regression_latency_ms"] = regression_row["latency_ms"]
+                row["pre_fix_regression_peak_traced_memory_bytes"] = regression_row["peak_traced_memory_bytes"]
+            report["pre_fix_regression_implementation"] = {
                 "estimated_input": sum(row["estimated_input_before"] for row in regression),
                 "requests": sum(row["provider_requests"] for row in regression),
                 "retry_count": sum(row["retry_count"] for row in regression),
                 "latency_ms_average": round(sum(row["latency_ms"] for row in regression) / len(regression), 3),
                 "peak_memory_bytes_max": max(row["peak_traced_memory_bytes"] for row in regression),
+                "source_isolated": all(row["equivalence"]["backend_import_isolated"] for row in regression),
             }
-            report["optimized_savings_vs_regression"] = report["regression_implementation"]["estimated_input"] - report["aggregate"]["optimized_estimated_input"]
-            report["optimized_savings_vs_regression_percent"] = round(100 * report["optimized_savings_vs_regression"] / max(1, report["regression_implementation"]["estimated_input"]), 2)
+            report["optimized_savings_vs_pre_fix_regression"] = report["pre_fix_regression_implementation"]["estimated_input"] - report["aggregate"]["optimized_estimated_input"]
+            report["optimized_savings_vs_pre_fix_regression_percent"] = round(100 * report["optimized_savings_vs_pre_fix_regression"] / max(1, report["pre_fix_regression_implementation"]["estimated_input"]), 2)
         attribution = {}
-        for implementation, rows in zip((item[0] for item in implementations), outputs, strict=True):
+        for implementation, _repo in implementations:
+            rows = outputs[implementation]
             totals = {name: 0 for name in _COMPONENTS}
             for workload in rows:
                 for request in workload["requests"]:
@@ -465,12 +545,19 @@ def main() -> None:
         report["equivalence_checks"] = {
             name: all(
                 left["equivalence"][name] == right["equivalence"][name]
-                for left, right in zip(outputs[0], outputs[-1], strict=True)
+                for left, right in zip(baseline_rows, corrected_rows, strict=True)
             )
             for name in ("workspace_sha256", "task_sha256", "history_sha256", "script_sha256", "profile", "index_ready", "provider_cache")
         }
-        report["equivalence_checks"]["baseline_source_isolated"] = all(row["equivalence"]["backend_import_isolated"] for row in outputs[0])
-        report["equivalence_checks"]["optimized_source_isolated"] = all(row["equivalence"]["backend_import_isolated"] for row in outputs[-1])
+        report["equivalence_checks"]["baseline_source_isolated"] = all(row["equivalence"]["backend_import_isolated"] for row in baseline_rows)
+        report["equivalence_checks"]["phase12c1_source_isolated"] = report["phase12c1_corrected_source"]["source_isolated"]
+        report["equivalence_checks"]["optimized_source_isolated"] = all(row["equivalence"]["backend_import_isolated"] for row in corrected_rows)
+        report["source_provenance"] = {
+            "baseline_commit": BASELINE,
+            "phase12c1_corrected_commit": report["phase12c1_corrected_source"]["commit"],
+            "phase12c2_working_root": str(ROOT),
+            "pre_fix_regression_root": str(args.regression_root.resolve()) if args.regression_root else None,
+        }
         if args.ablations:
             ablation_report = {}
             for mode in ("conversation_compaction", "tool_output_compression", "ranked_retrieval", "context_deduplication", "context_deduplication_off", "adaptive_gateway_budget"):
@@ -492,7 +579,7 @@ def main() -> None:
                     "workloads": rows,
                 }
             ablation_report["combined"] = {
-                "estimated_input": report["aggregate"]["optimized_estimated_input"],
+                    "estimated_input": report["aggregate"]["optimized_estimated_input"],
                 "delta_vs_original_baseline": report["aggregate"]["optimized_estimated_input"] - report["aggregate"]["baseline_estimated_input"],
                 "provider_requests": report["aggregate"]["optimized_requests"],
             }
@@ -512,21 +599,35 @@ def main() -> None:
                 )
                 quality_rows.append(json.loads(destination.read_text(encoding="utf-8")))
             quality_report = compare_rows(quality_rows[0], quality_rows[-1])
+            quality_report["phase12c1_corrected_estimated_input"] = sum(row["estimated_input_before"] for row in quality_rows[-2])
+            quality_report["savings_vs_phase12c1_corrected"] = quality_report["phase12c1_corrected_estimated_input"] - quality_report["aggregate"]["optimized_estimated_input"]
+            quality_report["savings_vs_phase12c1_corrected_percent"] = round(
+                100 * quality_report["savings_vs_phase12c1_corrected"] / max(1, quality_report["phase12c1_corrected_estimated_input"]), 2
+            )
             if args.regression_root:
-                quality_report["regression_estimated_input"] = sum(row["estimated_input_before"] for row in quality_rows[1])
-                quality_report["corrected_savings_vs_regression"] = quality_report["regression_estimated_input"] - quality_report["aggregate"]["optimized_estimated_input"]
-                quality_report["corrected_savings_vs_regression_percent"] = round(100 * quality_report["corrected_savings_vs_regression"] / max(1, quality_report["regression_estimated_input"]), 2)
+                quality_report["pre_fix_regression_estimated_input"] = sum(row["estimated_input_before"] for row in quality_rows[1])
+                quality_report["savings_vs_pre_fix_regression"] = quality_report["pre_fix_regression_estimated_input"] - quality_report["aggregate"]["optimized_estimated_input"]
+                quality_report["savings_vs_pre_fix_regression_percent"] = round(100 * quality_report["savings_vs_pre_fix_regression"] / max(1, quality_report["pre_fix_regression_estimated_input"]), 2)
             report["quality_matched_comparison"] = quality_report
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
-        from backend.services.context_retention import build_scenarios, verify_scenario
+        from backend.services.context_retention import (
+            build_long_history_scenarios, build_scenarios, verify_long_history_scenario, verify_scenario,
+        )
         retention_matrix = [verify_scenario(item) for item in build_scenarios()]
+        long_history_matrix = [verify_long_history_scenario(item) for item in build_long_history_scenarios()]
         report["context_retention"] = {
             "passed": sum(item["passed"] for item in retention_matrix),
             "total": len(retention_matrix),
             "matrix": retention_matrix,
         }
-        destination = ROOT / "benchmarks" / ("token_optimization_phase12c1_results.json" if args.regression_root else "token_optimization_phase12_diagnostic_results.json")
+        report["long_history_retention"] = {
+            "passed": sum(item["passed"] for item in long_history_matrix),
+            "total": len(long_history_matrix),
+            "matrix": long_history_matrix,
+        }
+        destination = (args.output.resolve() if args.output else ROOT / "benchmarks" / ("token_optimization_phase12c1_results.json" if args.regression_root else "token_optimization_phase12_diagnostic_results.json"))
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report["aggregate"], indent=2))
         print(f"Wrote {destination}")

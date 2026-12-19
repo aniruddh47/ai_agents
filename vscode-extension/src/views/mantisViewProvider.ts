@@ -120,6 +120,19 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const common = { workspace_id: this.workspaceId, conversation_id: conversation.conversation_id, model_profile: "general" } as const;
     const ask = await this.client.chat({ ...common, task_id: randomUUID(), task: "Reply with a short offline smoke-test confirmation.", mode: "ask" });
     const plan = await this.client.chat({ ...common, task_id: randomUUID(), task: "Give a two-step offline smoke-test plan.", mode: "plan" });
+    const spendingBeforeRestart = await this.client.spending();
+    const optimization = await this.client.optimizationMetrics(this.workspaceId, conversation.conversation_id);
+    await vscode.commands.executeCommand("workbench.view.extension.mantis");
+    await vscode.commands.executeCommand("mantis.openChat");
+    await this.showUsage();
+    await vscode.commands.executeCommand("mantis.newChat");
+    await vscode.commands.executeCommand("mantis.openChat");
+    await vscode.commands.executeCommand("mantis.restartBackend");
+    const recovered = await this.client.connect();
+    await this.refreshConnection();
+    if (recovered.health.provider !== "mock" || this.backend.currentStatus.state !== "connected") {
+      throw new Error("Extension Host failed to reconnect after managed backend restart.");
+    }
     return {
       status: this.backend.currentStatus,
       workspace_id: this.workspaceId,
@@ -127,6 +140,18 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       conversation_id: conversation.conversation_id,
       ask: { answer: ask.answer, model: ask.model_used, usage: ask.usage },
       plan: { answer: plan.answer, model: plan.model_used, usage: plan.usage },
+      usage_dashboard: {
+        provider: spendingBeforeRestart.active_provider,
+        mock_non_billable: spendingBeforeRestart.mock_usage_non_billable,
+        input_tokens: spendingBeforeRestart.input_tokens,
+        output_tokens: spendingBeforeRestart.output_tokens,
+        request_count: optimization.metrics.model_requests,
+        estimated_tokens_saved: optimization.metrics.estimated_tokens_saved,
+        net_estimated_tokens_change: optimization.metrics.net_estimated_tokens_change,
+        context_utilization_percentage: optimization.metrics.context_utilization_percentage,
+      },
+      backend_reconnect_after_restart: recovered.health.provider === "mock",
+      webview_open_and_reopened: true,
     };
   }
 
