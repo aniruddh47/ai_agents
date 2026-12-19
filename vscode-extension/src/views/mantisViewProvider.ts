@@ -10,6 +10,7 @@ type HostMessage =
   | { type: "newChat" }
   | { type: "history" }
   | { type: "usage" }
+  | { type: "usageClosed" }
   | { type: "openSettings" }
   | { type: "retryConnection" }
   | { type: "showDiagnostics" }
@@ -20,7 +21,7 @@ type HostMessage =
 function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
-  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection") return true;
+  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection") return true;
   if (message.type === "send") return typeof message.text === "string" && (message.mode === "ask" || message.mode === "plan") && typeof message.model === "string";
   if (message.type === "backend") return message.action === "start" || message.action === "restart" || message.action === "stop" || message.action === "check";
   return false;
@@ -32,6 +33,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private workspaceId: string | undefined;
   private workspacePath: string | undefined;
   private conversationId: string | undefined;
+  private usageRequested = false;
   private composerContext: string | undefined;
   private connectionPromise: Promise<void> | undefined;
   private connectionGeneration = 0;
@@ -52,6 +54,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         if (status.state === "reconnecting") this.connectionGeneration += 1;
       }
       this.post({ type: "backend", status });
+      if (status.state === "connected" && this.usageRequested) void this.showUsage();
       // A recovered backend is healthy before the webview has a fresh session.
       // Re-run the normal authenticated/workspace handshake without replaying
       // any mutating task or paid model request.
@@ -80,7 +83,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.reveal();
   }
 
-  public newChat(): void { this.conversationId = undefined; this.post({ type: "newChat" }); }
+  public newChat(): void { this.conversationId = undefined; this.post({ type: "newChat" }); if (this.usageRequested) void this.showUsage(); }
 
   public async refreshConnection(): Promise<void> {
     if (this.connectionPromise) return this.connectionPromise;
@@ -141,9 +144,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await this.send(message);
       } else if (message.type === "newChat") {
         this.newChat();
+      } else if (message.type === "usageClosed") {
+        this.usageRequested = false;
       } else if (message.type === "history") {
         await this.showHistory();
       } else if (message.type === "usage") {
+        this.usageRequested = true;
         await this.showUsage();
       } else if (message.type === "openSettings") {
         await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis");
@@ -162,6 +168,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     } catch (error: unknown) {
       this.post({ type: "busy", value: false });
       this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
+      if (message.type === "send") await this.showUsage();
     }
   }
 
@@ -190,7 +197,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       current_file: currentFile,
       current_content: editor?.document.getText(),
       selection,
-      context_refs: currentFile ? [`@file:${currentFile}`] : [],
+      // The active editor is sent separately as current_file. ContextService
+      // decides whether it is relevant to this request; treating every active
+      // editor as an explicit @file reference injected unrelated files into
+      // greetings and general programming questions.
     });
     this.postResult(result);
     await this.showUsage();
@@ -205,13 +215,18 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.conversationId = picked.item.conversation_id;
     const conversation = await this.client.getConversation(this.conversationId);
     this.post({ type: "historyLoaded", conversation });
+    if (this.usageRequested) await this.showUsage();
     this.reveal();
   }
 
   private async showUsage(): Promise<void> {
     try {
-      const snapshot = await this.client.spending();
+      const [snapshot, optimization] = await Promise.all([
+        this.client.spending(),
+        this.client.optimizationMetrics(this.workspaceId, this.conversationId),
+      ]);
       this.post({ type: "usage", snapshot });
+      this.post({ type: "optimization", snapshot: optimization });
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] usage unavailable: ${error instanceof Error ? error.message : String(error)}`);
       this.post({ type: "usageError", message: "Usage data is unavailable while the backend is disconnected." });
@@ -271,6 +286,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.workspacePath = undefined;
       this.conversationId = undefined;
       this.post({ type: "workspace", selected: false, trusted: vscode.workspace.isTrusted, message: "No workspace selected" });
+      if (this.usageRequested) void this.showUsage();
       return;
     }
     if (!vscode.workspace.isTrusted) {
@@ -278,6 +294,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.workspacePath = undefined;
       this.conversationId = undefined;
       this.post({ type: "workspace", selected: false, trusted: false, path: folder.uri.fsPath, message: "Trust this VS Code workspace to register it with Mantis." });
+      if (this.usageRequested) void this.showUsage();
       return;
     }
     if (this.workspaceId && this.workspacePath === folder.uri.fsPath) {
@@ -295,6 +312,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: "workspace", selected: true, trusted: true, name: workspace.name, path: workspace.workspace_path, multiple: (vscode.workspace.workspaceFolders?.length ?? 0) > 1, indexing: workspace.indexing, filesComplete: workspace.files_complete });
       this.startIndexingStatus(workspace.workspace_id, workspace.workspace_path);
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] Workspace registration successful: ${workspace.workspace_path}`);
+      if (this.usageRequested) void this.showUsage();
     } catch (error: unknown) {
       if (signal?.aborted) throw error;
       this.workspaceId = undefined;
@@ -302,6 +320,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.conversationId = undefined;
       this.post({ type: "workspace", selected: false, trusted: true, path: folder.uri.fsPath, message: error instanceof Error ? `Workspace unavailable: ${error.message}` : "Workspace registration failed." });
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] workspace registration failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (this.usageRequested) void this.showUsage();
     }
   }
 

@@ -16,6 +16,7 @@ from backend.core.schemas import ModelResponse, ProviderRequest, ProviderRespons
 from backend.core.security import redact_secrets
 from backend.services.model_router import TaskComplexityRouter
 from backend.services.spending_manager import SpendingManager
+from backend.services.conversation_context import compact_conversation, estimate_tokens
 
 from .adapters import LLMAdapter, NormalizedResponse
 from .anthropic_provider import AnthropicProvider
@@ -31,18 +32,9 @@ def _safe_reason(error: BaseException) -> str:
 
 
 def _compact_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep instructions and the most recent tool exchange within the window."""
-    if len(messages) <= 10:
-        return messages
-    system = [item for item in messages if item.get("role") == "system"][:1]
-    rest = [item for item in messages if item.get("role") != "system"]
-    compacted = system + rest[-8:]
-    if len(rest) > 8:
-        compacted.insert(1 if system else 0, {
-            "role": "user",
-            "content": "Earlier tool output was compacted. Re-read files when needed; preserve the task and acceptance criteria.",
-        })
-    return compacted
+    """Legacy recovery hook; protocol-safe compaction is applied proactively."""
+    from backend.services.conversation_context import compact_conversation, estimate_tokens
+    return compact_conversation(messages, budget=max(1, estimate_tokens(messages) * 3 // 4))
 
 
 class ModelGateway:
@@ -67,6 +59,7 @@ class ModelGateway:
         self.checkpoint_callback = checkpoint_callback
         self.model_router = model_router or TaskComplexityRouter()
         self.spending_manager = spending_manager or SpendingManager(self.settings)
+        self.optimization_metrics = None
         self._health_cache: tuple[float, dict[str, Any]] | None = None
 
     def _build_configured_provider(self) -> BaseProvider:
@@ -211,6 +204,35 @@ class ModelGateway:
         candidates = self._candidates(selected_profile, allow_fallback, require_tools=bool(tools))
         errors: list[ProviderError] = []
         request_messages = list(messages)
+        # Fit before reservation/provider invocation. Keep all system messages,
+        # the active request, tools, and complete tool-call/result groups.
+        capacity = max(1, int(getattr(profile_metadata, "context_capacity", 200_000)))
+        output_reserve = max(1, int(getattr(profile_metadata, "max_output_tokens", 8_192)))
+        safety_margin = max(512, capacity // 100)
+        input_before = estimate_tokens(request_messages, tools)
+        input_budget = max(1, capacity - output_reserve - safety_margin)
+        unique_system_text: set[str] = set()
+        duplicate_systems: list[dict[str, Any]] = []
+        for item in request_messages:
+            if item.get("role") == "system":
+                content = str(item.get("content") or "")
+                if content in unique_system_text:
+                    duplicate_systems.append(item)
+                else:
+                    unique_system_text.add(content)
+        if input_before > input_budget or duplicate_systems:
+            request_messages = compact_conversation(request_messages, budget=input_budget, tools=tools)
+        input_after = input_before if request_messages is messages or request_messages == messages else estimate_tokens(request_messages, tools)
+        metrics = self.optimization_metrics
+        workspace_id = request_limits.get("workspace_id")
+        session_id = request_limits.get("session_id")
+        if metrics is not None:
+            duplicate_tokens = sum(estimate_tokens([item], []) for item in duplicate_systems)
+            metrics.record_model_request(
+                messages, request_messages, tools=tools, workspace_id=workspace_id,
+                session_id=session_id, context_capacity=capacity, duplicate_tokens=duplicate_tokens,
+                input_tokens_before=input_before, input_tokens_after=input_after,
+            )
         for candidate_index, candidate in enumerate(candidates):
             candidate_format = response_format
             candidate_tools = tools
@@ -287,6 +309,8 @@ class ModelGateway:
                     if normalized.category == "context_too_long" and not compacted:
                         request_messages = _compact_messages(request_messages)
                         compacted = True
+                        if metrics is not None:
+                            metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                         continue
                     if normalized.category == "malformed_tool_call" and malformed_corrections < 2:
                         malformed_corrections += 1
@@ -294,15 +318,21 @@ class ModelGateway:
                             "role": "user",
                             "content": f"Your previous tool call was invalid: {_safe_reason(normalized)}. Return one valid tool call with a JSON object of arguments.",
                         })
+                        if metrics is not None:
+                            metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                         continue
                     if normalized.category == "bad_request" and not bad_request_fix_used:
                         if candidate_format is not None:
                             candidate_format = None
                             bad_request_fix_used = True
+                            if metrics is not None:
+                                metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
                         if candidate_tools is not None:
                             candidate_tools = None
                             bad_request_fix_used = True
+                            if metrics is not None:
+                                metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
                     if normalized.category == "rate_limited" and (normalized.retry_after_seconds or 0) > 60:
                         next_retry_at = time.time() + float(normalized.retry_after_seconds or 0)
@@ -319,6 +349,8 @@ class ModelGateway:
                             delay = min(2**attempt + random.uniform(0, 0.25), 4.0)
                         if delay <= 60:
                             await asyncio.sleep(delay)
+                            if metrics is not None:
+                                metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
                     break
             if candidate_index + 1 < len(candidates):

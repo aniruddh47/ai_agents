@@ -89,14 +89,29 @@ class SpendingManager:
 
     @staticmethod
     def estimate_input_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> int:
-        payload = json.dumps({"messages": messages, "tools": tools or []}, ensure_ascii=False, default=str)
-        return max(1, (len(payload) + 3) // 4)
+        encoder = json.JSONEncoder(ensure_ascii=False, default=str)
+        char_count = sum(len(part) for part in encoder.iterencode({"messages": messages, "tools": tools or []}))
+        return max(1, (char_count + 3) // 4)
 
     @staticmethod
     def estimate_cost(profile: ModelProfile, input_tokens: int, output_tokens: int) -> Decimal:
         return _money(
             (Decimal(input_tokens) / Decimal(1_000_000)) * profile.input_price_per_mtok
             + (Decimal(output_tokens) / Decimal(1_000_000)) * profile.output_price_per_mtok
+        )
+
+    @staticmethod
+    def estimate_actual_cost(profile: ModelProfile, usage: TokenUsage) -> Decimal:
+        """Price disjoint Anthropic cache/input token classes once each."""
+        regular = max(0, int(usage.prompt_tokens or 0))
+        created = max(0, int(usage.cache_creation_input_tokens or 0))
+        read = max(0, int(usage.cache_read_input_tokens or 0))
+        output = max(0, int(usage.completion_tokens or 0))
+        return _money(
+            Decimal(regular) / Decimal(1_000_000) * profile.input_price_per_mtok
+            + Decimal(created) / Decimal(1_000_000) * profile.cache_creation_price_per_mtok
+            + Decimal(read) / Decimal(1_000_000) * profile.cache_read_price_per_mtok
+            + Decimal(output) / Decimal(1_000_000) * profile.output_price_per_mtok
         )
 
     def _limits(self) -> dict[str, Decimal]:
@@ -175,7 +190,7 @@ class SpendingManager:
         latency_ms: float | None = None,
         error: str | None = None,
     ) -> Decimal:
-        actual = self.estimate_cost(profile, usage.prompt_tokens if usage else 0, usage.completion_tokens if usage else 0)
+        actual = self.estimate_actual_cost(profile, usage or TokenUsage())
         delta = actual - reservation.estimated_cost
         scopes = ["total", f"daily:{reservation.day_key}", f"session:{reservation.session_key}"]
         with self._lock, self._connect() as connection:

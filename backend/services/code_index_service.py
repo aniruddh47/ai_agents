@@ -272,30 +272,71 @@ class CodeIndexService:
     def search(self, workspace_id: str, query: str, *, limit: int = 100) -> list[SearchResult]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
-        stop_words = {"a", "an", "and", "for", "in", "is", "of", "the", "to", "where"}
-        terms = [token for token in re.findall(r"[A-Za-z0-9_]+", query.lower()) if token not in stop_words]
+        stop_words = {
+            "a", "an", "and", "for", "in", "is", "of", "the", "to", "where",
+            "find", "why", "does", "do", "did", "not", "this", "that", "what",
+            "how", "which", "please", "help", "show", "tell", "me", "missing",
+            "error", "issue", "problem", "work", "working", "doesnt", "cannot",
+        }
+        terms = [token for token in re.findall(r"[A-Za-z0-9_]+", query.lower()) if token not in stop_words][:12]
         if not terms:
             return []
+        # AND provides precision first. When it produces no hits, rank chunks
+        # matching any term so a multi-term query still finds useful context.
         match = " AND ".join(f'"{term.replace(chr(34), "")}"' for term in terms)
         with self._lock, self._connect() as connection:
             try:
                 rows = connection.execute(
-                    "SELECT path, content FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? LIMIT ?",
+                    "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
                     (match, key, limit),
                 ).fetchall()
             except sqlite3.OperationalError:
-                rows = connection.execute(
-                    "SELECT path, content FROM code_index_chunks WHERE workspace_key = ? AND content LIKE ? LIMIT ?",
-                    (key, f"%{terms[0]}%", limit),
+                rows = []
+            if not rows:
+                # FTS OR fallback also ranks paths and defined symbols; all SQL
+                # search terms are quoted to prevent query syntax injection.
+                try:
+                    fallback_match = " OR ".join(f'"{term.replace(chr(34), "")}"' for term in terms)
+                    rows = connection.execute(
+                        "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
+                        (fallback_match, key, min(500, max(limit * 8, limit))),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = connection.execute(
+                        "SELECT path, content, line_start, 0 AS rank FROM code_index_chunks WHERE workspace_key = ? AND (" + " OR ".join("content LIKE ?" for _ in terms) + ") LIMIT ?",
+                        (key, *(f"%{term}%" for term in terms), min(500, max(limit * 8, limit))),
+                    ).fetchall()
+            symbol_names: dict[str, list[tuple[str, int]]] = {}
+            if rows:
+                paths = list(dict.fromkeys(str(row["path"]) for row in rows))[:200]
+                path_clause = ",".join("?" for _ in paths)
+                symbol_clause = " OR ".join("lower(name) LIKE ?" for _ in terms)
+                symbol_rows = connection.execute(
+                    f"SELECT path, name, line FROM code_index_symbols WHERE workspace_key = ? AND path IN ({path_clause}) AND ({symbol_clause}) LIMIT 200",
+                    (key, *paths, *(f"%{term}%" for term in terms)),
                 ).fetchall()
+                for symbol in symbol_rows:
+                    symbol_names.setdefault(str(symbol["path"]), []).append((str(symbol["name"]).casefold(), int(symbol["line"] or 1)))
+        term_set = set(terms)
         results: list[SearchResult] = []
+        scored: list[tuple[float, SearchResult]] = []
+        query_folded = query.casefold()
         for row in rows:
             lines = row["content"].splitlines()
-            line = next((index for index, value in enumerate(lines, 1)
-                         if any(term.lower() in value.lower() for term in terms)), 1)
-            results.append(SearchResult(path=row["path"], line=line,
-                                        preview=lines[line - 1][:500] if lines else ""))
-        return results
+            hits = [(sum(term in value.casefold() for term in term_set), index, value) for index, value in enumerate(lines, 1)]
+            _, line, preview = max(hits, default=(0, 1, lines[0] if lines else ""))
+            path = row["path"]
+            path_score = sum(term in path.casefold() for term in term_set) * 2
+            symbol_score = 0
+            for name, symbol_line in symbol_names.get(path, ()):
+                if name in query_folded or any(term in name for term in term_set):
+                    distance = abs(symbol_line - (int(row["line_start"] or 1) + line - 1))
+                    if distance <= 120:
+                        symbol_score += max(1, 30 - distance // 4)
+            score = path_score + symbol_score + max(0, sum(term in row["content"].casefold() for term in term_set))
+            scored.append((float(score), SearchResult(path=path, line=int(row["line_start"] or 1) + line - 1, preview=preview[:500])))
+        scored.sort(key=lambda item: (-item[0], item[1].path.casefold(), item[1].line))
+        return [item for _, item in scored[:limit]]
 
     def symbols(self, workspace_id: str, query: str = "", *, kind: str | None = None, path: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         root = self.workspace_service.root_for(workspace_id).resolve()
@@ -314,29 +355,50 @@ class CodeIndexService:
             rows = connection.execute(
                 "SELECT path, name, kind, line, column_number AS column, signature, container "
                 f"FROM code_index_symbols WHERE {' AND '.join(clauses)} "
-                "ORDER BY name, path, line LIMIT ?", values
+                "ORDER BY CASE WHEN lower(name)=lower(?) THEN 0 WHEN lower(name) LIKE lower(?) THEN 1 ELSE 2 END, name, path, line LIMIT ?", [*values[:-1], query, f"%{query}%", values[-1]]
             ).fetchall()
         return [dict(row) for row in rows]
 
     def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
-        results = self.search(workspace_id, query, limit=limit)
+        results = self.search(workspace_id, query, limit=max(limit * 4, limit))
         if not results:
             return []
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
-        paths = {(item.path, item.line) for item in results}
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 "SELECT path, line_start, line_end, content FROM code_index_chunks "
                 "WHERE workspace_key = ? ORDER BY path, line_start", (key,)
             ).fetchall()
-        selected = []
+        by_path: dict[str, list[Any]] = {}
         for row in rows:
-            if not paths or any(path == row["path"] and row["line_start"] <= line <= row["line_end"] for path, line in paths):
-                selected.append({"path": row["path"], "line_start": row["line_start"],
-                                 "line_end": row["line_end"], "content": redact_secrets(row["content"])})
-                if len(selected) >= limit:
-                    break
+            by_path.setdefault(str(row["path"]), []).append(row)
+        selected = []
+        seen_hashes: set[str] = set()
+        per_path: dict[str, int] = {}
+        max_per_path = 2
+        for hit in results:
+            row = next((item for item in by_path.get(hit.path, ()) if item["line_start"] <= hit.line <= item["line_end"]), None)
+            if row is None or per_path.get(hit.path, 0) >= max_per_path:
+                continue
+            digest = _content_hash(row["content"])
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            content = row["content"]
+            lines = content.splitlines()
+            if len(lines) > 40:
+                local = max(0, min(len(lines) - 1, hit.line - row["line_start"]))
+                lo, hi = max(0, local - 18), min(len(lines), local + 22)
+                content = "\n".join(lines[lo:hi])
+                line_start, line_end = row["line_start"] + lo, row["line_start"] + hi - 1
+            else:
+                line_start, line_end = row["line_start"], row["line_end"]
+            selected.append({"path": row["path"], "line_start": line_start,
+                             "line_end": line_end, "content": redact_secrets(content), "content_hash": digest})
+            per_path[hit.path] = per_path.get(hit.path, 0) + 1
+            if len(selected) >= limit:
+                break
         return selected
 
     def _set_status(self, key: str, root: str, status: str, error: str | None = None) -> None:

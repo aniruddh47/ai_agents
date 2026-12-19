@@ -89,6 +89,20 @@ export interface UsageSnapshot {
   session_usage?: Record<string, number | string>;
   today_usage?: Record<string, number | string>;
   month_usage?: Record<string, number | string>;
+  active_provider?: string;
+  active_provider_live?: boolean;
+  mock_usage_non_billable?: boolean;
+  spending_persistence?: string;
+}
+
+export interface OptimizationSnapshot {
+  metrics: Record<string, number>;
+  scope: string;
+  source: string;
+  persistence: string;
+  historical: boolean;
+  billable: boolean;
+  runtime_started_at?: string;
 }
 
 export interface WorkspaceResponse {

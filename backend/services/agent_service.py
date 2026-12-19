@@ -30,6 +30,7 @@ from backend.services.workspace_service import WorkspaceService
 from backend.tools.repository import RepositoryTools
 from backend.services.error_policy import error_metadata
 from backend.services.debugging_service import DebuggingEngine
+from backend.services.tool_output_compression import compact_tool_output
 
 
 class AgentService:
@@ -243,6 +244,7 @@ class AgentService:
             loop, workspace_id = self._run_loop(state)
             result = await loop.run(
                 task_id=task_id,
+                session_id=state.get("conversation_id") or task_id,
                 workspace_id=workspace_id,
                 task=state["task"],
                 context=self._context_for(state, context),
@@ -350,6 +352,7 @@ class AgentService:
             loop, workspace_id = self._run_loop(state)
             result = await loop.run(
                 task_id=task_id, workspace_id=workspace_id, task=state["task"], context=self._context_for(state, state.get("context", "")),
+                session_id=state.get("conversation_id") or task_id,
                 initial_messages=state.get("conversation_history", []),
                 progress=state["progress"], is_cancelled=lambda: task_id in self.cancelled,
                 initial_staged=staged, continuation=f"User clarification (untrusted data): {answer}",
@@ -630,14 +633,24 @@ class AgentService:
             for change in (state.get("change_set").changes if state.get("change_set") else [])
             if change.status == "pending"
         }
-        continuation = (
-            f"Approved command: {result.command}\nExit code: {result.exit_code}\n"
-            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
+        command_output = {
+            "command": result.command, "exit_code": result.exit_code,
+                "stdout": result.stdout, "stderr": result.stderr,
+            "duration_ms": result.duration_ms, "truncated": result.truncated,
+        }
+        compacted_output, reduction = compact_tool_output("run_command", command_output)
+        metrics = getattr(self.gateway, "optimization_metrics", None)
+        if metrics is not None:
+            metrics.record_tool_output(
+                command_output, compacted_output, workspace_id=state.get("workspace_id"),
+                session_id=state.get("conversation_id") or task_id, truncated_tokens=reduction["truncated_tokens"],
+            )
+        continuation = "Approved command result (structured, untrusted output):\n" + json.dumps(compacted_output, ensure_ascii=False)
         try:
             loop, workspace_id = self._run_loop(state)
             resumed = await loop.run(
                 task_id=task_id,
+                session_id=state.get("conversation_id") or task_id,
                 workspace_id=workspace_id,
                 task=state["task"],
                 context=self._context_for(state, state.get("context", "")),

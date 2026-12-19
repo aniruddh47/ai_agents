@@ -43,6 +43,7 @@ from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.services.memory_service import MemoryService
+from backend.services.optimization_metrics import OptimizationMetrics
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
@@ -137,6 +138,9 @@ def create_app(
     app.add_middleware(LocalSessionMiddleware, session_token=session_token, allowed_origins=allowed_origins)
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
+    optimization_metrics = OptimizationMetrics()
+    runtime_gateway.optimization_metrics = optimization_metrics
+    app.state.optimization_metrics = optimization_metrics
     app.state.model_router = getattr(runtime_gateway, "model_router", None)
     app.state.spending_manager = getattr(runtime_gateway, "spending_manager", None)
     app.state.registry = build_registry(runtime_gateway, development_agent)
@@ -183,7 +187,7 @@ def create_app(
     app.state.code_index = code_index
     app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)
     app.state.memory_service = memory_service
-    app.state.context_service = ContextService(workspace_service, app.state.code_index)
+    app.state.context_service = ContextService(workspace_service, app.state.code_index, optimization_metrics)
     app.state.context_service.set_memory_service(app.state.memory_service)
     app.state.productivity_service = ProductivityService(workspace_service)
     app.state.history_service = HistoryService(workspace_service, history_storage_path)

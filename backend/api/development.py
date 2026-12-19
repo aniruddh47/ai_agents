@@ -203,7 +203,41 @@ async def model_health(request: Request, force: bool = False) -> dict:
 @router.get("/spending")
 async def spending_status(request: Request) -> dict:
     manager = getattr(request.app.state, "spending_manager", None)
-    return manager.snapshot() if manager is not None else {"authorized": False, "live_calls_enabled": False}
+    snapshot = manager.snapshot() if manager is not None else {"authorized": False, "live_calls_enabled": False}
+    return {
+        **snapshot,
+        "active_provider": getattr(request.app.state.gateway, "provider_name", "unknown"),
+        "active_provider_live": bool(getattr(request.app.state.gateway, "is_live_provider", False)),
+        "mock_usage_non_billable": not bool(getattr(request.app.state.gateway, "is_live_provider", False)),
+        "spending_persistence": "persistent_provider_ledger",
+    }
+
+
+@router.get("/optimization-metrics")
+async def optimization_metrics_status(
+    request: Request,
+    workspace_id: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    if session_id is not None and (not session_id.strip() or len(session_id) > 128):
+        raise HTTPException(status_code=422, detail="session_id must contain 1 to 128 characters")
+    if workspace_id:
+        try:
+            request.app.state.workspace_service.root_for(workspace_id)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+    metrics = request.app.state.optimization_metrics.snapshot(
+        workspace_id=workspace_id or None, session_id=session_id or None,
+    )
+    return {
+        "metrics": metrics,
+        "scope": "workspace_session" if workspace_id and session_id else "workspace_runtime" if workspace_id else "session_runtime" if session_id else "runtime",
+        "source": "estimated_optimization_metrics",
+        "persistence": "in_memory_current_backend_process",
+        "historical": False,
+        "billable": False,
+        "runtime_started_at": request.app.state.runtime_started_at,
+    }
 
 
 @router.get("/workspaces/roots", response_model=WorkspaceRootsResponse)
@@ -1123,6 +1157,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_refs=payload.context_refs,
             terminal_output=payload.terminal_output,
             query=payload.task,
+            session_id=payload.conversation_id or payload.task_id,
         )
     except WorkspaceError as exc:
         _raise_http(exc)
@@ -1130,6 +1165,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     if decision.intent == "question" and payload.workspace_id:
         readonly = await request.app.state.agent_service.loop.run(
             task_id=payload.task_id,
+            session_id=payload.conversation_id or payload.task_id,
             workspace_id=payload.workspace_id,
             task=payload.task,
             context=context,
@@ -1203,12 +1239,14 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             selection=payload.selection,
             context_refs=payload.context_refs,
             query=payload.task,
+            session_id=payload.task_id,
         )
         # Edit Mode uses the same bounded search/replace tool as Agent Mode. The
         # older structured-content path remains a compatibility fallback for
         # providers that do not return tool calls for this request.
         staged = await request.app.state.agent_service.loop.run(
             task_id=payload.task_id,
+            session_id=payload.task_id,
             workspace_id=payload.workspace_id,
             task=payload.task,
             context=context,
@@ -1316,6 +1354,7 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
             selection=payload.selection,
             context_refs=payload.context_refs,
             query=payload.task,
+            session_id=payload.conversation_id or payload.task_id,
         )
         history = _conversation_history(
             request,

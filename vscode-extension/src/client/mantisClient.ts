@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
 import { fetchWithTimeout, transportFor } from "./http";
 import { request as nodeRequest } from "node:http";
-import type { ChatResult, Conversation, UsageSnapshot, WorkspaceResponse } from "../types";
+import type { ChatResult, Conversation, OptimizationSnapshot, UsageSnapshot, WorkspaceResponse } from "../types";
 
 export interface ModelProfile {
   name: string;
@@ -142,6 +142,14 @@ export class MantisClient {
 
   public async spending(signal?: AbortSignal): Promise<UsageSnapshot> {
     return this.request<UsageSnapshot>("/api/v1/development/spending", { signal });
+  }
+
+  public async optimizationMetrics(workspaceId?: string, sessionId?: string, signal?: AbortSignal): Promise<OptimizationSnapshot> {
+    const params = new URLSearchParams();
+    if (workspaceId) params.set("workspace_id", workspaceId);
+    if (sessionId) params.set("session_id", sessionId);
+    const suffix = params.size ? `?${params.toString()}` : "";
+    return this.request<OptimizationSnapshot>(`/api/v1/development/optimization-metrics${suffix}`, { signal });
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {

@@ -23,7 +23,9 @@ class MockProvider(BaseProvider):
         self.calls: list[ProviderRequest] = []
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
-        self.calls.append(request)
+        # Tests and offline benchmarks inspect these after later agent-loop
+        # iterations. Snapshot now so caller mutations cannot rewrite history.
+        self.calls.append(request.model_copy(deep=True))
         if self._script_index < len(self.scripted_responses):
             scripted = self.scripted_responses[self._script_index]
             self._script_index += 1
