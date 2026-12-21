@@ -2,7 +2,7 @@
   "name": "mantis",
   "displayName": "Mantis",
   "description": "AI-powered development assistant",
-  "version": "0.2.2",
+  "version": "0.3.1",
   "publisher": "mantis-local",
   "license": "UNLICENSED",
   "private": true,
@@ -30,7 +30,13 @@
     "onCommand:mantis.selectWorkspace",
     "onCommand:mantis.openSettings",
     "onCommand:mantis.configureBackend",
-    "onCommand:mantis.addSelection"
+    "onCommand:mantis.addSelection",
+    "onCommand:mantis.editSelection",
+    "onCommand:mantis.editCurrentFile",
+    "onCommand:mantis.reviewPendingChanges",
+    "onCommand:mantis.acceptAllChanges",
+    "onCommand:mantis.rejectAllChanges",
+    "onCommand:mantis.undoLastEdit"
   ],
   "contributes": {
     "viewsContainers": {
@@ -108,6 +114,30 @@
       {
         "command": "mantis.addSelection",
         "title": "Mantis: Add Selection to Chat"
+      },
+      {
+        "command": "mantis.editSelection",
+        "title": "Mantis: Edit Selection"
+      },
+      {
+        "command": "mantis.editCurrentFile",
+        "title": "Mantis: Edit Current File"
+      },
+      {
+        "command": "mantis.reviewPendingChanges",
+        "title": "Mantis: Review Pending Changes"
+      },
+      {
+        "command": "mantis.acceptAllChanges",
+        "title": "Mantis: Accept All Changes"
+      },
+      {
+        "command": "mantis.rejectAllChanges",
+        "title": "Mantis: Reject All Changes"
+      },
+      {
+        "command": "mantis.undoLastEdit",
+        "title": "Mantis: Undo Last Edit"
       }
     ],
     "menus": {
@@ -116,6 +146,16 @@
           "command": "mantis.addSelection",
           "group": "navigation@10",
           "when": "editorHasSelection"
+        },
+        {
+          "group": "navigation@1",
+          "command": "mantis.editSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "group": "navigation@2",
+          "command": "mantis.editCurrentFile",
+          "when": "editorTextFocus"
         }
       ]
     },

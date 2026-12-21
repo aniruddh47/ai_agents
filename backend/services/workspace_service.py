@@ -54,6 +54,7 @@ class WorkspaceService:
 
     def __init__(self, authorized_roots: list[str | Path] | None = None) -> None:
         self._workspaces: dict[str, Path] = {}
+        self._trusted_workspaces: set[str] = set()
         self._authorized_roots = [Path(root).expanduser().resolve() for root in (authorized_roots or [])]
 
     @property
@@ -79,7 +80,17 @@ class WorkspaceService:
         self._check_workspace_root(root)
         workspace_id = uuid.uuid4().hex
         self._workspaces[workspace_id] = root
+        if trusted:
+            self._trusted_workspaces.add(workspace_id)
         return workspace_id, root
+
+    def is_trusted(self, workspace_id: str) -> bool:
+        return workspace_id in self._trusted_workspaces
+
+    @classmethod
+    def is_edit_protected(cls, relative_path: str) -> bool:
+        protected = cls.ignored_directories | {".mantis"}
+        return any(part.casefold() in protected for part in Path(relative_path).parts)
 
     def root_for(self, workspace_id: str) -> Path:
         try:

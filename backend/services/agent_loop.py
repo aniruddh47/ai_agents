@@ -643,7 +643,9 @@ class AgentLoop:
             if name == "read_file":
                 progress.append(f"Reading {path}")
                 if read_hashes is not None and path not in read_hashes:
-                    original, _ = self.workspace_service.read_file(workspace_id, path)
+                    target = self.workspace_service.safe_path(workspace_id, path, must_exist=True)
+                    with target.open("r", encoding="utf-8", newline="") as source:
+                        original = source.read()
                     read_hashes[path] = content_hash(original)
                 content = self._current(workspace_id, staged, path)
                 if content is None:

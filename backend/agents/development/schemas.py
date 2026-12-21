@@ -28,6 +28,7 @@ class WorkspaceResponse(BaseModel):
     workspace_path: str
     files: list[WorkspaceFile]
     indexing: dict[str, Any] = Field(default_factory=dict)
+    edit_recovery: list[dict[str, Any]] = Field(default_factory=list)
     files_complete: bool = True
 
 
@@ -216,7 +217,7 @@ class RunCodeResult(BaseModel):
 
 
 ChangeType = Literal["create", "modify"]
-ChangeStatus = Literal["pending", "approved", "rejected", "applied", "conflict"]
+ChangeStatus = Literal["pending", "approved", "rejected", "applied", "conflict", "undone"]
 
 
 class ProposedChange(BaseModel):
@@ -224,8 +225,10 @@ class ProposedChange(BaseModel):
     path: str = Field(min_length=1, max_length=4_000)
     change_type: ChangeType
     original_hash: str | None = None
+    proposed_hash: str | None = None
     proposed_content: str = Field(max_length=2_000_000)
     explanation: str = Field(default="", max_length=4_000)
+    depends_on: list[str] = Field(default_factory=list, max_length=100)
     status: ChangeStatus = "pending"
     validation_errors: list[str] = Field(default_factory=list)
     validation_status: Literal["valid", "invalid"] = "valid"
@@ -243,13 +246,20 @@ class ChangeSet(BaseModel):
     model_used: str
     usage: dict[str, int]
     latency_ms: float
-    status: Literal["pending", "applied", "rejected", "conflict", "partial"] = "pending"
+    status: Literal["pending", "applied", "rejected", "conflict", "partial", "undone"] = "pending"
     checkpoint_id: str | None = None
     validation_results: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    modified_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     model_calls: int = Field(default=1, ge=0)
     execution_time_ms: float = Field(default=0, ge=0)
     progress: list[str] = Field(default_factory=list)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    request_id: str | None = Field(default=None, max_length=128)
+    original_file_path: str | None = Field(default=None, max_length=4_000)
+    original_document_version: int | None = Field(default=None, ge=0)
+    selection_start_line: int | None = Field(default=None, ge=0)
+    selection_end_line: int | None = Field(default=None, ge=0)
 
 
 class TaskIntake(BaseModel):
@@ -270,6 +280,12 @@ class EditRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     model_profile: str = Field(default="auto", min_length=1, max_length=64)
     intake: TaskIntake | None = None
+    conversation_id: str | None = Field(default=None, max_length=128)
+    selection_start_line: int | None = Field(default=None, ge=0)
+    selection_end_line: int | None = Field(default=None, ge=0)
+    document_version: int | None = Field(default=None, ge=0)
+    language_id: str | None = Field(default=None, max_length=128)
+    allow_broader_changes: bool = False
 
 
 class EditorFileContext(BaseModel):
@@ -314,6 +330,9 @@ class ChangeDecisionRequest(BaseModel):
     paths: list[str] = Field(default_factory=list, max_length=100)
     unsaved_paths: list[str] = Field(default_factory=list, max_length=100)
     content_by_path: dict[str, str] = Field(default_factory=dict)
+    proposal_id: str | None = Field(default=None, max_length=128)
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
 
 
 class AgentCommand(BaseModel):

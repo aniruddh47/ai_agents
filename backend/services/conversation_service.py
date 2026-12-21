@@ -97,6 +97,21 @@ class ConversationService:
             messages = connection.execute("SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY created_at", (conversation_id,)).fetchall()
         return self._from_row(row, [self._message_from_row(item) for item in messages])
 
+    def rebind_workspace(self, conversation_id: str, workspace_id: str) -> Conversation:
+        """Rebind a persisted conversation after workspace registration restarts.
+
+        The caller must first prove the conversation is bound to a persisted,
+        workspace-scoped proposal before using this recovery operation.
+        """
+        with self._lock, self._connect() as connection:
+            updated = connection.execute(
+                "UPDATE conversations SET workspace_id = ?, updated_at = ? WHERE conversation_id = ?",
+                (workspace_id, _now(), conversation_id),
+            ).rowcount
+            if not updated:
+                raise KeyError(conversation_id)
+        return self.get(conversation_id)
+
     def rename(self, conversation_id: str, title: str) -> Conversation:
         with self._lock, self._connect() as connection:
             updated = connection.execute("UPDATE conversations SET title = ?, updated_at = ? WHERE conversation_id = ?", (title.strip(), _now(), conversation_id)).rowcount

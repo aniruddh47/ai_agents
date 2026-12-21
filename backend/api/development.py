@@ -414,6 +414,7 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
         if not service.authorized_roots and not payload.trusted:
             raise WorkspaceError("A workspace trust confirmation is required", code="workspace_trust_required")
         workspace_id, root = service.open_workspace(payload.workspace_path, trusted=payload.trusted)
+        recovery = request.app.state.checkpoint_service.reconcile_workspace(workspace_id) if payload.trusted else []
         # Registration must not wait for a full repository traversal.  The
         # bounded snapshot keeps the legacy response useful for small projects
         # while large projects continue indexing in the coordinator thread.
@@ -433,6 +434,7 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
             workspace_path=str(root),
             files=files,
             indexing=indexing,
+            edit_recovery=recovery,
             files_complete=bool(discovery.get("complete", True)),
         )
     except (OSError, WorkspaceError) as exc:
@@ -1222,6 +1224,19 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
 @router.post("/edit/propose", response_model=ChangeSet)
 async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
     try:
+        workspace_service = request.app.state.workspace_service
+        workspace_service.root_for(payload.workspace_id)
+        if not workspace_service.is_trusted(payload.workspace_id):
+            raise HTTPException(status_code=403, detail={"code": "workspace_trust_required", "message": "Trust this workspace before proposing edits."})
+        if request.app.state.edit_service.contains_task(payload.task_id):
+            raise HTTPException(status_code=409, detail={"code": "duplicate_request", "message": "This request ID already has an edit proposal."})
+        if payload.conversation_id:
+            try:
+                conversation = request.app.state.conversation_service.get(payload.conversation_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found."}) from exc
+            if conversation.workspace_id != payload.workspace_id:
+                raise HTTPException(status_code=403, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace."})
         decision = await request.app.state.intent_router.classify(payload.task, use_model=False, profile=payload.model_profile)
         if decision.intent != "small_edit":
             raise HTTPException(
@@ -1256,10 +1271,49 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             profile=payload.model_profile,
         )
         if staged.change_set:
-            request.app.state.edit_service.proposals[payload.task_id] = staged.change_set
-            request.app.state.edit_service.workspace_for_task[payload.task_id] = payload.workspace_id
-            return staged.change_set
-        return await request.app.state.edit_service.propose(payload.task_id, payload.workspace_id, payload.task, context)
+            proposal = staged.change_set
+        else:
+            proposal = await request.app.state.edit_service.propose(payload.task_id, payload.workspace_id, payload.task, context)
+        # A selection-scoped request may change only the selected lines. Requiring
+        # byte-identical surrounding lines prevents a model from broadening scope.
+        if payload.selection is not None and payload.current_file and not payload.allow_broader_changes:
+            if payload.selection_start_line is None or payload.selection_end_line is None or payload.selection_end_line < payload.selection_start_line:
+                raise HTTPException(status_code=422, detail={"code": "invalid_selection", "message": "Selected edits require a valid captured line range."})
+            original = payload.current_content
+            if original is None:
+                raise HTTPException(status_code=422, detail={"code": "missing_document_snapshot", "message": "Selected edits require the captured document content."})
+            before = original.splitlines(keepends=True)
+            start, end = payload.selection_start_line, payload.selection_end_line
+            if end >= len(before):
+                raise HTTPException(status_code=409, detail={"code": "stale_selection", "message": "The selected range no longer matches the captured document."})
+            for change in proposal.changes:
+                after = change.proposed_content.splitlines(keepends=True)
+                prefix_matches = after[:start] == before[:start]
+                suffix = before[end + 1:]
+                suffix_matches = not suffix or (len(after) >= len(suffix) and after[-len(suffix):] == suffix)
+                if change.path.replace("\\", "/") != payload.current_file.replace("\\", "/") or not prefix_matches or not suffix_matches:
+                    change.validation_errors.append("selected-code edits must preserve all content outside the selected range")
+                    change.validation_status = "invalid"
+            if any(change.validation_errors for change in proposal.changes):
+                proposal.validation_results.append("Selection scope validation failed")
+        proposal.conversation_id = payload.conversation_id
+        proposal.request_id = payload.task_id
+        proposal.original_file_path = payload.current_file
+        proposal.original_document_version = payload.document_version
+        proposal.selection_start_line = payload.selection_start_line
+        proposal.selection_end_line = payload.selection_end_line
+        for change in proposal.changes:
+            change.proposed_hash = content_hash(change.proposed_content)
+        try:
+            request.app.state.edit_service.register(proposal)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail={"code": "proposal_persistence_failed", "message": "The proposal could not be stored securely; no workspace files were changed."}) from exc
+        if payload.conversation_id:
+            service = request.app.state.conversation_service
+            service.append(payload.conversation_id, ConversationMessage(role="user", content=payload.task))
+            summary = f"Proposed changes: {proposal.summary} ({len(proposal.changes)} files). Awaiting explicit approval."
+            service.append(payload.conversation_id, ConversationMessage(role="assistant", content=summary, model=proposal.model_used, usage=proposal.usage, latency_ms=proposal.latency_ms))
+        return proposal
     except WorkspaceError as exc:
         _raise_http(exc)
     except HTTPException:
@@ -1268,16 +1322,55 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
         raise HTTPException(status_code=502, detail={"code": _model_error_code(exc, "edit_proposal_failed"), "message": str(exc)}) from exc
 
 
+@router.get("/edit", response_model=list[ChangeSet])
+async def list_edit_proposals(request: Request, workspace_id: str, conversation_id: str | None = None) -> list[ChangeSet]:
+    try:
+        request.app.state.workspace_service.root_for(workspace_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    if not request.app.state.workspace_service.is_trusted(workspace_id):
+        raise HTTPException(status_code=403, detail={"code": "workspace_trust_required", "message": "Trust this workspace to review its proposals."})
+    if not conversation_id:
+        return []
+    return _restore_edit_proposals(request, workspace_id, conversation_id)
+
+
 @router.post("/edit/{task_id}/apply", response_model=ChangeSet)
 async def apply_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> ChangeSet:
     proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None and payload.workspace_id and payload.conversation_id:
+        _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
+        proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
     if proposal.status in {"applied", "rejected", "conflict"}:
         raise HTTPException(status_code=409, detail={"code": "duplicate_approval", "message": "This change set is no longer awaiting approval"})
+    if payload.proposal_id and payload.proposal_id != proposal.change_set_id:
+        raise HTTPException(status_code=409, detail={"code": "proposal_mismatch", "message": "Approval does not match the reviewed proposal."})
+    if payload.workspace_id and payload.workspace_id != proposal.workspace_id:
+        raise HTTPException(status_code=403, detail={"code": "workspace_mismatch", "message": "Proposal belongs to a different workspace."})
+    if payload.conversation_id and proposal.conversation_id and payload.conversation_id != proposal.conversation_id:
+        raise HTTPException(status_code=403, detail={"code": "conversation_mismatch", "message": "Proposal belongs to a different conversation."})
     selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
     if not selected:
         raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No proposed changes were selected"})
+    selected_paths = {change.path for change in selected}
+    by_path = {change.path: change for change in proposal.changes}
+    unmet_dependencies = {
+        dependency
+        for change in selected
+        for dependency in change.depends_on
+        if dependency not in selected_paths and (dependency not in by_path or by_path[dependency].status != "applied")
+    }
+    if unmet_dependencies:
+        guidance = []
+        for change in selected:
+            required = sorted(set(change.depends_on) & unmet_dependencies)
+            if not required:
+                continue
+            required_text = f"{', '.join(required[:-1])} and {required[-1]}" if len(required) > 1 else required[0]
+            guidance.append(f"Accept {required_text} before accepting {change.path}.")
+        raise HTTPException(status_code=409, detail={"code": "edit_dependency_pending", "message": " ".join(guidance)})
     unsaved = {path.replace("\\", "/") for path in payload.unsaved_paths}
     blocked_unsaved = [change.path for change in selected if change.path in unsaved]
     if blocked_unsaved:
@@ -1289,17 +1382,147 @@ async def apply_edit(task_id: str, payload: ChangeDecisionRequest, request: Requ
         checkpoint = request.app.state.checkpoint_service.apply(
             _workspace_id_for_proposal(request, task_id),
             selected,
-            checkpoint_id=proposal.checkpoint_id,
+            checkpoint_id=(
+                proposal.checkpoint_id
+                if proposal.checkpoint_id
+                and next((item.operation_state for item in request.app.state.checkpoint_service.checkpoints_for_task(task_id) if item.checkpoint_id == proposal.checkpoint_id), None) == "applied"
+                else None
+            ),
             task_id=task_id,
         )
     except WorkspaceError as exc:
+        if getattr(exc, "code", "") == "partial_apply_recovery":
+            proposal.status = "conflict"
+            proposal.summary = str(exc)
+            for change in selected:
+                change.status = "conflict"
+                change.validation_errors.append("Application needs recovery; inspect the reported file state before retrying.")
+            request.app.state.edit_service.register(proposal)
         _raise_http(exc)
     for change in selected:
         change.status = "applied"
-    terminal = all(change.status in {"applied", "rejected"} for change in proposal.changes)
-    proposal.status = "applied" if terminal and all(change.status == "applied" for change in proposal.changes) else "partial" if terminal else "pending"
+    terminal = all(change.status in {"applied", "rejected", "undone"} for change in proposal.changes)
+    proposal.status = (
+        "applied" if terminal and all(change.status == "applied" for change in proposal.changes)
+        else "rejected" if terminal and all(change.status == "rejected" for change in proposal.changes)
+        else "partial" if terminal
+        else "pending"
+    )
     proposal.checkpoint_id = checkpoint.checkpoint_id
+    try:
+        request.app.state.edit_service.register(proposal)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"code": "proposal_persistence_failed", "message": "Changes were applied and checkpointed, but proposal state could not be persisted. Reopen Mantis to reconcile the result."}) from exc
     return proposal
+
+
+@router.get("/edit/{task_id}", response_model=ChangeSet)
+async def get_edit_proposal(task_id: str, workspace_id: str, request: Request, conversation_id: str | None = None) -> ChangeSet:
+    if conversation_id:
+        proposals = _restore_edit_proposals(request, workspace_id, conversation_id)
+        proposal = next((item for item in proposals if item.task_id == task_id), None)
+    else:
+        try:
+            proposal = request.app.state.edit_service.restore_task_for_workspace(workspace_id, task_id)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+    if proposal is None or proposal.workspace_id != workspace_id:
+        raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
+    return proposal
+
+
+@router.get("/edit/{task_id}/preview/{relative_path:path}")
+async def get_edit_preview(task_id: str, relative_path: str, workspace_id: str, conversation_id: str, proposal_id: str, request: Request) -> dict[str, str]:
+    proposals = _restore_edit_proposals(request, workspace_id, conversation_id)
+    proposal = next((item for item in proposals if item.task_id == task_id), None)
+    if proposal is None or proposal.workspace_id != workspace_id or proposal.change_set_id != proposal_id:
+        raise HTTPException(status_code=404, detail={"code": "unknown_proposal", "message": "The reviewed proposal is not available in this workspace and conversation."})
+    normalized = relative_path.replace("\\", "/")
+    change = next((item for item in proposal.changes if item.path == normalized), None)
+    if change is None or change.validation_errors:
+        raise HTTPException(status_code=409, detail={"code": "invalid_change", "message": "This file is not a valid change in the reviewed proposal."})
+    if change.change_type == "create":
+        original = ""
+    elif proposal.checkpoint_id:
+        checkpoint = next((item for item in request.app.state.checkpoint_service.checkpoints_for_task(task_id) if item.checkpoint_id == proposal.checkpoint_id), None)
+        snapshot = next((item for item in checkpoint.files if item.path == normalized), None) if checkpoint else None
+        if snapshot is not None:
+            original = snapshot.original_content or ""
+        else:
+            try:
+                original, _ = request.app.state.workspace_service.read_file(workspace_id, normalized)
+            except WorkspaceError as exc:
+                _raise_http(exc)
+            if change.change_type == "modify" and change.original_hash and content_hash(original) != change.original_hash:
+                raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The original file changed after review; regenerate the proposal."})
+    else:
+        try:
+            original, _ = request.app.state.workspace_service.read_file(workspace_id, normalized)
+        except WorkspaceError as exc:
+            _raise_http(exc)
+        if change.original_hash and content_hash(original) != change.original_hash:
+            raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The original file changed after review; regenerate the proposal."})
+    return {"path": normalized, "original_content": original, "proposed_content": change.proposed_content, "operation": change.change_type}
+
+
+def _restore_edit_proposals(request: Request, workspace_id: str, conversation_id: str) -> list[ChangeSet]:
+    workspace_service = request.app.state.workspace_service
+    if not workspace_service.is_trusted(workspace_id):
+        raise HTTPException(status_code=403, detail={"code": "workspace_trust_required", "message": "Trust this workspace to review its proposals."})
+    try:
+        conversation = request.app.state.conversation_service.get(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found."}) from exc
+    service = request.app.state.edit_service
+    proposals = service.restore_for_workspace(workspace_id, conversation_id)
+    if conversation.workspace_id != workspace_id:
+        # Workspace IDs are process-local. A persisted proposal scoped to this
+        # exact canonical workspace root and conversation ID is the proof that
+        # permits recovery to bind the existing conversation to its new ID.
+        if not proposals:
+            raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation does not belong to this workspace."})
+        request.app.state.conversation_service.rebind_workspace(conversation_id, workspace_id)
+    checkpoint_service = request.app.state.checkpoint_service
+    for proposal in proposals:
+        checkpoints = checkpoint_service.checkpoints_for_task(proposal.task_id)
+        if not checkpoints:
+            continue
+        checkpoint = max(checkpoints, key=lambda item: item.created_at)
+        if checkpoint.operation_state == "restored":
+            proposal.checkpoint_id = checkpoint.checkpoint_id
+            for change in proposal.changes:
+                if change.status == "applied":
+                    change.status = "undone"
+            proposal.status = "pending" if any(change.status == "pending" for change in proposal.changes) else "undone"
+        elif checkpoint.operation_state == "applied":
+            inspection = checkpoint_service.inspect(checkpoint.checkpoint_id)
+            if inspection["conflicts"]:
+                proposal.status = "conflict"
+                for change in proposal.changes:
+                    if change.status == "applied" or change.path in inspection["conflicts"]:
+                        change.status = "conflict"
+                        change.validation_status = "invalid"
+                        change.validation_errors.append("File contents changed after the saved approval; review and regenerate before retrying.")
+            else:
+                applied_paths = {item.path for item in checkpoint.files}
+                for change in proposal.changes:
+                    if change.path in applied_paths and change.status == "pending":
+                        change.status = "applied"
+                proposal.checkpoint_id = checkpoint.checkpoint_id
+                if all(change.status in {"applied", "rejected", "undone"} for change in proposal.changes):
+                    proposal.status = "applied" if all(change.status == "applied" for change in proposal.changes) else "partial"
+        elif checkpoint.operation_state in {"interrupted_rolled_back", "recovery_required", "applying", "restoring"}:
+            proposal.status = "conflict"
+            for change in proposal.changes:
+                if change.status == "pending" or change.path in {item.path for item in checkpoint.files}:
+                    change.status = "conflict"
+                    change.validation_status = "invalid"
+                    change.validation_errors.append("An interrupted file operation was reconciled; create a fresh proposal before applying changes.")
+        try:
+            service.register(proposal)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail={"code": "proposal_persistence_failed", "message": "Recovered proposal state could not be saved securely."}) from exc
+    return proposals
 
 
 def _workspace_id_for_proposal(request: Request, task_id: str) -> str:
@@ -1312,36 +1535,88 @@ def _workspace_id_for_proposal(request: Request, task_id: str) -> str:
 @router.post("/edit/{task_id}/reject", response_model=ChangeSet)
 async def reject_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> ChangeSet:
     proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None and payload.workspace_id and payload.conversation_id:
+        _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
+        proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
     if proposal.status in {"rejected", "conflict"}:
         raise HTTPException(status_code=409, detail={"code": "change_set_closed", "message": "This change set is no longer awaiting a decision"})
+    if payload.proposal_id and payload.proposal_id != proposal.change_set_id:
+        raise HTTPException(status_code=409, detail={"code": "proposal_mismatch", "message": "Decision does not match the reviewed proposal."})
+    if payload.workspace_id and payload.workspace_id != proposal.workspace_id:
+        raise HTTPException(status_code=403, detail={"code": "workspace_mismatch", "message": "Proposal belongs to a different workspace."})
     selected = [change for change in proposal.changes if change.status == "pending" and (not payload.paths or change.path in payload.paths)]
     if not selected:
         raise HTTPException(status_code=400, detail={"code": "no_changes", "message": "No pending changes were selected"})
+    selected_paths = {change.path for change in selected}
+    blocked_rejections = sorted({
+        dependency
+        for pending in proposal.changes
+        if pending.status == "pending" and pending.path not in selected_paths
+        for dependency in pending.depends_on
+        if dependency in selected_paths
+    })
+    if blocked_rejections:
+        dependents = sorted({pending.path for pending in proposal.changes if pending.status == "pending" and pending.path not in selected_paths and set(pending.depends_on) & set(blocked_rejections)})
+        raise HTTPException(status_code=409, detail={"code": "edit_dependency_pending", "message": f"Cannot reject {', '.join(blocked_rejections)} while pending files depend on it: {', '.join(dependents)}. Accept or reject dependent files first."})
     for change in selected:
         change.status = "rejected"
     if all(change.status == "rejected" for change in proposal.changes):
         proposal.status = "rejected"
     elif all(change.status in {"applied", "rejected"} for change in proposal.changes):
         proposal.status = "partial"
+    request.app.state.edit_service.register(proposal)
     return proposal
 
 
 @router.post("/edit/{task_id}/undo", response_model=dict)
-async def undo_edit(task_id: str, request: Request) -> dict[str, str]:
+async def undo_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> dict[str, str]:
     proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None and payload.workspace_id and payload.conversation_id:
+        _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
+        proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None or not proposal.checkpoint_id:
         raise HTTPException(status_code=404, detail={"code": "unknown_checkpoint", "message": "No applied checkpoint exists for this task"})
+    if payload.proposal_id and payload.proposal_id != proposal.change_set_id:
+        raise HTTPException(status_code=409, detail={"code": "proposal_mismatch", "message": "Undo does not match the reviewed proposal."})
+    if payload.workspace_id and payload.workspace_id != proposal.workspace_id:
+        raise HTTPException(status_code=403, detail={"code": "workspace_mismatch", "message": "Proposal belongs to a different workspace."})
+    if payload.conversation_id and payload.conversation_id != proposal.conversation_id:
+        raise HTTPException(status_code=403, detail={"code": "conversation_mismatch", "message": "Proposal belongs to a different conversation."})
     try:
         request.app.state.checkpoint_service.undo(proposal.checkpoint_id)
     except WorkspaceError as exc:
+        if getattr(exc, "code", "") in {"restore_conflict", "checkpoint_recovery_required"}:
+            proposal.status = "conflict"
+            proposal.summary = str(exc)
+            request.app.state.edit_service.register(proposal)
         _raise_http(exc)
-    proposal.status = "rejected"
+    proposal.status = "undone" if not any(change.status == "pending" for change in proposal.changes) else "pending"
     for change in proposal.changes:
         if change.status == "applied":
-            change.status = "rejected"
+            change.status = "undone"
+    request.app.state.edit_service.register(proposal)
     return {"status": "undone", "task_id": task_id}
+
+
+@router.post("/edit/{task_id}/cancel", response_model=ChangeSet)
+async def cancel_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> ChangeSet:
+    proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None and payload.workspace_id and payload.conversation_id:
+        _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
+        proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found"})
+    if proposal.status != "pending" or any(change.status != "pending" for change in proposal.changes):
+        raise HTTPException(status_code=409, detail={"code": "change_set_closed", "message": "Only a fully pending proposal can be cancelled."})
+    if payload.proposal_id and payload.proposal_id != proposal.change_set_id:
+        raise HTTPException(status_code=409, detail={"code": "proposal_mismatch", "message": "Cancellation does not match the proposal."})
+    for change in proposal.changes:
+        change.status = "rejected"
+    proposal.status = "rejected"
+    request.app.state.edit_service.register(proposal)
+    return proposal
 
 
 @router.post("/agent/start", response_model=AgentTaskResponse)
@@ -1512,7 +1787,9 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
         if change.change_type != "modify" or not expected_hash:
             continue
         try:
-            current, _ = request.app.state.workspace_service.read_file(state["workspace_id"], change.path)
+            current_path = request.app.state.workspace_service.safe_path(state["workspace_id"], change.path, must_exist=True)
+            with current_path.open("r", encoding="utf-8", newline="") as source:
+                current = source.read()
         except WorkspaceError as exc:
             _raise_http(exc)
         if content_hash(current) != expected_hash:

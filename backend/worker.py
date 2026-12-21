@@ -70,7 +70,7 @@ async def run_worker(run_id: str) -> int:
     postgres = PostgresDatabase(settings) if settings.database_backend == "postgresql" else None
     code_index = PostgresCodeIndexService(workspace, postgres) if postgres else CodeIndexService(
         workspace,
-        state.get("code_index_db_path") or Path(str(store.db_path) + ".code-index.sqlite3"),
+        state.get("code_index_db_path") or Path(str(store.db_path) + f".{run_id}.code-index.sqlite3"),
     )
     try:
         code_index.refresh(workspace_id)

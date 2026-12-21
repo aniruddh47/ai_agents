@@ -43,6 +43,12 @@ export interface ConnectivityProbe {
   error?: string;
 }
 
+export interface EditProposal {
+  change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string | null; instruction: string;
+  request_id?: string | null; summary: string; status: string; checkpoint_id?: string | null;
+  changes: Array<{ change_id: string; path: string; change_type: "create" | "modify"; original_hash?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
+}
+
 export class MantisClient {
   private readonly session: SessionManager;
 
@@ -138,6 +144,35 @@ export class MantisClient {
       body: JSON.stringify(payload),
       signal
     });
+  }
+
+  public async proposeEdit(payload: {
+    task_id: string; workspace_id: string; conversation_id?: string; task: string; current_file?: string;
+    current_content?: string; selection?: string; selection_start_line?: number; selection_end_line?: number;
+    document_version?: number; language_id?: string; allow_broader_changes?: boolean; model_profile?: string;
+  }, signal?: AbortSignal): Promise<EditProposal> {
+    return this.request<EditProposal>("/api/v1/development/edit/propose", { method: "POST", body: JSON.stringify(payload), signal });
+  }
+
+  public async decideEdit(taskId: string, action: "apply" | "reject" | "cancel" | "undo", proposal: EditProposal, paths?: string[], unsavedPaths?: string[]): Promise<EditProposal | { status: string; task_id: string }> {
+    return this.request(`/api/v1/development/edit/${encodeURIComponent(taskId)}/${action}`, {
+      method: "POST", body: JSON.stringify({ paths: paths ?? [], unsaved_paths: unsavedPaths ?? [], proposal_id: proposal.change_set_id, workspace_id: proposal.workspace_id, conversation_id: proposal.conversation_id })
+    });
+  }
+
+  public async getEditProposal(taskId: string, workspaceId: string, signal?: AbortSignal): Promise<EditProposal> {
+    return this.request<EditProposal>(`/api/v1/development/edit/${encodeURIComponent(taskId)}?workspace_id=${encodeURIComponent(workspaceId)}`, { signal });
+  }
+
+  public async getEditPreview(taskId: string, path: string, proposal: EditProposal, signal?: AbortSignal): Promise<{ path: string; original_content: string; proposed_content: string; operation: "create" | "modify" }> {
+    const params = new URLSearchParams({ workspace_id: proposal.workspace_id, conversation_id: proposal.conversation_id ?? "", proposal_id: proposal.change_set_id });
+    return this.request(`/api/v1/development/edit/${encodeURIComponent(taskId)}/preview/${path.split("/").map(encodeURIComponent).join("/")}?${params.toString()}`, { signal });
+  }
+
+  public async listEditProposals(workspaceId: string, conversationId?: string, signal?: AbortSignal): Promise<EditProposal[]> {
+    const params = new URLSearchParams({ workspace_id: workspaceId });
+    if (conversationId) params.set("conversation_id", conversationId);
+    return this.request<EditProposal[]>(`/api/v1/development/edit?${params.toString()}`, { signal });
   }
 
   public async spending(signal?: AbortSignal): Promise<UsageSnapshot> {

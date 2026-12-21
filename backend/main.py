@@ -29,6 +29,7 @@ from backend.services.execution_service import ExecutionService
 from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
+from backend.services.edit_proposal_store import EditProposalStore
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.run_store import RunStore
@@ -97,7 +98,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     # Extension-managed offline sessions must use the deterministic provider in
@@ -149,7 +150,21 @@ def create_app(
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
     app.state.checkpoint_service = CheckpointService(workspace_service, checkpoint_storage_path)
-    app.state.edit_service = EditService(runtime_gateway, workspace_service)
+    if edit_proposal_db_path is None:
+        if gateway is not None:
+            edit_proposal_db_path = ":memory:"
+        else:
+            preferred_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "edit-proposals.sqlite3"
+            try:
+                app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(preferred_path))
+            except OSError:
+                # Match CheckpointService's app-local fallback for managed
+                # environments where LocalAppData is not writable. Keep a
+                # stable filename so proposals survive ordinary restarts.
+                fallback_path = Path(tempfile.gettempdir()) / "Mantis" / "edit-proposals.sqlite3"
+                app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(fallback_path))
+    if not hasattr(app.state, "edit_service"):
+        app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(edit_proposal_db_path))
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
     code_index = PostgresCodeIndexService(workspace_service, postgres) if postgres else CodeIndexService(workspace_service, code_index_db_path)
     memory_service = PostgresMemoryService(workspace_service, postgres) if postgres else MemoryService(workspace_service, memory_db_path)

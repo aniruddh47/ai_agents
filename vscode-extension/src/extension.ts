@@ -31,6 +31,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     output,
     backend,
+    provider,
     backend.onStatus(updateStatus),
     status,
     vscode.window.registerWebviewViewProvider(MantisViewProvider.viewType, provider, { webviewOptions: { retainContextWhenHidden: true } }),
@@ -63,6 +64,12 @@ export function activate(context: vscode.ExtensionContext): void {
       if (editor && !editor.selection.isEmpty) provider.setComposerContext(editor.document.getText(editor.selection));
       else void vscode.window.showInformationMessage("Select code before adding it to Mantis.");
     }),
+    vscode.commands.registerCommand("mantis.editSelection", () => provider.startEditSelection()),
+    vscode.commands.registerCommand("mantis.editCurrentFile", () => provider.startEditCurrentFile()),
+    vscode.commands.registerCommand("mantis.reviewPendingChanges", () => provider.reviewPendingChanges()),
+    vscode.commands.registerCommand("mantis.acceptAllChanges", () => provider.acceptAllChanges()),
+    vscode.commands.registerCommand("mantis.rejectAllChanges", () => provider.rejectAllChanges()),
+    vscode.commands.registerCommand("mantis.undoLastEdit", () => provider.undoLastEdit()),
     ...(process.env.MANTIS_EXTENSION_TEST_MODE === "1" ? [
       vscode.commands.registerCommand("mantis.__testExtensionHostSmoke", () => provider.runExtensionHostSmokeTest())
     ] : []),
