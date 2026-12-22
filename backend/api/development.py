@@ -1208,6 +1208,44 @@ async def run_workspace_tests(workspace_id: str, payload: dict, request: Request
     raise AssertionError("unreachable")
 
 
+@router.post("/workspaces/{workspace_id}/tests/autonomous/propose")
+async def propose_autonomous_tests(workspace_id: str, payload: dict, request: Request) -> dict[str, object]:
+    changed_paths = payload.get("changed_paths")
+    if not isinstance(changed_paths, list) or not all(isinstance(path, str) for path in changed_paths):
+        raise HTTPException(status_code=422, detail="changed_paths must be a list of workspace-relative file paths")
+    try:
+        return await request.app.state.autonomous_testing.propose(
+            workspace_id=workspace_id,
+            changed_paths=changed_paths[:100],
+            profile=str(payload.get("model_profile") or "auto"),
+            conversation_id=payload.get("conversation_id") if isinstance(payload.get("conversation_id"), str) else None,
+        )
+    except (WorkspaceError, FrameworkError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/tests/autonomous/{workflow_id}/run")
+async def run_autonomous_tests(workflow_id: str, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.run(workflow_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/tests/autonomous/{workflow_id}/correction")
+async def propose_autonomous_correction(workflow_id: str, payload: dict, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.propose_correction(
+            workflow_id,
+            profile=str(payload.get("model_profile") or "auto"),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/workspaces/{workspace_id}/dependency-graph")
 async def workspace_dependency_graph(workspace_id: str, request: Request, limit: int = 2_000) -> dict[str, object]:
     if limit < 1 or limit > 5_000:

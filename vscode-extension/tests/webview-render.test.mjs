@@ -57,6 +57,17 @@ test("applied Webview card separates dependency and status and reports accurate 
   assert.match(renderToStaticMarkup(React.createElement(ProposalCard, { proposal: partlyUndone })), /1 file reverted · 2 pending/);
 });
 
+test("malformed proposal payload does not crash the proposal renderer", () => {
+  const malformed = {
+    change_set_id: "malformed-proposal", task_id: "malformed-task", workspace_id: "workspace", instruction: "Create a page",
+    summary: undefined, status: "applied",
+    changes: [{ path: "index.html", change_type: "create", proposed_content: "", additions: 1, deletions: 0, depends_on: undefined, status: "applied", validation_status: "valid", validation_errors: [] }],
+  };
+  const html = renderToStaticMarkup(React.createElement(ProposalCard, { proposal: malformed }));
+  assert.match(html, /Changes applied/);
+  assert.match(html, /index\.html/);
+});
+
 test("isolated Webview shows simulation status and responsive sidebar layout rules", async () => {
   const html = renderToStaticMarkup(React.createElement(App));
   const css = await readFile(resolve(root, "webview/src/styles.css"), "utf8");

@@ -21,14 +21,17 @@ type HostMessage =
   | { type: "showDiagnostics" }
   | { type: "selectWorkspace" }
   | { type: "backend"; action: "start" | "restart" | "stop" | "check" }
+  | { type: "cancelRequest" }
   | { type: "addSelection" }
   | { type: "removeAttachment" }
+  | { type: "webviewError"; message: string }
   | { type: "startEdit"; text: string; path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string };
 
 function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
-  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
+  if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "cancelRequest" || message.type === "addSelection" || message.type === "removeAttachment") return true;
+  if (message.type === "webviewError") return typeof message.message === "string";
   if (message.type === "send") return typeof message.text === "string" && ["ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
   if (message.type === "editAction") return ["preview", "accept", "reject", "acceptAll", "rejectAll", "cancel", "undo"].includes(String(message.action)) && typeof message.taskId === "string" && typeof message.proposalId === "string";
   if (message.type === "planAction") return ["approve", "reject", "cancel", "modify"].includes(String(message.action)) && typeof message.planId === "string" && (message.instruction === undefined || typeof message.instruction === "string");
@@ -46,6 +49,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private workspacePath: string | undefined;
   private conversationId: string | undefined;
   private usageRequested = false;
+  private activeRequestController: AbortController | undefined;
   private composerContext: string | undefined;
   private connectionPromise: Promise<void> | undefined;
   private connectionGeneration = 0;
@@ -54,6 +58,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private readonly proposals = new Map<string, EditProposal>();
   private readonly plans = new Map<string, AgentPlan>();
   private readonly executions = new Map<string, ExecutionRecord>();
+  private readonly testingWorkflows = new Map<string, string>();
   private readonly executionTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly capturedVersions = new Map<string, { path: string; version: number; content: string; workspacePath: string; workspaceId: string }>();
   private capturedEditContext: { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string } | undefined;
@@ -218,6 +223,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis");
       } else if (message.type === "retryConnection") {
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
+      } else if (message.type === "cancelRequest") {
+        this.activeRequestController?.abort();
+        this.activeRequestController = undefined;
+        this.post({ type: "busy", value: false });
       } else if (message.type === "showDiagnostics") {
         await this.showDiagnostics();
       } else if (message.type === "selectWorkspace") {
@@ -229,10 +238,15 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         if (selection) { this.selectionSuppressed = false; this.setComposerContext(selection); }
       } else if (message.type === "removeAttachment") {
         this.composerContext = undefined; this.capturedEditContext = undefined; this.selectionSuppressed = true; this.post({ type: "attachmentRemoved" });
+      } else if (message.type === "webviewError") {
+        this.output.appendLine(`[Mantis ${new Date().toISOString()}] webview render error: ${message.message}`);
       }
     } catch (error: unknown) {
+      const cancelled = (error instanceof DOMException && error.name === "AbortError")
+        || (error instanceof Error && /cancelled|aborted/i.test(error.message))
+        || (message.type === "send" && this.activeRequestController === undefined);
       this.post({ type: "busy", value: false });
-      this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
+      if (!cancelled) this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
       if (message.type === "editAction") {
         const proposal = this.proposals.get(message.taskId);
         if (proposal) {
@@ -244,6 +258,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
           } catch { /* Preserve the original actionable decision error. */ }
         }
       }
+      if (message.type === "send") this.activeRequestController = undefined;
       if (message.type === "planAction") {
         const plan = this.plans.get(message.planId);
         if (plan) this.post({ type: "plan", plan });
@@ -294,10 +309,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private async send(message: Extract<HostMessage, { type: "send" }>): Promise<void> {
     const text = message.text.trim();
     if (!text) return;
-    await this.refreshConnection();
-    await this.syncWorkspace();
+    this.activeRequestController?.abort();
+    const controller = new AbortController();
+    this.activeRequestController = controller;
+    await this.syncWorkspace(controller.signal);
     if (!this.conversationId) {
-      const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId);
+      const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId, controller.signal);
       this.conversationId = conversation.conversation_id;
     }
     const editor = vscode.window.activeTextEditor;
@@ -314,11 +331,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         task_id: randomUUID(), request: text, model_profile: message.model, workspace_id: this.workspaceId,
         conversation_id: this.conversationId, current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(),
         selection, context_refs: selection ? ["@selection"] : undefined,
-      });
+      }, controller.signal);
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });
       await this.showUsage();
       this.post({ type: "busy", value: false });
+      if (this.activeRequestController === controller) this.activeRequestController = undefined;
       return;
     }
     if (message.mode === "edit") {
@@ -329,7 +347,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         selection_end_line: captured?.endLine ?? (editor && selection ? editor.selection.end.line : undefined),
         document_version: captured?.version ?? editor?.document.version, language_id: captured?.language ?? editor?.document.languageId,
         allow_broader_changes: Boolean(selection && /\b(outside the selection|whole file|entire file|other files as needed|broader changes)\b/i.test(text)),
-      });
+      }, controller.signal);
       this.capturedEditContext = undefined;
       this.selectionSuppressed = false;
       this.proposals.set(proposal.task_id, proposal);
@@ -338,6 +356,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: "proposal", proposal });
       await this.showUsage();
       this.post({ type: "busy", value: false });
+      if (this.activeRequestController === controller) this.activeRequestController = undefined;
       return;
     }
     const result = await this.client.chat({
@@ -354,10 +373,11 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       // decides whether it is relevant to this request; treating every active
       // editor as an explicit @file reference injected unrelated files into
       // greetings and general programming questions.
-    });
+    }, controller.signal);
     this.postResult(result);
     await this.showUsage();
     this.post({ type: "busy", value: false });
+    if (this.activeRequestController === controller) this.activeRequestController = undefined;
   }
 
   private async planAction(message: Extract<HostMessage, { type: "planAction" }>): Promise<void> {
@@ -448,6 +468,38 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       const result = await this.client.decideEdit(proposal.task_id, "apply", proposal, affected, unsaved) as EditProposal;
       this.proposals.set(proposal.task_id, result); this.post({ type: "proposal", proposal: result });
       await this.preview.closeProposal(proposal.change_set_id);
+      const testingWorkflow = this.testingWorkflows.get(proposal.task_id);
+      if (testingWorkflow) {
+        const report = await this.client.runAutonomousTests(testingWorkflow);
+        this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
+          const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
+          if (correction.proposal) {
+            this.proposals.set(correction.proposal.task_id, correction.proposal);
+            this.testingWorkflows.set(correction.proposal.task_id, testingWorkflow);
+            this.post({ type: "proposal", proposal: correction.proposal });
+          } else if (correction.message) {
+            this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          }
+        }
+      } else if (this.workspaceId) {
+        try {
+          const testPlan = await this.client.proposeAutonomousTests(this.workspaceId, {
+            changed_paths: affected,
+            model_profile: "auto",
+            conversation_id: this.conversationId,
+          });
+          if (testPlan.proposal) {
+            this.proposals.set(testPlan.proposal.task_id, testPlan.proposal);
+            if (testPlan.workflow_id) this.testingWorkflows.set(testPlan.proposal.task_id, testPlan.workflow_id);
+            this.post({ type: "proposal", proposal: testPlan.proposal });
+          } else if (testPlan.message) {
+            this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          }
+        } catch (error: unknown) {
+          this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test proposal unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     } else if (message.action === "reject" || message.action === "rejectAll" || message.action === "cancel") {
       const action = message.action === "cancel" ? "cancel" : "reject";
       const result = await this.client.decideEdit(proposal.task_id, action, proposal, paths) as EditProposal;

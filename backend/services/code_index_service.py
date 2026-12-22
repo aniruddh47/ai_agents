@@ -319,33 +319,36 @@ class CodeIndexService:
                     "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
                     (match, key, limit),
                 ).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-            if not rows:
-                # FTS OR fallback also ranks paths and defined symbols; all SQL
-                # search terms are quoted to prevent query syntax injection.
-                try:
+        except sqlite3.OperationalError:
+            rows = []
+        if not rows:
+            # FTS OR fallback also ranks paths and defined symbols; all SQL
+            # search terms are quoted to prevent query syntax injection.
+            try:
+                with self._lock, self._connect() as fallback_connection:
                     fallback_match = " OR ".join(f'"{term.replace(chr(34), "")}"' for term in terms)
-                    rows = connection.execute(
+                    rows = fallback_connection.execute(
                         "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
                         (fallback_match, key, min(500, max(limit * 8, limit))),
                     ).fetchall()
-                except sqlite3.OperationalError:
-                    rows = connection.execute(
+            except sqlite3.OperationalError:
+                with self._lock, self._connect() as fallback_connection:
+                    rows = fallback_connection.execute(
                         "SELECT path, content, line_start, 0 AS rank FROM code_index_chunks WHERE workspace_key = ? AND (" + " OR ".join("content LIKE ?" for _ in terms) + ") LIMIT ?",
                         (key, *(f"%{term}%" for term in terms), min(500, max(limit * 8, limit))),
                     ).fetchall()
-            symbol_names: dict[str, list[tuple[str, int]]] = {}
-            if rows:
+        symbol_names: dict[str, list[tuple[str, int]]] = {}
+        if rows:
+            with self._lock, self._connect() as symbol_connection:
                 paths = list(dict.fromkeys(str(row["path"]) for row in rows))[:200]
                 path_clause = ",".join("?" for _ in paths)
                 symbol_clause = " OR ".join("lower(name) LIKE ?" for _ in terms)
-                symbol_rows = connection.execute(
+                symbol_rows = symbol_connection.execute(
                     f"SELECT path, name, line FROM code_index_symbols WHERE workspace_key = ? AND path IN ({path_clause}) AND ({symbol_clause}) LIMIT 200",
                     (key, *paths, *(f"%{term}%" for term in terms)),
                 ).fetchall()
-                for symbol in symbol_rows:
-                    symbol_names.setdefault(str(symbol["path"]), []).append((str(symbol["name"]).casefold(), int(symbol["line"] or 1)))
+            for symbol in symbol_rows:
+                symbol_names.setdefault(str(symbol["path"]), []).append((str(symbol["name"]).casefold(), int(symbol["line"] or 1)))
         term_set = set(terms)
         results: list[SearchResult] = []
         scored: list[tuple[float, SearchResult]] = []

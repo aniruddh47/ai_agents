@@ -41,6 +41,7 @@ from backend.services.workspace_service import WorkspaceService
 from backend.services.lsp_service import LspService
 from backend.services.debugger_service import DebuggerService
 from backend.services.test_explorer_service import TestExplorerService
+from backend.services.autonomous_testing_service import AutonomousTestingService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.memory_service import MemoryService
@@ -213,6 +214,12 @@ def create_app(
     # can use Test Explorer over HTTP and Python debugging over DAP/WebSocket.
     # They remain workspace-scoped and do not alter the existing agent loop.
     app.state.test_explorer = TestExplorerService(workspace_service)
+    app.state.autonomous_testing = AutonomousTestingService(
+        workspace_service,
+        app.state.test_explorer,
+        app.state.edit_service,
+        runtime_gateway,
+    )
     app.state.debugger_service = DebuggerService(workspace_service)
     app.state.code_index = code_index
     app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)

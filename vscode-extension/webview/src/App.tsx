@@ -29,6 +29,64 @@ type LocalUsage = { input: number; output: number; total: number; requests: numb
 const vscode = acquireVsCodeApi();
 const initialLocalUsage: LocalUsage = { input: 0, output: 0, total: 0, requests: 0, latency: 0 };
 
+class WebviewErrorBoundary extends React.Component<{ children: React.ReactNode }, { error?: Error }> {
+  state: { error?: Error } = {};
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    vscode.postMessage({ type: "webviewError", message: error.message });
+  }
+
+  render(): React.ReactNode {
+    if (!this.state.error) return this.props.children;
+    return (
+      <main className="app webview-error">
+        <section role="alert">
+          <h1>Mantis could not render this view</h1>
+          <p>{this.state.error.message || "An unexpected Webview rendering error occurred."}</p>
+          <div className="proposal-actions">
+            <button className="primary-action" onClick={() => this.setState({ error: undefined })}>Retry</button>
+            <button onClick={() => window.location.reload()}>Reload Mantis</button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+}
+
+function normalizeProposal(value: unknown): EditProposal | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const proposal = value as Record<string, unknown>;
+  if (typeof proposal.change_set_id !== "string" || typeof proposal.task_id !== "string" || typeof proposal.workspace_id !== "string") return undefined;
+  const changes = Array.isArray(proposal.changes) ? proposal.changes : [];
+  return {
+    change_set_id: proposal.change_set_id,
+    task_id: proposal.task_id,
+    workspace_id: proposal.workspace_id,
+    conversation_id: typeof proposal.conversation_id === "string" ? proposal.conversation_id : undefined,
+    instruction: typeof proposal.instruction === "string" ? proposal.instruction : "",
+    summary: typeof proposal.summary === "string" ? proposal.summary : "No summary was provided.",
+    status: typeof proposal.status === "string" ? proposal.status : "pending",
+    changes: changes.map((value) => {
+      const change = value && typeof value === "object" ? value as Record<string, unknown> : {};
+      return {
+        path: typeof change.path === "string" ? change.path : "unknown-file",
+        change_type: change.change_type === "modify" ? "modify" : "create",
+        proposed_content: typeof change.proposed_content === "string" ? change.proposed_content : "",
+        additions: Number.isFinite(Number(change.additions)) ? Number(change.additions) : 0,
+        deletions: Number.isFinite(Number(change.deletions)) ? Number(change.deletions) : 0,
+        depends_on: Array.isArray(change.depends_on) ? change.depends_on.filter((item): item is string => typeof item === "string") : [],
+        status: typeof change.status === "string" ? change.status : "pending",
+        validation_status: change.validation_status === "invalid" ? "invalid" : "valid",
+        validation_errors: Array.isArray(change.validation_errors) ? change.validation_errors.filter((item): item is string => typeof item === "string") : [],
+      };
+    }),
+  };
+}
+
 function MantisMark({ size = 24 }: { size?: number }): JSX.Element {
   return <svg className="mantis-mark" width={size} height={size} viewBox="0 0 256 256" aria-hidden="true">
     <g fill="currentColor" fillRule="evenodd">
@@ -153,7 +211,11 @@ export function App(): JSX.Element {
         case "workspace": { setWorkspace(message.selected ? String(message.name ?? message.path ?? "Workspace") : String(message.message ?? "No workspace selected")); const job = message.indexing as { job_status?: string } | undefined; setIndexing(message.selected && job?.job_status && !["completed", "partial", "cancelled", "failed"].includes(job.job_status) ? job.job_status.replaceAll("-", " ") : undefined); break; }
         case "user": setMessages((current) => [...current, { role: "user", content: String(message.content ?? "") }]); break;
         case "assistant": { const responseUsage = message.usage as Message["usage"]; setMessages((current) => [...current, { role: "assistant", content: String(message.content ?? ""), model: String(message.model ?? ""), provider: String(message.provider ?? "configured"), offline: Boolean(message.offline), responseSource: String(message.responseSource ?? "backend"), usage: responseUsage, latencyMs: Number(message.latencyMs ?? 0) }]); if (responseUsage) setLocalUsage((current) => ({ input: current.input + Number(responseUsage.prompt_tokens ?? 0), output: current.output + Number(responseUsage.completion_tokens ?? 0), total: current.total + Number(responseUsage.total_tokens ?? 0), requests: current.requests + 1, latency: Number(message.latencyMs ?? 0) })); break; }
-        case "proposal": { const proposal = message.proposal as EditProposal; setMessages((current) => { const existing = current.findIndex((item) => item.proposal?.task_id === proposal.task_id); const card = { role: "assistant" as const, content: "", proposal }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === proposal.instruction) { userIndex = index; break; } const next = [...current]; let insertAt = userIndex >= 0 ? userIndex + 1 : next.length; if (userIndex >= 0) { for (let index = userIndex + 1; index < next.length && next[index].role !== "user"; index += 1) if (next[index].role === "assistant") { insertAt = index + 1; break; } } next.splice(insertAt, 0, card); return next; }); setBusy(false); break; }
+        case "proposal": {
+          const proposal = normalizeProposal(message.proposal);
+          if (!proposal) { setError("Mantis received an invalid edit proposal. The conversation remains available."); setBusy(false); break; }
+          setMessages((current) => { const existing = current.findIndex((item) => item.proposal?.task_id === proposal.task_id); const card = { role: "assistant" as const, content: "", proposal }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === proposal.instruction) { userIndex = index; break; } const next = [...current]; let insertAt = userIndex >= 0 ? userIndex + 1 : next.length; if (userIndex >= 0) { for (let index = userIndex + 1; index < next.length && next[index].role !== "user"; index += 1) if (next[index].role === "assistant") { insertAt = index + 1; break; } } next.splice(insertAt, 0, card); return next; }); setBusy(false); break;
+        }
         case "plan": { const plan = message.plan as AgentPlan; setMessages((current) => { const existing = current.findIndex((item) => item.plan?.plan_id === plan.plan_id); const card = { role: "assistant" as const, content: "", plan }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === plan.original_request) { userIndex = index; break; } const next = [...current]; next.splice(userIndex >= 0 ? userIndex + 1 : next.length, 0, card); return next; }); setBusy(false); break; }
         case "execution": { const execution = message.execution as ExecutionRecord; setMessages((current) => { const existing = current.findIndex((item) => item.execution?.execution_id === execution.execution_id); const card = { role: "assistant" as const, content: "", execution }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } const planIndex = current.findIndex((item) => item.plan?.plan_id === execution.plan_id); const next = [...current]; next.splice(planIndex >= 0 ? planIndex + 1 : next.length, 0, card); return next; }); break; }
         case "proposalStatus": { setMessages((current) => current.map((item) => item.proposal?.task_id === message.taskId ? { ...item, content: "", proposal: { ...item.proposal, status: "undone" } } : item)); break; }
@@ -176,11 +238,24 @@ export function App(): JSX.Element {
 
   const statusLabel = useMemo(() => { if (backend.offlineTestMode && ["connected", "waiting"].includes(backend.state)) return "Offline"; if (backend.state === "connected") return "Connected"; if (backend.state === "waiting") return "Waiting"; if (backend.state === "authentication-failed") return "Auth failed"; return backend.state.replaceAll("-", " "); }, [backend]);
   const effectiveProvider = backend.offlineTestMode || backend.provider === "mock" ? "MockProvider" : (backend.provider ?? "Claude"); const workspaceLabel = workspace.split(/[\\/]/).pop() || workspace; const selectedModel = models.find((item) => item.name === model || item.alias === model); const modeLabel = mode === "ask" ? "Ask" : mode === "plan" ? "Plan" : mode === "edit" ? "Edit" : "Agent";
-  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected") return; setError(undefined); setInput(""); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
-  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "backend", action: "check" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
+  const send = (): void => {
+    if (busy) {
+      vscode.postMessage({ type: "cancelRequest" });
+      return;
+    }
+    const text = input.trim();
+    if (!text || backend.state !== "connected") return;
+    setError(undefined);
+    setInput("");
+    setModeOpen(false);
+    setModelOpen(false);
+    setBusy(true);
+    vscode.postMessage({ type: "send", text, mode, model });
+  };
+  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "cancelRequest" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
   const refreshUsage = (): void => { setUsageOpen(true); vscode.postMessage({ type: "usage" }); }; const session = usageSnapshot?.session_usage; const month = usageSnapshot?.month_usage; const sessionTokens = backend.offlineTestMode ? localUsage.total : numberOf(session, "total_tokens"); const budgetLimit = Number(usageSnapshot?.limits_usd?.total ?? 0); const budgetUsed = Number(usageSnapshot?.total_cost_usd ?? 0); const budgetPercent = budgetLimit > 0 ? Math.min(100, Math.round((budgetUsed / budgetLimit) * 100)) : 0;
 
-  return <main className="app">
+  return <WebviewErrorBoundary><main className="app">
     <header className="header"><div className="brand"><span className="brand-mark"><MantisMark size={22} /></span><strong>Mantis</strong></div><div className="header-actions"><button className="icon-button" title="New chat" aria-label="New chat" onClick={() => vscode.postMessage({ type: "newChat" })}><Icon name="plus" /></button><button className={`icon-button ${historyOpen ? "active" : ""}`} title="Conversation history" aria-label="Conversation history" onClick={() => { setHistoryOpen((value) => !value); setSettingsOpen(false); vscode.postMessage({ type: "history" }); }}><Icon name="history" /></button><button className={`icon-button ${usageOpen ? "active" : ""}`} title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`icon-button ${settingsOpen ? "active" : ""}`} title="Settings" aria-label="Settings" onClick={() => setSettingsOpen((value) => !value)}><Icon name="settings" /></button></div></header>
     <section className="status-strip" aria-label="Mantis status"><span className={`status-dot ${backend.state === "connected" ? "online" : ""}`} /><span className="status-primary">{statusLabel}</span><span className="status-divider">•</span><span className="workspace-name" title={workspace}>{workspaceLabel}</span>{indexing && <span className="status-indexing">{indexing}…</span>}<span className={`provider-label ${backend.offlineTestMode || backend.provider === "mock" ? "simulated-mode" : "live-mode"}`} role="status" aria-label={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. Responses use MockProvider and are not billable." : `Live provider: ${effectiveProvider}`} title={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. MockProvider responses are simulated and non-billable." : `Configured provider: ${effectiveProvider}`}>{backend.offlineTestMode || backend.provider === "mock" ? "MockProvider · simulated" : effectiveProvider}</span>{backend.state !== "connected" && !busy && <button className="status-action" onClick={() => vscode.postMessage({ type: "retryConnection" })}>Retry</button>}</section>
     {usageOpen && <UsagePanel snapshot={usageSnapshot} optimization={optimizationSnapshot} localUsage={localUsage} sessionTokens={sessionTokens} budgetPercent={budgetPercent} offline={backend.offlineTestMode || backend.provider === "mock"} onClose={() => { setUsageOpen(false); vscode.postMessage({ type: "usageClosed" }); }} />}
@@ -190,8 +265,8 @@ export function App(): JSX.Element {
       {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div>{!message.proposal && !message.plan && !message.execution && message.content && <div className="message-body"><Markdown content={message.content} /></div>}{message.proposal && <ProposalCard proposal={message.proposal} />}{message.plan && <AgentPlanCard plan={message.plan} />}{message.execution && <ExecutionCard execution={message.execution} />}{message.role === "assistant" && message.model && <div className="message-meta">{message.offline ? `Simulated ${tokens(message.usage?.total_tokens)} tokens · $0.00` : `${message.provider || "Provider"} · ${message.model} · ${tokens(message.usage?.total_tokens)} tokens`}{message.latencyMs ? ` · ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}
       {busy && <div className="typing" role="status"><span /><span /><span /> Mantis is thinking{chr(0x2026)}</div>}{error && <div className="error" role="alert">{error}<button className="text-button" onClick={() => setError(undefined)}>Dismiss</button></div>}
     </section>
-    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Planning only · execution arrives in Phase 1.4B" }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
-  </main>;
+    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Planning only · execution arrives in Phase 1.4B" }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={busy ? false : (!input.trim() || backend.state !== "connected")} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
+  </main></WebviewErrorBoundary>;
 }
 
 export function AgentPlanCard({ plan }: { plan: AgentPlan }): JSX.Element {
@@ -261,29 +336,31 @@ function CommandApprovalCard({ command }: { command: CommandRecord }): JSX.Eleme
 export function ProposalCard({ proposal }: { proposal: EditProposal }): JSX.Element {
   const minus = "\u2212";
   const send = (action: string, path?: string): void => vscode.postMessage({ type: "editAction", action, taskId: proposal.task_id, proposalId: proposal.change_set_id, path });
-  const pendingChanges = proposal.changes.filter((item) => item.status === "pending");
-  const appliedChanges = proposal.changes.filter((item) => item.status === "applied");
-  const rejectedChanges = proposal.changes.filter((item) => item.status === "rejected");
-  const undoneChanges = proposal.changes.filter((item) => item.status === "undone");
+  const changes = Array.isArray(proposal.changes) ? proposal.changes : [];
+  const pendingChanges = changes.filter((item) => item.status === "pending");
+  const appliedChanges = changes.filter((item) => item.status === "applied");
+  const rejectedChanges = changes.filter((item) => item.status === "rejected");
+  const undoneChanges = changes.filter((item) => item.status === "undone");
   const total = (items: typeof proposal.changes): { additions: number; deletions: number } => items.reduce((sum, item) => ({ additions: sum.additions + item.additions, deletions: sum.deletions + item.deletions }), { additions: 0, deletions: 0 });
   const pending = pendingChanges.length > 0 && proposal.status !== "conflict";
-  const byPath = new Map(proposal.changes.map((item) => [item.path, item]));
-  const dependencyGuidance = pendingChanges.flatMap((item) => { const required = item.depends_on.filter((path) => byPath.get(path)?.status !== "applied"); if (!required.length) return []; const names = required.length > 1 ? `${required.slice(0, -1).join(", ")} and ${required[required.length - 1]}` : required[0]; return [`Accept ${names} before accepting ${item.path}.`]; });
-  const failedRollback = proposal.status === "conflict" || proposal.summary.toLowerCase().includes("rollback") || proposal.summary.toLowerCase().includes("restore failed");
+  const byPath = new Map(changes.map((item) => [item.path, item]));
+  const dependencyGuidance = pendingChanges.flatMap((item) => { const required = (Array.isArray(item.depends_on) ? item.depends_on : []).filter((path) => byPath.get(path)?.status !== "applied"); if (!required.length) return []; const names = required.length > 1 ? `${required.slice(0, -1).join(", ")} and ${required[required.length - 1]}` : required[0]; return [`Accept ${names} before accepting ${item.path}.`]; });
+  const summaryText = typeof proposal.summary === "string" ? proposal.summary : "No summary was provided.";
+  const failedRollback = proposal.status === "conflict" || summaryText.toLowerCase().includes("rollback") || summaryText.toLowerCase().includes("restore failed");
   const heading = failedRollback || proposal.status === "conflict" ? "Changes need review" : proposal.status === "rejected" ? "Changes rejected" : proposal.status === "undone" ? "Changes reverted" : undoneChanges.length > 0 ? "Some changes reverted" : appliedChanges.length > 0 && (pendingChanges.length > 0 || rejectedChanges.length > 0) ? "Some changes applied" : proposal.status === "applied" ? "Changes applied" : "Proposed changes";
   const appliedTotal = total(appliedChanges);
-  const allTotal = total(proposal.changes);
-  const summary = failedRollback ? proposal.summary : proposal.status === "undone" ? "Original files restored." : proposal.status === "rejected" && appliedChanges.length === 0 ? "No files were modified." : undoneChanges.length > 0 && pendingChanges.length > 0 ? `${undoneChanges.length} file${undoneChanges.length === 1 ? "" : "s"} reverted · ${pendingChanges.length} pending` : appliedChanges.length > 0 && pendingChanges.length > 0 ? `${appliedChanges.length} applied, ${pendingChanges.length} pending · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : appliedChanges.length > 0 && rejectedChanges.length > 0 ? `${appliedChanges.length} applied, ${rejectedChanges.length} rejected · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : appliedChanges.length > 0 ? `${appliedChanges.length} of ${proposal.changes.length} files applied · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : `${proposal.changes.length} file${proposal.changes.length === 1 ? "" : "s"} · +${allTotal.additions} ${minus}${allTotal.deletions}`;
+  const allTotal = total(changes);
+  const summary = failedRollback ? summaryText : proposal.status === "undone" ? "Original files restored." : proposal.status === "rejected" && appliedChanges.length === 0 ? "No files were modified." : undoneChanges.length > 0 && pendingChanges.length > 0 ? `${undoneChanges.length} file${undoneChanges.length === 1 ? "" : "s"} reverted · ${pendingChanges.length} pending` : appliedChanges.length > 0 && pendingChanges.length > 0 ? `${appliedChanges.length} applied, ${pendingChanges.length} pending · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : appliedChanges.length > 0 && rejectedChanges.length > 0 ? `${appliedChanges.length} applied, ${rejectedChanges.length} rejected · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : appliedChanges.length > 0 ? `${appliedChanges.length} of ${changes.length} files applied · +${appliedTotal.additions} ${minus}${appliedTotal.deletions}` : `${changes.length} file${changes.length === 1 ? "" : "s"} · +${allTotal.additions} ${minus}${allTotal.deletions}`;
   const firstPending = pendingChanges[0];
   return <section className="proposal-card" aria-label="Proposed file changes">
     <strong className="proposal-heading">{heading}</strong><small className="proposal-summary">{summary}</small>
-    {proposal.summary && pending && <p className="proposal-description">{proposal.summary}</p>}
-    {proposal.changes.map((change) => <div className="proposal-file" key={change.path}>
+    {summaryText && pending && <p className="proposal-description">{summaryText}</p>}
+    {changes.map((change) => <div className="proposal-file" key={change.path}>
       <div className="proposal-file-row"><span className={`proposal-operation ${change.change_type === "create" ? "create" : "modify"}`} aria-label={change.change_type === "create" ? "Added file" : "Modified file"}>{change.status === "applied" ? <Icon name="check" size={12} /> : change.change_type === "create" ? "A" : "M"}</span><button className="proposal-path" title={`Open diff for ${change.path}`} aria-label={`Open diff for ${change.path}`} onClick={() => send("preview", change.path)}>{change.path}</button><small className="proposal-line-count">+{change.additions} {minus}{change.deletions}</small>{proposal.status !== "conflict" && change.status === "pending" && change.validation_status === "valid" && <span className="proposal-row-actions"><button className="proposal-icon-action" title={`Accept ${change.path}`} aria-label={`Accept ${change.path}`} onClick={() => send("accept", change.path)}><Icon name="check" size={12} /></button><button className="proposal-icon-action reject" title={`Reject ${change.path}`} aria-label={`Reject ${change.path}`} onClick={() => send("reject", change.path)}><Icon name="close" size={12} /></button></span>}</div>
-      {change.depends_on.length > 0 && <small className="proposal-dependencies">Requires {change.depends_on.join(", ")}</small>}
+      {(Array.isArray(change.depends_on) ? change.depends_on : []).length > 0 && <small className="proposal-dependencies">Requires {(Array.isArray(change.depends_on) ? change.depends_on : []).join(", ")}</small>}
       {change.status !== "pending" && <small className={`proposal-state ${change.status}`}>{change.status === "applied" ? "Applied" : change.status === "undone" ? "Reverted" : change.status === "rejected" ? "Rejected" : change.status === "conflict" ? "Conflict - review required" : change.status}</small>}
       {proposal.status === "conflict" && change.status === "pending" && <small className="proposal-state conflict">Blocked until recovery is reviewed</small>}
-      {change.validation_errors.length > 0 && <small className="proposal-error">{change.validation_errors.join("; ")}</small>}
+      {(Array.isArray(change.validation_errors) ? change.validation_errors : []).length > 0 && <small className="proposal-error">{(Array.isArray(change.validation_errors) ? change.validation_errors : []).join("; ")}</small>}
     </div>)}
     {dependencyGuidance.length > 0 && pending && <p className="proposal-guidance" role="status">{dependencyGuidance.join(" ")} Use Accept All to approve the complete proposal.</p>}
     {failedRollback && <p className="proposal-error" role="alert">Some files may need manual recovery. Review the error details before continuing.</p>}
