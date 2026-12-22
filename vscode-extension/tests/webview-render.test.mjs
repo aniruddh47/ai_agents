@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, ProposalCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -66,4 +66,52 @@ test("isolated Webview shows simulation status and responsive sidebar layout rul
   assert.match(css, /@media \(min-width: 361px\) and \(max-width: 700px\)/);
   assert.match(css, /height: 100dvh/);
   assert.match(css, /\.composer-wrap \{ flex: 0 0 auto; \}/);
+});
+
+test("Markdown rendering escapes markup and allows only explicit safe links", () => {
+  const html = renderToStaticMarkup(React.createElement(Markdown, {
+    content: "# Safe heading\n\n<script>alert('x')</script>\n\n- **Important** `code`\n\n| Name | Status |\n| --- | --- |\n| Mantis | Ready |\n\n[Docs](https://example.com) [Unsafe](javascript:alert(1))",
+  }));
+  assert.match(html, /Safe heading/);
+  assert.match(html, /&lt;script&gt;alert/);
+  assert.match(html, /<strong>Important<\/strong>/);
+  assert.match(html, /<code>code<\/code>/);
+  assert.match(html, /<table>/);
+  assert.match(html, /Mantis/);
+  assert.match(html, /href="https:\/\/example\.com"/);
+  assert.doesNotMatch(html, /href="javascript:/);
+});
+
+test("Agent plan modification uses an inline accessible editor instead of a browser prompt", () => {
+  const plan = {
+    plan_id: "plan-ui", task_id: "task-ui", original_request: "Build a page", objective: "Build a page",
+    scope: "workspace", constraints: [], assumptions: [], existing_files: [], proposed_files: ["index.html"],
+    steps: [{ step_id: "step-1", order: 1, title: "Create page", description: "Create the page", expected_result: "A page exists", file_paths: ["index.html"], proposed_operation: "create", dependencies: [], risk: "low", status: "pending" }],
+    status: "AWAITING_APPROVAL", revision: 1, analysis_summary: "Offline plan", clarification_options: [], content_hash: "hash",
+  };
+  const html = renderToStaticMarkup(React.createElement(AgentPlanCard, { plan }));
+  assert.match(html, /Modify/);
+  assert.match(html, /Planning only/);
+  assert.doesNotMatch(html, /window\.prompt/);
+});
+
+test("Agent execution card renders persisted step state and controlled actions", () => {
+  const execution = {
+    execution_id: "execution-ui-123456", plan_id: "plan-ui", status: "WAITING_FOR_APPROVAL", current_step_id: "step-2", retry_count: 0, logs: [],
+    commands: [{ command_id: "command-ui", execution_id: "execution-ui-123456", step_id: "step-2", tool_id: "project_tests", command: ["npm", "test"], cwd: "D:/fixture", expected_effects: "May create test caches inside the workspace.", risk: "PROJECT_MUTATION", can_modify_files: true, timeout_seconds: 120, payload_hash: "a".repeat(64), approval_state: "PENDING", execution_state: "NOT_STARTED", stdout: "", stderr: "", output_truncated: false }],
+    steps: [
+      { step_id: "step-1", title: "Inspect", status: "COMPLETED", output_summary: "Reviewed authorized context.", affected_files: [] },
+      { step_id: "step-2", title: "Prepare code", status: "WAITING_FOR_APPROVAL", output_summary: "", proposal_id: "proposal-1", affected_files: ["src/app.py"] },
+    ],
+  };
+  const html = renderToStaticMarkup(React.createElement(ExecutionCard, { execution }));
+  assert.match(html, /Agent execution/);
+  assert.match(html, /WAITING FOR APPROVAL/);
+  assert.match(html, /1 of 2 steps completed/);
+  assert.match(html, /Current step:/);
+  assert.match(html, /Pause/);
+  assert.match(html, /Cancel/);
+  assert.match(html, /Tool approval/);
+  assert.match(html, /npm test/);
+  assert.match(html, /Approve/);
 });

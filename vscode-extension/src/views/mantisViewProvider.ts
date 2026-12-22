@@ -3,12 +3,15 @@ import { randomUUID } from "node:crypto";
 import { AuthenticationError, MantisClient, type EditProposal } from "../client/mantisClient";
 import { BackendManager } from "../backend/backendManager";
 import { EditPreviewManager } from "../edit/editPreviewManager";
-import type { ChatResult, Conversation } from "../types";
+import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecord } from "../types";
 
 type HostMessage =
   | { type: "ready" }
-  | { type: "send"; text: string; mode: "ask" | "plan" | "edit"; model: string }
+  | { type: "send"; text: string; mode: "ask" | "plan" | "edit" | "agent"; model: string }
   | { type: "editAction"; action: "preview" | "accept" | "reject" | "acceptAll" | "rejectAll" | "cancel" | "undo"; taskId: string; proposalId: string; path?: string }
+  | { type: "planAction"; action: "approve" | "reject" | "cancel" | "modify"; planId: string; instruction?: string }
+  | { type: "executionAction"; action: "start" | "pause" | "resume" | "cancel" | "retry"; executionId?: string; planId?: string; stepId?: string }
+  | { type: "commandAction"; action: "approve" | "reject" | "cancel" | "retry"; commandId: string; payloadHash: string; confirmHighRisk?: boolean }
   | { type: "newChat" }
   | { type: "history" }
   | { type: "usage" }
@@ -26,8 +29,11 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
   if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
-  if (message.type === "send") return typeof message.text === "string" && ["ask", "plan", "edit"].includes(String(message.mode)) && typeof message.model === "string";
+  if (message.type === "send") return typeof message.text === "string" && ["ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
   if (message.type === "editAction") return ["preview", "accept", "reject", "acceptAll", "rejectAll", "cancel", "undo"].includes(String(message.action)) && typeof message.taskId === "string" && typeof message.proposalId === "string";
+  if (message.type === "planAction") return ["approve", "reject", "cancel", "modify"].includes(String(message.action)) && typeof message.planId === "string" && (message.instruction === undefined || typeof message.instruction === "string");
+  if (message.type === "executionAction") return ["start", "pause", "resume", "cancel", "retry"].includes(String(message.action)) && (message.executionId === undefined || typeof message.executionId === "string") && (message.planId === undefined || typeof message.planId === "string") && (message.stepId === undefined || typeof message.stepId === "string");
+  if (message.type === "commandAction") return ["approve", "reject", "cancel", "retry"].includes(String(message.action)) && typeof message.commandId === "string" && typeof message.payloadHash === "string" && (message.confirmHighRisk === undefined || typeof message.confirmHighRisk === "boolean");
   if (message.type === "startEdit") return typeof message.text === "string" && typeof message.path === "string" && typeof message.content === "string" && typeof message.version === "number" && typeof message.language === "string";
   if (message.type === "backend") return message.action === "start" || message.action === "restart" || message.action === "stop" || message.action === "check";
   return false;
@@ -46,6 +52,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private indexingTimer: ReturnType<typeof setInterval> | undefined;
   private readonly preview: EditPreviewManager;
   private readonly proposals = new Map<string, EditProposal>();
+  private readonly plans = new Map<string, AgentPlan>();
+  private readonly executions = new Map<string, ExecutionRecord>();
+  private readonly executionTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly capturedVersions = new Map<string, { path: string; version: number; content: string; workspacePath: string; workspaceId: string }>();
   private capturedEditContext: { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string } | undefined;
   private selectionSuppressed = false;
@@ -176,13 +185,22 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.post({ type: "backend", status: this.backend.currentStatus });
         this.postWorkspaceSnapshot();
         for (const proposal of this.proposals.values()) this.post({ type: "proposal", proposal });
+        for (const plan of this.plans.values()) this.post({ type: "plan", plan });
+        for (const execution of this.executions.values()) this.post({ type: "execution", execution });
         if (this.composerContext) this.post({ type: "composerContext", value: this.composerContext });
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
         await this.restoreProposalCards();
+        await this.restorePlans();
       } else if (message.type === "send") {
         await this.send(message);
       } else if (message.type === "editAction") {
         await this.editAction(message);
+      } else if (message.type === "planAction") {
+        await this.planAction(message);
+      } else if (message.type === "executionAction") {
+        await this.executionAction(message);
+      } else if (message.type === "commandAction") {
+        await this.commandAction(message);
       } else if (message.type === "startEdit") {
         this.capturedEditContext = { path: message.path, selection: message.selection, startLine: message.startLine, endLine: message.endLine, version: message.version, language: message.language, content: message.content };
         this.post({ type: "composerContext", value: message.text, mode: "edit", attachment: { path: message.path, selection: message.selection, startLine: message.startLine, endLine: message.endLine, version: message.version, language: message.language } });
@@ -226,6 +244,14 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
           } catch { /* Preserve the original actionable decision error. */ }
         }
       }
+      if (message.type === "planAction") {
+        const plan = this.plans.get(message.planId);
+        if (plan) this.post({ type: "plan", plan });
+      }
+      if (message.type === "executionAction" && message.executionId) {
+        const execution = this.executions.get(message.executionId);
+        if (execution) this.post({ type: "execution", execution });
+      }
       if (message.type === "send") await this.showUsage();
     }
   }
@@ -263,7 +289,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   public async rejectAllChanges(): Promise<void> { const proposal = [...this.proposals.values()].reverse().find((item) => item.status === "pending"); if (proposal) await this.editAction({ type: "editAction", action: "rejectAll", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else this.reviewPendingChanges(); }
   public async undoLastEdit(): Promise<void> { await this.restoreProposalCards(); const proposal = [...this.proposals.values()].reverse().find((item) => item.changes.some((change) => change.status === "applied")); if (proposal) await this.editAction({ type: "editAction", action: "undo", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else vscode.window.showInformationMessage("There is no Mantis edit to undo."); }
 
-  public dispose(): void { this.preview.dispose(); if (this.indexingTimer) clearInterval(this.indexingTimer); }
+  public dispose(): void { this.preview.dispose(); if (this.indexingTimer) clearInterval(this.indexingTimer); for (const timer of this.executionTimers.values()) clearInterval(timer); this.executionTimers.clear(); }
 
   private async send(message: Extract<HostMessage, { type: "send" }>): Promise<void> {
     const text = message.text.trim();
@@ -282,6 +308,19 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.composerContext = undefined;
     this.post({ type: "user", content: text });
     this.post({ type: "busy", value: true });
+    if (message.mode === "agent") {
+      if (this.workspaceId && !vscode.workspace.isTrusted) throw new Error("Trust the workspace before creating an Agent plan.");
+      const plan = await this.client.createPlan({
+        task_id: randomUUID(), request: text, model_profile: message.model, workspace_id: this.workspaceId,
+        conversation_id: this.conversationId, current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(),
+        selection, context_refs: selection ? ["@selection"] : undefined,
+      });
+      this.plans.set(plan.plan_id, plan);
+      this.post({ type: "plan", plan });
+      await this.showUsage();
+      this.post({ type: "busy", value: false });
+      return;
+    }
     if (message.mode === "edit") {
       const proposal = await this.client.proposeEdit({
         task_id: randomUUID(), task: text, model_profile: message.model, workspace_id: this.workspaceId!, conversation_id: this.conversationId,
@@ -319,6 +358,68 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.postResult(result);
     await this.showUsage();
     this.post({ type: "busy", value: false });
+  }
+
+  private async planAction(message: Extract<HostMessage, { type: "planAction" }>): Promise<void> {
+    const plan = this.plans.get(message.planId);
+    if (!plan) throw new Error("This Agent plan is no longer available in this conversation.");
+    const updated = message.action === "modify"
+      ? await this.client.modifyPlan(plan, { operation: "modify", instruction: message.instruction?.trim() ?? "" })
+      : await this.client.decidePlan(plan, message.action);
+    this.plans.set(updated.plan_id, updated);
+    this.post({ type: "plan", plan: updated });
+    await this.showUsage();
+  }
+
+  private async executionAction(message: Extract<HostMessage, { type: "executionAction" }>): Promise<void> {
+    if (message.action === "start") {
+      const plan = message.planId ? this.plans.get(message.planId) : undefined;
+      if (!plan) throw new Error("The approved Agent plan is no longer available.");
+      const execution = await this.client.executePlan(plan);
+      this.executions.set(execution.execution_id, execution);
+      this.post({ type: "execution", execution });
+      this.watchExecution(execution.execution_id);
+      return;
+    }
+    if (!message.executionId || !this.workspaceId) throw new Error("The execution is no longer available in this workspace.");
+    const execution = message.action === "retry"
+      ? await this.client.retryExecution(message.executionId, this.workspaceId, this.conversationId, message.stepId)
+      : await this.client.controlExecution(message.executionId, message.action, this.workspaceId, this.conversationId);
+    this.executions.set(execution.execution_id, execution);
+    this.post({ type: "execution", execution });
+    if (["READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+  }
+
+  private async commandAction(message: Extract<HostMessage, { type: "commandAction" }>): Promise<void> {
+    if (!this.workspaceId) throw new Error("Register a trusted workspace before approving a command.");
+    const command = [...this.executions.values()].flatMap((execution) => execution.commands ?? []).find((item) => item.command_id === message.commandId);
+    if (!command) throw new Error("This command request is no longer available.");
+    const updated = await this.client.commandDecision(message.commandId, message.action, { workspace_id: this.workspaceId, conversation_id: this.conversationId, payload_hash: message.payloadHash, confirm_high_risk: message.confirmHighRisk ?? false });
+    const execution = this.executions.get(updated.execution_id);
+    if (execution) {
+      this.executions.set(execution.execution_id, { ...execution, commands: (execution.commands ?? []).map((item) => item.command_id === updated.command_id ? updated : item) });
+      this.post({ type: "execution", execution: this.executions.get(execution.execution_id) });
+      if (["RUNNING", "READY", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+    }
+  }
+
+  private watchExecution(executionId: string): void {
+    if (this.executionTimers.has(executionId) || !this.workspaceId) return;
+    const timer = setInterval(() => {
+      if (!this.workspaceId) return;
+      void this.client.getExecution(executionId, this.workspaceId, this.conversationId).then((execution) => {
+        this.executions.set(execution.execution_id, execution);
+        this.post({ type: "execution", execution });
+        if (!["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) {
+          const active = this.executionTimers.get(executionId);
+          if (active) clearInterval(active);
+          this.executionTimers.delete(executionId);
+        }
+        const proposalId = execution.steps.find((step) => step.proposal_id)?.proposal_id;
+        if (proposalId) void this.restoreProposalCards();
+      }).catch((error: unknown) => this.output.appendLine(`[Mantis ${new Date().toISOString()}] execution status unavailable: ${error instanceof Error ? error.message : String(error)}`));
+    }, 1_000);
+    this.executionTimers.set(executionId, timer);
   }
 
   private async editAction(message: Extract<HostMessage, { type: "editAction" }>): Promise<void> {
@@ -399,6 +500,25 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       }
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] proposal restore unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async restorePlans(): Promise<void> {
+    if (!this.workspaceId) return;
+    try {
+      const plans = await this.client.listPlans(this.workspaceId, this.conversationId);
+      for (const plan of plans) {
+        this.plans.set(plan.plan_id, plan);
+        this.post({ type: "plan", plan });
+      }
+      const executions = await this.client.listExecutions(this.workspaceId, this.conversationId);
+      for (const execution of executions) {
+        this.executions.set(execution.execution_id, execution);
+        this.post({ type: "execution", execution });
+        if (["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+      }
+    } catch (error: unknown) {
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] plan restore unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

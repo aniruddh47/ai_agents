@@ -105,6 +105,125 @@ export interface OptimizationSnapshot {
   runtime_started_at?: string;
 }
 
+export interface PlanningStep {
+  step_id: string;
+  order: number;
+  title: string;
+  description: string;
+  expected_result: string;
+  file_paths: string[];
+  proposed_operation: string;
+  dependencies: string[];
+  verification_method: string;
+  approval_required: boolean;
+  risk: "low" | "medium" | "high";
+  status: string;
+}
+
+export interface AgentPlan {
+  plan_id: string;
+  task_id: string;
+  workspace_id?: string | null;
+  conversation_id?: string | null;
+  original_request: string;
+  objective: string;
+  scope: string;
+  constraints: string[];
+  assumptions: string[];
+  relevant_project_evidence: Array<Record<string, unknown>>;
+  existing_files: string[];
+  proposed_files: string[];
+  steps: PlanningStep[];
+  status: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+  approval: Record<string, unknown>;
+  analysis_summary: string;
+  clarification_question?: string | null;
+  clarification_options: string[];
+  language: string;
+  usage: Record<string, number>;
+  context_files_used: string[];
+  content_hash: string;
+  revisions: Array<Record<string, unknown>>;
+}
+
+export type ExecutionStatus = "PENDING" | "READY" | "RUNNING" | "WAITING_FOR_APPROVAL" | "COMPLETED" | "FAILED" | "BLOCKED" | "PAUSED" | "CANCELLED";
+
+export interface ExecutionStep {
+  step_id: string;
+  plan_id: string;
+  title: string;
+  description: string;
+  dependencies: string[];
+  status: ExecutionStatus;
+  input_context: string;
+  output_summary: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  error?: string | null;
+  retry_count: number;
+  affected_files: string[];
+  proposal_id?: string | null;
+  command_id?: string | null;
+  approval_required: boolean;
+}
+
+export type CommandRecord = {
+  command_id: string;
+  execution_id: string;
+  step_id: string;
+  workspace_id: string;
+  conversation_id?: string | null;
+  tool_id: string;
+  command: string[];
+  cwd: string;
+  runtime: string;
+  environment_policy: string;
+  expected_effects: string;
+  risk: "READ_ONLY" | "PROJECT_MUTATION" | "HIGH_RISK" | "BLOCKED";
+  can_modify_files: boolean;
+  timeout_seconds: number;
+  payload_hash: string;
+  approval_state: "PENDING" | "APPROVED" | "REJECTED" | "CANCELLED";
+  execution_state: "NOT_STARTED" | "RUNNING" | "COMPLETED" | "FAILED" | "TIMED_OUT" | "CANCELLED" | "INTERRUPTED";
+  created_at: string;
+  approved_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  exit_code?: number | null;
+  stdout: string;
+  stderr: string;
+  output_truncated: boolean;
+  error?: string | null;
+  pid?: number | null;
+};
+
+export interface ExecutionRecord {
+  execution_id: string;
+  plan_id: string;
+  task_id: string;
+  workspace_id?: string | null;
+  conversation_id?: string | null;
+  plan_revision: number;
+  plan_content_hash: string;
+  original_request: string;
+  status: ExecutionStatus;
+  current_step_id?: string | null;
+  steps: ExecutionStep[];
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  error?: string | null;
+  retry_count: number;
+  cancellation_requested: boolean;
+  pause_requested: boolean;
+  logs: string[];
+  commands: CommandRecord[];
+}
+
 export interface WorkspaceResponse {
   workspace_id: string;
   name: string;

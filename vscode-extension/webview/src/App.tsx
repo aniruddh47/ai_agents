@@ -15,7 +15,12 @@ type UsageSnapshot = {
 };
 type OptimizationSnapshot = { metrics: Record<string, number>; scope: string; source: string; persistence: string; historical: boolean; billable: boolean; runtime_started_at?: string };
 type EditProposal = { change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string; instruction: string; summary: string; status: string; changes: Array<{ path: string; change_type: "create" | "modify"; proposed_content: string; additions: number; deletions: number; depends_on: string[]; status: string; validation_status: "valid" | "invalid"; validation_errors: string[] }> };
-type Message = { role: "user" | "assistant"; content: string; proposal?: EditProposal; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number };
+type PlanningStep = { step_id: string; order: number; title: string; description: string; expected_result: string; file_paths: string[]; proposed_operation: string; dependencies: string[]; risk: string; status: string };
+type AgentPlan = { plan_id: string; task_id: string; conversation_id?: string | null; original_request: string; objective: string; scope: string; constraints: string[]; assumptions: string[]; existing_files: string[]; proposed_files: string[]; steps: PlanningStep[]; status: string; revision: number; analysis_summary: string; clarification_question?: string | null; clarification_options: string[]; content_hash: string };
+type ExecutionStep = { step_id: string; title: string; status: string; output_summary: string; error?: string | null; proposal_id?: string | null; affected_files: string[] };
+type CommandRecord = { command_id: string; execution_id: string; step_id: string; tool_id: string; command: string[]; cwd: string; expected_effects: string; risk: "READ_ONLY" | "PROJECT_MUTATION" | "HIGH_RISK" | "BLOCKED"; can_modify_files: boolean; timeout_seconds: number; payload_hash: string; approval_state: string; execution_state: string; stdout: string; stderr: string; output_truncated: boolean; exit_code?: number | null; error?: string | null };
+type ExecutionRecord = { execution_id: string; plan_id: string; status: string; current_step_id?: string | null; steps: ExecutionStep[]; commands?: CommandRecord[]; error?: string | null; logs: string[]; retry_count: number };
+type Message = { role: "user" | "assistant"; content: string; proposal?: EditProposal; plan?: AgentPlan; execution?: ExecutionRecord; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number };
 type Attachment = { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string };
 type Mode = "ask" | "plan" | "edit" | "agent";
 type ModelOption = { name: string; display_name?: string; alias?: string; provider?: string; model_id?: string; purpose?: string; approved?: boolean };
@@ -23,8 +28,6 @@ type LocalUsage = { input: number; output: number; total: number; requests: numb
 
 const vscode = acquireVsCodeApi();
 const initialLocalUsage: LocalUsage = { input: 0, output: 0, total: 0, requests: 0, latency: 0 };
-
-function escapeHtml(value: string): string { return value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character); }
 
 function MantisMark({ size = 24 }: { size?: number }): JSX.Element {
   return <svg className="mantis-mark" width={size} height={size} viewBox="0 0 256 256" aria-hidden="true">
@@ -52,12 +55,73 @@ function Icon({ name, size = 16 }: { name: "plus" | "history" | "usage" | "setti
   return <svg className="ui-icon" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.4" aria-hidden="true">{paths[name]}</svg>;
 }
 
-function Markdown({ content }: { content: string }): JSX.Element {
+function inlineMarkdown(value: string, keyPrefix: string): JSX.Element[] {
+  const tokenPattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\((?:https?:\/\/|mailto:)[^)]+\))/g;
+  const result: JSX.Element[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenPattern.exec(value)) !== null) {
+    if (match.index > cursor) result.push(<React.Fragment key={`${keyPrefix}-text-${cursor}`}>{value.slice(cursor, match.index)}</React.Fragment>);
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) result.push(<code key={`${keyPrefix}-code-${match.index}`}>{token.slice(1, -1)}</code>);
+    else if (token.startsWith("**")) result.push(<strong key={`${keyPrefix}-strong-${match.index}`}>{token.slice(2, -2)}</strong>);
+    else if (token.startsWith("*") && token.endsWith("*")) result.push(<em key={`${keyPrefix}-em-${match.index}`}>{token.slice(1, -1)}</em>);
+    else {
+      const link = token.match(/^\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^)]+)\)$/);
+      if (link) result.push(<a key={`${keyPrefix}-link-${match.index}`} href={link[2]} target="_blank" rel="noreferrer">{link[1]}</a>);
+      else result.push(<React.Fragment key={`${keyPrefix}-raw-${match.index}`}>{token}</React.Fragment>);
+    }
+    cursor = match.index + token.length;
+  }
+  if (cursor < value.length) result.push(<React.Fragment key={`${keyPrefix}-tail`}>{value.slice(cursor)}</React.Fragment>);
+  return result;
+}
+
+function markdownTableCells(value: string): string[] {
+  return value.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+export function Markdown({ content }: { content: string }): JSX.Element {
   const chunks = content.split(/```([\w-]*)\n?([\s\S]*?)```/g);
   const elements: JSX.Element[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
-    if (index % 3 === 0) { if (chunks[index]) elements.push(<span key={index} dangerouslySetInnerHTML={{ __html: escapeHtml(chunks[index]).replace(/^### (.+)$/gm, '<strong class="markdown-heading">$1</strong>').replace(/^[-*] (.+)$/gm, '<span class="markdown-list-item">&bull; $1</span>').replace(/^(\d+)\. (.+)$/gm, '<span class="markdown-list-item">$1. $2</span>').replace(/^&gt; (.+)$/gm, '<blockquote class="markdown-quote">$1</blockquote>').replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br />") }} />); }
-    else if (index % 3 === 2) elements.push(<CodeBlock key={index} code={chunks[index]} language={chunks[index - 1]} />);
+    if (index % 3 !== 0) {
+      if (index % 3 === 2) elements.push(<CodeBlock key={`code-${index}`} code={chunks[index]} language={chunks[index - 1]} />);
+      continue;
+    }
+    const lines = chunks[index].split("\n");
+    let line = 0;
+    while (line < lines.length) {
+      const current = lines[line];
+      if (!current.trim()) { line += 1; continue; }
+      const heading = current.match(/^(#{1,3})\s+(.+)$/);
+      if (heading) { elements.push(<h3 className="markdown-heading" key={`heading-${index}-${line}`}>{inlineMarkdown(heading[2], `heading-${index}-${line}`)}</h3>); line += 1; continue; }
+      if (/^\s*>/.test(current)) {
+        const quote: string[] = [];
+        while (line < lines.length && /^\s*>/.test(lines[line])) { quote.push(lines[line].replace(/^\s*>\s?/, "")); line += 1; }
+        elements.push(<blockquote className="markdown-quote" key={`quote-${index}-${line}`}>{inlineMarkdown(quote.join(" "), `quote-${index}-${line}`)}</blockquote>); continue;
+      }
+      if (/^\s*[-*+]\s+/.test(current)) {
+        const items: string[] = [];
+        while (line < lines.length && /^\s*[-*+]\s+/.test(lines[line])) { items.push(lines[line].replace(/^\s*[-*+]\s+/, "")); line += 1; }
+        elements.push(<ul key={`list-${index}-${line}`}>{items.map((item, itemIndex) => <li key={`${index}-${line}-${itemIndex}`}>{inlineMarkdown(item, `list-${index}-${line}-${itemIndex}`)}</li>)}</ul>); continue;
+      }
+      if (/^\s*\d+\.\s+/.test(current)) {
+        const items: string[] = [];
+        while (line < lines.length && /^\s*\d+\.\s+/.test(lines[line])) { items.push(lines[line].replace(/^\s*\d+\.\s+/, "")); line += 1; }
+        elements.push(<ol key={`ordered-${index}-${line}`}>{items.map((item, itemIndex) => <li key={`${index}-${line}-${itemIndex}`}>{inlineMarkdown(item, `ordered-${index}-${line}-${itemIndex}`)}</li>)}</ol>); continue;
+      }
+      if (current.includes("|") && line + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[line + 1])) {
+        const headers = markdownTableCells(current);
+        line += 2;
+        const rows: string[][] = [];
+        while (line < lines.length && lines[line].includes("|") && lines[line].trim()) { rows.push(markdownTableCells(lines[line])); line += 1; }
+        elements.push(<div className="markdown-table-wrap" key={`table-${index}-${line}`}><table><thead><tr>{headers.map((cell, cellIndex) => <th key={`head-${index}-${cellIndex}`}>{inlineMarkdown(cell, `head-${index}-${cellIndex}`)}</th>)}</tr></thead><tbody>{rows.map((row, rowIndex) => <tr key={`row-${index}-${rowIndex}`}>{headers.map((_, cellIndex) => <td key={`cell-${index}-${rowIndex}-${cellIndex}`}>{inlineMarkdown(row[cellIndex] ?? "", `cell-${index}-${rowIndex}-${cellIndex}`)}</td>)}</tr>)}</tbody></table></div>); continue;
+      }
+      const paragraph: string[] = [current]; line += 1;
+      while (line < lines.length && lines[line].trim() && !/^(#{1,3})\s|^\s*>|^\s*[-*+]\s+|^\s*\d+\.\s+/.test(lines[line])) { paragraph.push(lines[line]); line += 1; }
+      elements.push(<p key={`paragraph-${index}-${line}`}>{inlineMarkdown(paragraph.join(" "), `paragraph-${index}-${line}`)}</p>);
+    }
   }
   return <>{elements}</>;
 }
@@ -90,6 +154,8 @@ export function App(): JSX.Element {
         case "user": setMessages((current) => [...current, { role: "user", content: String(message.content ?? "") }]); break;
         case "assistant": { const responseUsage = message.usage as Message["usage"]; setMessages((current) => [...current, { role: "assistant", content: String(message.content ?? ""), model: String(message.model ?? ""), provider: String(message.provider ?? "configured"), offline: Boolean(message.offline), responseSource: String(message.responseSource ?? "backend"), usage: responseUsage, latencyMs: Number(message.latencyMs ?? 0) }]); if (responseUsage) setLocalUsage((current) => ({ input: current.input + Number(responseUsage.prompt_tokens ?? 0), output: current.output + Number(responseUsage.completion_tokens ?? 0), total: current.total + Number(responseUsage.total_tokens ?? 0), requests: current.requests + 1, latency: Number(message.latencyMs ?? 0) })); break; }
         case "proposal": { const proposal = message.proposal as EditProposal; setMessages((current) => { const existing = current.findIndex((item) => item.proposal?.task_id === proposal.task_id); const card = { role: "assistant" as const, content: "", proposal }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === proposal.instruction) { userIndex = index; break; } const next = [...current]; let insertAt = userIndex >= 0 ? userIndex + 1 : next.length; if (userIndex >= 0) { for (let index = userIndex + 1; index < next.length && next[index].role !== "user"; index += 1) if (next[index].role === "assistant") { insertAt = index + 1; break; } } next.splice(insertAt, 0, card); return next; }); setBusy(false); break; }
+        case "plan": { const plan = message.plan as AgentPlan; setMessages((current) => { const existing = current.findIndex((item) => item.plan?.plan_id === plan.plan_id); const card = { role: "assistant" as const, content: "", plan }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === plan.original_request) { userIndex = index; break; } const next = [...current]; next.splice(userIndex >= 0 ? userIndex + 1 : next.length, 0, card); return next; }); setBusy(false); break; }
+        case "execution": { const execution = message.execution as ExecutionRecord; setMessages((current) => { const existing = current.findIndex((item) => item.execution?.execution_id === execution.execution_id); const card = { role: "assistant" as const, content: "", execution }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } const planIndex = current.findIndex((item) => item.plan?.plan_id === execution.plan_id); const next = [...current]; next.splice(planIndex >= 0 ? planIndex + 1 : next.length, 0, card); return next; }); break; }
         case "proposalStatus": { setMessages((current) => current.map((item) => item.proposal?.task_id === message.taskId ? { ...item, content: "", proposal: { ...item.proposal, status: "undone" } } : item)); break; }
         case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); break;
         case "optimization": setOptimizationSnapshot(message.snapshot as OptimizationSnapshot); break;
@@ -110,7 +176,7 @@ export function App(): JSX.Element {
 
   const statusLabel = useMemo(() => { if (backend.offlineTestMode && ["connected", "waiting"].includes(backend.state)) return "Offline"; if (backend.state === "connected") return "Connected"; if (backend.state === "waiting") return "Waiting"; if (backend.state === "authentication-failed") return "Auth failed"; return backend.state.replaceAll("-", " "); }, [backend]);
   const effectiveProvider = backend.offlineTestMode || backend.provider === "mock" ? "MockProvider" : (backend.provider ?? "Claude"); const workspaceLabel = workspace.split(/[\\/]/).pop() || workspace; const selectedModel = models.find((item) => item.name === model || item.alias === model); const modeLabel = mode === "ask" ? "Ask" : mode === "plan" ? "Plan" : mode === "edit" ? "Edit" : "Agent";
-  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected" || mode === "agent") return; setError(undefined); setInput(""); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
+  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected") return; setError(undefined); setInput(""); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
   const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "backend", action: "check" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
   const refreshUsage = (): void => { setUsageOpen(true); vscode.postMessage({ type: "usage" }); }; const session = usageSnapshot?.session_usage; const month = usageSnapshot?.month_usage; const sessionTokens = backend.offlineTestMode ? localUsage.total : numberOf(session, "total_tokens"); const budgetLimit = Number(usageSnapshot?.limits_usd?.total ?? 0); const budgetUsed = Number(usageSnapshot?.total_cost_usd ?? 0); const budgetPercent = budgetLimit > 0 ? Math.min(100, Math.round((budgetUsed / budgetLimit) * 100)) : 0;
 
@@ -121,11 +187,75 @@ export function App(): JSX.Element {
     {settingsOpen && <section className="popover settings-panel" role="dialog" aria-label="Mantis settings"><div className="panel-heading"><strong>Settings</strong><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><Icon name="close" /></button></div><div className="settings-row"><span>Provider</span><strong>{effectiveProvider}</strong></div><div className="settings-row"><span>Backend</span><strong>{statusLabel}</strong></div><div className="settings-row"><span>Mode</span><strong>{backend.offlineTestMode ? "Offline testing" : "Configured"}</strong></div><div className="panel-actions"><button onClick={() => vscode.postMessage({ type: "openSettings" })}>Open VS Code settings</button><button onClick={() => vscode.postMessage({ type: "showDiagnostics" })}>Show diagnostics</button></div></section>}
     <section ref={chatRef} className="chat" aria-live="polite" onScroll={(event) => { const element = event.currentTarget; followLatest.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64; }}>
       {messages.length === 0 && <div className="welcome"><div className="welcome-mark"><MantisMark size={42} /></div><h1>What shall we build?</h1><p>Ask questions, explore your code or plan a change.</p><div className="suggestions"><button onClick={() => setInput("Explain this project simply.")}>Explain this project</button><button onClick={() => setInput("Review the current file.")}>Review current file</button><button onClick={() => setInput("Find potential bugs.")}>Find potential bugs</button><button onClick={() => setInput("Plan a new feature.")}>Plan a feature</button></div>{!workspace.startsWith("No workspace") && backend.state === "connected" ? <span className="welcome-hint">{workspaceLabel} is ready</span> : <button className="open-workspace" onClick={() => vscode.postMessage({ type: "selectWorkspace" })}>Open a workspace</button>}</div>}
-      {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div>{!message.proposal && message.content && <div className="message-body"><Markdown content={message.content} /></div>}{message.proposal && <ProposalCard proposal={message.proposal} />}{message.role === "assistant" && message.model && <div className="message-meta">{message.offline ? `Simulated ${tokens(message.usage?.total_tokens)} tokens · $0.00` : `${message.provider || "Provider"} · ${message.model} · ${tokens(message.usage?.total_tokens)} tokens`}{message.latencyMs ? ` · ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}
+      {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div>{!message.proposal && !message.plan && !message.execution && message.content && <div className="message-body"><Markdown content={message.content} /></div>}{message.proposal && <ProposalCard proposal={message.proposal} />}{message.plan && <AgentPlanCard plan={message.plan} />}{message.execution && <ExecutionCard execution={message.execution} />}{message.role === "assistant" && message.model && <div className="message-meta">{message.offline ? `Simulated ${tokens(message.usage?.total_tokens)} tokens · $0.00` : `${message.provider || "Provider"} · ${message.model} · ${tokens(message.usage?.total_tokens)} tokens`}{message.latencyMs ? ` · ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}
       {busy && <div className="typing" role="status"><span /><span /><span /> Mantis is thinking{chr(0x2026)}</div>}{error && <div className="error" role="alert">{error}<button className="text-button" onClick={() => setError(undefined)}>Dismiss</button></div>}
     </section>
-    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Review before files change" }, { value: "agent", label: "Agent · approval required", description: "Not connected", disabled: true }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected" || mode === "agent"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
+    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Planning only · execution arrives in Phase 1.4B" }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
   </main>;
+}
+
+export function AgentPlanCard({ plan }: { plan: AgentPlan }): JSX.Element {
+  const [expanded, setExpanded] = useState<string>();
+  const [editing, setEditing] = useState(false);
+  const [instruction, setInstruction] = useState("");
+  const pending = ["AWAITING_APPROVAL", "REVISION_REQUESTED"].includes(plan.status);
+  const send = (action: "approve" | "reject" | "cancel" | "modify"): void => {
+    if (action === "modify") {
+      if (!instruction.trim()) return;
+      vscode.postMessage({ type: "planAction", action, planId: plan.plan_id, instruction: instruction.trim() });
+      setInstruction("");
+      setEditing(false);
+      return;
+    }
+    vscode.postMessage({ type: "planAction", action, planId: plan.plan_id });
+  };
+  const statusLabel = plan.status === "APPROVED_PENDING_EXECUTION" ? "Plan approved · execution requires a separate start" : plan.status === "NEEDS_CLARIFICATION" ? "Clarification needed" : plan.status.replaceAll("_", " ");
+  return <section className="plan-card" aria-label="Agent implementation plan">
+    <div className="plan-card-heading"><strong>Implementation plan</strong><span className={`plan-status ${pending ? "pending" : ""}`}>{statusLabel}</span></div>
+    <h3>{plan.objective}</h3>
+    {plan.clarification_question ? <p className="plan-clarification">{plan.clarification_question}</p> : <>
+      <small>{plan.steps.length} steps · {plan.existing_files.length + plan.proposed_files.length} identified files · revision {plan.revision}</small>
+      <div className="plan-steps">{plan.steps.map((step) => <button className="plan-step" key={step.step_id} onClick={() => setExpanded(expanded === step.step_id ? undefined : step.step_id)}><span className="plan-step-number">{step.order}</span><span><strong>{step.title}</strong>{expanded === step.step_id && <small>{step.description}<br />Expected: {step.expected_result}</small>}</span></button>)}</div>
+      {(plan.existing_files.length > 0 || plan.proposed_files.length > 0) && <div className="plan-files"><strong>Affected evidence</strong>{plan.existing_files.slice(0, 8).map((path) => <span key={`existing-${path}`}>M {path}</span>)}{plan.proposed_files.map((path) => <span key={`new-${path}`}>+ {path}</span>)}</div>}
+      <small className="plan-boundary">Planning only: execution is controlled step-by-step. File changes still require explicit Edit approval; terminal tools are unavailable.</small>
+      {pending && <div className="proposal-actions"><button className="primary-action" onClick={() => send("approve")}>Approve plan</button><button onClick={() => setEditing((value) => !value)} aria-expanded={editing}>Modify</button><button onClick={() => send("reject")}>Reject</button><button className="subtle-action" onClick={() => send("cancel")}>Cancel</button></div>}
+      {plan.status === "APPROVED_PENDING_EXECUTION" && <div className="proposal-actions"><button className="primary-action" onClick={() => vscode.postMessage({ type: "executionAction", action: "start", planId: plan.plan_id })}>Start execution</button><span className="plan-boundary">No file is changed until its proposal is approved.</span></div>}
+      {pending && editing && <div className="plan-editor"><label htmlFor={`plan-edit-${plan.plan_id}`}>How should this plan change?</label><textarea id={`plan-edit-${plan.plan_id}`} value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder="For example: only change the frontend and add tests." rows={3} /><div className="plan-editor-actions"><button className="primary-action" disabled={!instruction.trim()} onClick={() => send("modify")}>Apply revision request</button><button className="subtle-action" onClick={() => { setEditing(false); setInstruction(""); }}>Close</button></div></div>}
+    </>}
+  </section>;
+}
+
+export function ExecutionCard({ execution }: { execution: ExecutionRecord }): JSX.Element {
+  const completed = execution.steps.filter((step) => step.status === "COMPLETED").length;
+  const activeStep = execution.steps.find((step) => step.step_id === execution.current_step_id);
+  const terminal = ["COMPLETED", "FAILED", "BLOCKED", "CANCELLED"].includes(execution.status);
+  const control = (action: "pause" | "resume" | "cancel" | "retry"): void => vscode.postMessage({ type: "executionAction", action, executionId: execution.execution_id });
+  return <section className="execution-card" aria-label="Agent execution status">
+    <div className="plan-card-heading"><strong>Agent execution</strong><span className={`plan-status ${terminal ? "" : "pending"}`}>{execution.status.replaceAll("_", " ")}</span></div>
+    <small>{completed} of {execution.steps.length} steps completed · {execution.execution_id.slice(0, 8)}</small>
+    {activeStep && <p className="execution-current">Current step: <strong>{activeStep.title}</strong></p>}
+    <div className="execution-steps">{execution.steps.map((step) => <div className="execution-step" key={step.step_id}><span className={`execution-step-dot ${step.status.toLowerCase()}`} /> <span>{step.title}</span><small>{step.status.replaceAll("_", " ")}</small>{step.error && <p>{step.error}</p>}{step.output_summary && <p>{step.output_summary}</p>}</div>)}</div>
+    {(execution.commands ?? []).map((command) => <CommandApprovalCard key={command.command_id} command={command} />)}
+    {execution.error && <p className="execution-error">{execution.error}</p>}
+    <div className="proposal-actions">{execution.status === "PAUSED" && <button className="primary-action" onClick={() => control("resume")}>Resume</button>}{["RUNNING", "READY", "WAITING_FOR_APPROVAL"].includes(execution.status) && <button onClick={() => control("pause")}>Pause</button>}{!terminal && <button className="subtle-action" onClick={() => control("cancel")}>Cancel</button>}{["FAILED", "BLOCKED"].includes(execution.status) && <button className="primary-action" onClick={() => control("retry")}>Retry step</button>}</div>
+  </section>;
+}
+
+function CommandApprovalCard({ command }: { command: CommandRecord }): JSX.Element {
+  const pending = command.approval_state === "PENDING" && command.execution_state === "NOT_STARTED";
+  const decide = (action: "approve" | "reject" | "cancel" | "retry"): void => vscode.postMessage({ type: "commandAction", action, commandId: command.command_id, payloadHash: command.payload_hash, confirmHighRisk: command.risk === "HIGH_RISK" });
+  const output = [command.stdout, command.stderr].filter(Boolean).join("\n");
+  return <section className="command-card" aria-label={`Command ${command.tool_id}`}>
+    <div className="plan-card-heading"><strong>Tool approval</strong><span className={`plan-status ${pending ? "pending" : ""}`}>{command.execution_state.replaceAll("_", " ")}</span></div>
+    <code className="command-line">{command.command.join(" ")}</code>
+    <dl className="command-details"><div><dt>Directory</dt><dd title={command.cwd}>{command.cwd}</dd></div><div><dt>Risk</dt><dd>{command.risk}</dd></div><div><dt>Effects</dt><dd>{command.expected_effects}</dd></div><div><dt>Timeout</dt><dd>{command.timeout_seconds}s · {command.can_modify_files ? "may write project files" : "read-only"}</dd></div></dl>
+    {pending && <div className="proposal-actions"><button className="primary-action" onClick={() => decide("approve")} disabled={command.risk === "BLOCKED"}>Approve{command.risk === "HIGH_RISK" ? " high-risk command" : ""}</button><button onClick={() => decide("reject")}>Reject</button><button className="subtle-action" onClick={() => decide("cancel")}>Cancel</button></div>}
+    {!pending && ["FAILED", "TIMED_OUT", "INTERRUPTED", "CANCELLED"].includes(command.execution_state) && <div className="proposal-actions"><button className="primary-action" onClick={() => decide("retry")}>Retry requires approval</button></div>}
+    {command.exit_code !== undefined && command.exit_code !== null && <small className="command-result">Exit code {command.exit_code}</small>}
+    {command.error && <p className="execution-error">{command.error}</p>}
+    {output && <pre className="command-output">{output}</pre>}
+    {command.output_truncated && <small className="command-truncated">Output truncated for safety.</small>}
+  </section>;
 }
 
 export function ProposalCard({ proposal }: { proposal: EditProposal }): JSX.Element {

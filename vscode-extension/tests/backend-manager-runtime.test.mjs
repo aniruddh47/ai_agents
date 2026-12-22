@@ -5,13 +5,20 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:net";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { test } from "node:test";
 import { build } from "esbuild";
 
 const extensionRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const repoRoot = resolve(extensionRoot, "..");
 const python = join(repoRoot, ".venv", "Scripts", "python.exe");
+
+function processExecutablePath(pid) {
+  if (process.platform !== "win32") return Promise.resolve(undefined);
+  return new Promise((resolvePath) => {
+    execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", `$p=Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p) { $p.Path }`], { windowsHide: true, timeout: 2_000 }, (_error, stdout) => resolvePath(String(stdout ?? "").trim() || undefined));
+  });
+}
 
 const vscodeMock = `
 export class Disposable {
@@ -329,9 +336,11 @@ test("twenty real managed lifecycle cycles release the port and child process", 
       assert.equal(portAvailable, true, `cycle ${cycle} did not release port ${port}`);
     }
     for (const pid of stoppedPids) {
-      let alive = true;
-      try { process.kill(pid, 0); } catch { alive = false; }
-      assert.equal(alive, false, `owned backend PID ${pid} remained after lifecycle shutdown`);
+      // Windows may reuse a terminated PID quickly. Verify the executable
+      // identity rather than treating an unrelated reused PID as an orphan.
+      const executable = await processExecutablePath(pid);
+      if (executable) assert.notEqual(executable.toLowerCase(), python.toLowerCase(), `owned backend PID ${pid} remained after lifecycle shutdown`);
+      else { try { process.kill(pid, 0); assert.fail(`owned backend PID ${pid} remained after lifecycle shutdown`); } catch (error) { if (error?.code !== "ESRCH") throw error; } }
     }
   } finally {
     delete globalThis.__mantisConfig;

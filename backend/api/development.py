@@ -60,6 +60,17 @@ from backend.agents.development.schemas import (
     MemoryProposal,
     MemoryProposalRequest,
     MemoryState,
+    AgentPlan,
+    PlanningCreateRequest,
+    PlanningDecisionRequest,
+    PlanningModifyRequest,
+    ExecutionRecord,
+    ExecutionStartRequest,
+    ExecutionControlRequest,
+    ExecutionRetryRequest,
+    CommandRecord,
+    CommandRequestPayload,
+    CommandApprovalRequest,
 )
 from backend.core.exceptions import FrameworkError
 from backend.core.config import get_model_catalog
@@ -72,6 +83,7 @@ from backend.services.workspace_service import WorkspaceError
 from backend.services.checkpoint_service import content_hash
 from backend.services.code_index_service import CodeIndexError
 from backend.services.memory_service import MemoryError
+from backend.services.agent_execution_service import AgentExecutionError
 
 try:
     from watchfiles import awatch
@@ -104,7 +116,7 @@ def _chat_greeting(message: str) -> str:
 
 def _raise_http(exc: FrameworkError) -> None:
     code = getattr(exc, "code", "workspace_error")
-    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized", "workspace_trust_required"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch"} else status.HTTP_400_BAD_REQUEST
+    error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized", "workspace_trust_required", "workspace_required", "plan_scope_mismatch", "execution_scope_mismatch", "conversation_mismatch"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found", "unknown_plan", "unknown_plan_step", "unknown_conversation", "unknown_execution", "unknown_execution_step"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch", "stale_plan_revision", "stale_plan_approval", "plan_not_awaiting_approval", "duplicate_plan_decision", "dependent_plan_step", "circular_plan_dependency", "invalid_plan_dependencies", "invalid_execution_dependencies", "plan_not_approved", "stale_execution_approval", "invalid_execution_transition", "duplicate_execution_control", "stale_execution_plan"} else status.HTTP_400_BAD_REQUEST
     raise HTTPException(status_code=error_status, detail={"code": code, "message": str(exc)}) from exc
 
 
@@ -190,7 +202,7 @@ async def capabilities(request: Request) -> DevelopmentCapabilities:
     model_id = _configured_model_id(request)
     return DevelopmentCapabilities(
         model_id=model_id,
-        modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "approval_required"},
+        modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "planning_only"},
         provider_health=health,
     )
 
@@ -238,6 +250,211 @@ async def optimization_metrics_status(
         "billable": False,
         "runtime_started_at": request.app.state.runtime_started_at,
     }
+
+
+@router.post("/planning", response_model=AgentPlan)
+async def create_agent_plan(payload: PlanningCreateRequest, request: Request) -> AgentPlan:
+    """Create a durable, read-only Agent Mode plan.
+
+    This endpoint never calls a write-capable workflow and never mutates the
+    authorized workspace. Approval only records intent for Phase 1.4B.
+    """
+    try:
+        return await request.app.state.planning_service.create(payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/planning", response_model=list[AgentPlan])
+async def list_agent_plans(request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[AgentPlan]:
+    try:
+        return request.app.state.planning_service.list(workspace_id, conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/planning/{plan_id}", response_model=AgentPlan)
+async def get_agent_plan(plan_id: str, request: Request) -> AgentPlan:
+    try:
+        return request.app.state.planning_service.get(plan_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/planning/{plan_id}/modify", response_model=AgentPlan)
+async def modify_agent_plan(plan_id: str, payload: PlanningModifyRequest, request: Request) -> AgentPlan:
+    try:
+        return request.app.state.planning_service.modify(plan_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/planning/{plan_id}/approve", response_model=AgentPlan)
+async def approve_agent_plan(plan_id: str, payload: PlanningDecisionRequest, request: Request) -> AgentPlan:
+    try:
+        return request.app.state.planning_service.approve(plan_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/planning/{plan_id}/reject", response_model=AgentPlan)
+async def reject_agent_plan(plan_id: str, payload: PlanningDecisionRequest, request: Request) -> AgentPlan:
+    try:
+        return request.app.state.planning_service.reject(plan_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/planning/{plan_id}/cancel", response_model=AgentPlan)
+async def cancel_agent_plan(plan_id: str, payload: PlanningDecisionRequest, request: Request) -> AgentPlan:
+    try:
+        return request.app.state.planning_service.cancel(plan_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/planning/{plan_id}/execute", response_model=ExecutionRecord)
+async def execute_agent_plan(plan_id: str, payload: ExecutionStartRequest, request: Request) -> ExecutionRecord:
+    try:
+        return await request.app.state.agent_execution_service.start(
+            plan_id, payload.workspace_id, payload.conversation_id,
+            revision=payload.revision, content_hash=payload.content_hash,
+        )
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/executions", response_model=list[ExecutionRecord])
+async def list_agent_executions(request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[ExecutionRecord]:
+    try:
+        if not workspace_id:
+            raise AgentExecutionError("Workspace scope is required to list executions.", code="workspace_required")
+        request.app.state.workspace_service.root_for(workspace_id)
+        if not request.app.state.workspace_service.is_trusted(workspace_id):
+            raise AgentExecutionError("Trust this workspace before listing executions.", code="workspace_trust_required")
+        return request.app.state.agent_execution_service.list(workspace_id, conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/executions/{execution_id}", response_model=ExecutionRecord)
+async def get_agent_execution(execution_id: str, request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> ExecutionRecord:
+    try:
+        return await request.app.state.agent_execution_service.get(execution_id, workspace_id, conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/executions/{execution_id}/steps", response_model=list)
+async def get_agent_execution_steps(execution_id: str, request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[dict]:
+    try:
+        record = await request.app.state.agent_execution_service.get(execution_id, workspace_id, conversation_id)
+        return [item.model_dump(mode="json") for item in record.steps]
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+async def _execution_control(request: Request, execution_id: str, payload: ExecutionControlRequest, action: str) -> ExecutionRecord:
+    service = request.app.state.agent_execution_service
+    try:
+        return await getattr(service, action)(execution_id, payload.workspace_id, payload.conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/executions/{execution_id}/pause", response_model=ExecutionRecord)
+async def pause_agent_execution(execution_id: str, payload: ExecutionControlRequest, request: Request) -> ExecutionRecord:
+    return await _execution_control(request, execution_id, payload, "pause")
+
+
+@router.post("/executions/{execution_id}/resume", response_model=ExecutionRecord)
+async def resume_agent_execution(execution_id: str, payload: ExecutionControlRequest, request: Request) -> ExecutionRecord:
+    return await _execution_control(request, execution_id, payload, "resume")
+
+
+@router.post("/executions/{execution_id}/cancel", response_model=ExecutionRecord)
+async def cancel_agent_execution(execution_id: str, payload: ExecutionControlRequest, request: Request) -> ExecutionRecord:
+    return await _execution_control(request, execution_id, payload, "cancel")
+
+
+@router.post("/executions/{execution_id}/retry", response_model=ExecutionRecord)
+async def retry_agent_execution(execution_id: str, payload: ExecutionRetryRequest, request: Request) -> ExecutionRecord:
+    try:
+        return await request.app.state.agent_execution_service.retry(execution_id, payload.workspace_id, payload.conversation_id, payload.step_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/executions/{execution_id}/commands/request", response_model=CommandRecord)
+async def request_execution_command(execution_id: str, payload: CommandRequestPayload, request: Request) -> CommandRecord:
+    try:
+        return await request.app.state.agent_execution_service.request_command(execution_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/executions/{execution_id}/commands", response_model=list[CommandRecord])
+async def list_execution_commands(execution_id: str, request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> list[CommandRecord]:
+    try:
+        if not workspace_id:
+            raise AgentExecutionError("Workspace scope is required to list commands.", code="workspace_required")
+        return await request.app.state.agent_execution_service.list_commands(execution_id, workspace_id, conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/commands/{command_id}", response_model=CommandRecord)
+async def get_execution_command(command_id: str, request: Request, workspace_id: str | None = None, conversation_id: str | None = None) -> CommandRecord:
+    try:
+        if not workspace_id:
+            raise AgentExecutionError("Workspace scope is required to read a command.", code="workspace_required")
+        return await request.app.state.agent_execution_service.get_command(command_id, workspace_id, conversation_id)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+async def _command_decision(request: Request, command_id: str, payload: CommandApprovalRequest, action: str) -> CommandRecord:
+    try:
+        return await getattr(request.app.state.agent_execution_service, action)(command_id, payload)
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/commands/{command_id}/approve", response_model=CommandRecord)
+async def approve_execution_command(command_id: str, payload: CommandApprovalRequest, request: Request) -> CommandRecord:
+    return await _command_decision(request, command_id, payload, "approve_command")
+
+
+@router.post("/commands/{command_id}/reject", response_model=CommandRecord)
+async def reject_execution_command(command_id: str, payload: CommandApprovalRequest, request: Request) -> CommandRecord:
+    return await _command_decision(request, command_id, payload, "reject_command")
+
+
+@router.post("/commands/{command_id}/cancel", response_model=CommandRecord)
+async def cancel_execution_command(command_id: str, payload: CommandApprovalRequest, request: Request) -> CommandRecord:
+    return await _command_decision(request, command_id, payload, "cancel_command")
+
+
+@router.post("/commands/{command_id}/retry", response_model=CommandRecord)
+async def retry_execution_command(command_id: str, payload: CommandApprovalRequest, request: Request) -> CommandRecord:
+    return await _command_decision(request, command_id, payload, "retry_command")
 
 
 @router.get("/workspaces/roots", response_model=WorkspaceRootsResponse)
@@ -1413,6 +1630,9 @@ async def apply_edit(task_id: str, payload: ChangeDecisionRequest, request: Requ
         request.app.state.edit_service.register(proposal)
     except Exception as exc:
         raise HTTPException(status_code=503, detail={"code": "proposal_persistence_failed", "message": "Changes were applied and checkpointed, but proposal state could not be persisted. Reopen Mantis to reconcile the result."}) from exc
+    execution_service = getattr(request.app.state, "agent_execution_service", None)
+    if execution_service is not None:
+        await execution_service.on_edit_decision(proposal, True)
     return proposal
 
 
@@ -1567,6 +1787,9 @@ async def reject_edit(task_id: str, payload: ChangeDecisionRequest, request: Req
     elif all(change.status in {"applied", "rejected"} for change in proposal.changes):
         proposal.status = "partial"
     request.app.state.edit_service.register(proposal)
+    execution_service = getattr(request.app.state, "agent_execution_service", None)
+    if execution_service is not None:
+        await execution_service.on_edit_decision(proposal, False)
     return proposal
 
 
@@ -1616,6 +1839,9 @@ async def cancel_edit(task_id: str, payload: ChangeDecisionRequest, request: Req
         change.status = "rejected"
     proposal.status = "rejected"
     request.app.state.edit_service.register(proposal)
+    execution_service = getattr(request.app.state, "agent_execution_service", None)
+    if execution_service is not None:
+        await execution_service.on_edit_decision(proposal, False)
     return proposal
 
 

@@ -26,6 +26,7 @@ from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
 from backend.services.execution_service import ExecutionService
+from backend.services.agent_execution_service import AgentExecutionService, AgentExecutionStore
 from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
@@ -45,6 +46,7 @@ from backend.services.history_service import HistoryService
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.services.memory_service import MemoryService
 from backend.services.optimization_metrics import OptimizationMetrics
+from backend.services.planning_service import PlanningService, PlanningStore
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
@@ -98,7 +100,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, planning_db_path: str | Path | None = None, agent_execution_db_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     # Extension-managed offline sessions must use the deterministic provider in
@@ -210,6 +212,28 @@ def create_app(
     app.state.conversation_service = ConversationService(conversation_db_path)
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
+    if gateway is not None and planning_db_path is None:
+        planning_db_path = Path(tempfile.gettempdir()) / f"mantis-test-plans-{secrets.token_hex(8)}.sqlite3"
+    app.state.planning_store = PlanningStore(planning_db_path)
+    app.state.planning_service = PlanningService(
+        workspace_service,
+        app.state.context_service,
+        app.state.intent_router,
+        app.state.agent_service.loop,
+        app.state.conversation_service,
+        app.state.planning_store,
+    )
+    if gateway is not None and agent_execution_db_path is None:
+        agent_execution_db_path = Path(tempfile.gettempdir()) / f"mantis-test-executions-{secrets.token_hex(8)}.sqlite3"
+    app.state.agent_execution_store = AgentExecutionStore(agent_execution_db_path)
+    app.state.agent_execution_service = AgentExecutionService(
+        workspace_service,
+        app.state.context_service,
+        app.state.planning_service,
+        app.state.agent_service.loop,
+        app.state.edit_service,
+        app.state.agent_execution_store,
+    )
     app.state.startup_ready = False
     app.include_router(development_router)
 
@@ -226,6 +250,8 @@ def create_app(
     async def stop_agent_supervisor() -> None:
         await app.state.index_coordinator.shutdown()
         await app.state.agent_service.shutdown()
+        app.state.agent_execution_service.close()
+        app.state.planning_service.close()
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:

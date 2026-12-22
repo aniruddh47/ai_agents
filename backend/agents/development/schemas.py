@@ -340,6 +340,10 @@ class AgentCommand(BaseModel):
     cwd: str
     timeout_seconds: float = Field(default=30, ge=1, le=60)
     approval_key: str
+    risk: Literal["READ_ONLY", "PROJECT_MUTATION", "HIGH_RISK", "BLOCKED"] = "PROJECT_MUTATION"
+    tool_id: str | None = None
+    expected_effects: str = ""
+    can_modify_files: bool = True
 
 
 class AgentCommandResult(BaseModel):
@@ -349,6 +353,43 @@ class AgentCommandResult(BaseModel):
     stderr: str
     duration_ms: float
     truncated: bool = False
+    timed_out: bool = False
+    cancelled: bool = False
+
+
+CommandRisk = Literal["READ_ONLY", "PROJECT_MUTATION", "HIGH_RISK", "BLOCKED"]
+CommandApprovalState = Literal["PENDING", "APPROVED", "REJECTED", "CANCELLED"]
+CommandExecutionState = Literal["NOT_STARTED", "RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "INTERRUPTED"]
+
+
+class CommandRecord(BaseModel):
+    command_id: str = Field(default_factory=lambda: uuid4().hex)
+    execution_id: str
+    step_id: str
+    workspace_id: str
+    conversation_id: str | None = None
+    tool_id: str
+    command: list[str] = Field(min_length=1, max_length=20)
+    cwd: str
+    runtime: str = "direct-process"
+    environment_policy: str = "sanitized-project-environment"
+    expected_effects: str = Field(default="", max_length=2_000)
+    risk: CommandRisk = "PROJECT_MUTATION"
+    can_modify_files: bool = True
+    timeout_seconds: float = Field(default=30, ge=1, le=120)
+    payload_hash: str = Field(min_length=16, max_length=128)
+    approval_state: CommandApprovalState = "PENDING"
+    execution_state: CommandExecutionState = "NOT_STARTED"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    approved_at: datetime | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    exit_code: int | None = None
+    stdout: str = Field(default="", max_length=20_000)
+    stderr: str = Field(default="", max_length=20_000)
+    output_truncated: bool = False
+    error: str | None = Field(default=None, max_length=2_000)
+    pid: int | None = None
 
 
 class PlanItem(BaseModel):
@@ -419,6 +460,187 @@ class AgentTaskResponse(BaseModel):
     verification_command: list[str] = Field(default_factory=list)
     affected_files: list[str] = Field(default_factory=list)
     remaining_failures: list[str] = Field(default_factory=list)
+
+
+PlanStatus = Literal[
+    "ANALYSING", "PLANNING", "NEEDS_CLARIFICATION", "AWAITING_APPROVAL",
+    "APPROVED_PENDING_EXECUTION", "REVISION_REQUESTED", "REJECTED", "CANCELLED",
+    "FAILED", "STALE",
+]
+PlanStepStatus = Literal["pending", "in_progress", "done", "blocked"]
+PlanOperation = Literal["inspect", "create", "modify", "test", "verify", "document", "review", "command", "tool"]
+
+
+class PlanningCreateRequest(BaseModel):
+    task_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=128)
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    request: str = Field(min_length=1, max_length=20_000)
+    model_profile: str = Field(default="auto", min_length=1, max_length=64)
+    current_file: str | None = Field(default=None, max_length=4_000)
+    current_content: str | None = Field(default=None, max_length=2_000_000)
+    selection: str | None = Field(default=None, max_length=20_000)
+    context_refs: list[str] = Field(default_factory=list, max_length=20)
+    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=20)
+
+
+class PlanningStep(BaseModel):
+    step_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=128)
+    order: int = Field(default=1, ge=1)
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(min_length=1, max_length=4_000)
+    expected_result: str = Field(default="", max_length=1_000)
+    file_paths: list[str] = Field(default_factory=list, max_length=50)
+    proposed_operation: PlanOperation = "review"
+    dependencies: list[str] = Field(default_factory=list, max_length=20)
+    verification_method: str = Field(default="Review the resulting diff and run the relevant tests in a later execution phase.", max_length=1_000)
+    approval_required: bool = True
+    risk: Literal["low", "medium", "high"] = "low"
+    status: PlanStepStatus = "pending"
+    tool_id: str | None = Field(default=None, max_length=128)
+    tool_arguments: dict[str, str | int | float | bool | None] = Field(default_factory=dict, max_length=20)
+
+
+class PlanRevision(BaseModel):
+    revision: int = Field(ge=1)
+    changed_at: datetime
+    change_summary: str = Field(max_length=1_000)
+    content_hash: str
+
+
+class AgentPlan(BaseModel):
+    plan_id: str
+    task_id: str
+    workspace_id: str | None = None
+    workspace_path: str | None = None
+    conversation_id: str | None = None
+    original_request: str
+    objective: str
+    scope: str = "unspecified"
+    constraints: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    relevant_project_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    existing_files: list[str] = Field(default_factory=list)
+    proposed_files: list[str] = Field(default_factory=list)
+    steps: list[PlanningStep] = Field(default_factory=list)
+    status: PlanStatus = "PLANNING"
+    revision: int = Field(default=1, ge=1)
+    created_at: datetime
+    updated_at: datetime
+    approval: dict[str, Any] = Field(default_factory=dict)
+    analysis_summary: str = Field(default="", max_length=20_000)
+    clarification_question: str | None = None
+    clarification_options: list[str] = Field(default_factory=list, max_length=8)
+    language: Literal["english", "hindi", "hinglish", "other"] = "english"
+    usage: dict[str, int] = Field(default_factory=dict)
+    context_files_used: list[str] = Field(default_factory=list)
+    project_snapshot: dict[str, str | None] = Field(default_factory=dict)
+    revisions: list[PlanRevision] = Field(default_factory=list)
+    content_hash: str = ""
+
+
+class PlanningModifyRequest(BaseModel):
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    expected_revision: int = Field(ge=1)
+    operation: Literal["modify", "add_step", "remove_step", "update_step", "reorder"] = "modify"
+    instruction: str = Field(default="", max_length=4_000)
+    step_id: str | None = Field(default=None, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+    description: str | None = Field(default=None, max_length=4_000)
+    order: int | None = Field(default=None, ge=1)
+
+
+class PlanningDecisionRequest(BaseModel):
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    revision: int = Field(ge=1)
+    content_hash: str = Field(min_length=16, max_length=128)
+
+
+# Phase 1.4B: durable execution contracts.  These contracts intentionally
+# describe orchestration state only; they do not authorize filesystem or shell
+# access.  File mutations continue to flow through ChangeSet/EditService.
+ExecutionStatus = Literal[
+    "PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "COMPLETED",
+    "FAILED", "BLOCKED", "PAUSED", "CANCELLED",
+]
+ExecutionStepStatus = ExecutionStatus
+
+
+class ExecutionStep(BaseModel):
+    step_id: str
+    plan_id: str
+    title: str
+    description: str
+    dependencies: list[str] = Field(default_factory=list)
+    status: ExecutionStepStatus = "PENDING"
+    input_context: str = ""
+    output_summary: str = ""
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    error: str | None = None
+    retry_count: int = Field(default=0, ge=0)
+    affected_files: list[str] = Field(default_factory=list)
+    proposal_id: str | None = None
+    command_id: str | None = None
+    approval_required: bool = True
+
+
+class ExecutionRecord(BaseModel):
+    execution_id: str = Field(default_factory=lambda: uuid4().hex)
+    plan_id: str
+    task_id: str
+    workspace_id: str | None = None
+    workspace_path: str | None = None
+    conversation_id: str | None = None
+    plan_revision: int
+    plan_content_hash: str
+    original_request: str
+    status: ExecutionStatus = "PENDING"
+    current_step_id: str | None = None
+    steps: list[ExecutionStep] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    error: str | None = None
+    retry_count: int = Field(default=0, ge=0)
+    cancellation_requested: bool = False
+    pause_requested: bool = False
+    logs: list[str] = Field(default_factory=list, max_length=100)
+    commands: list[CommandRecord] = Field(default_factory=list, max_length=50)
+
+
+class ExecutionStartRequest(BaseModel):
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    revision: int | None = Field(default=None, ge=1)
+    content_hash: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class ExecutionControlRequest(BaseModel):
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+
+
+class ExecutionRetryRequest(ExecutionControlRequest):
+    step_id: str | None = Field(default=None, max_length=128)
+
+
+class CommandRequestPayload(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    step_id: str = Field(min_length=1, max_length=128)
+    tool_id: str = Field(min_length=1, max_length=128)
+    arguments: dict[str, str | int | float | bool | None] = Field(default_factory=dict, max_length=20)
+
+
+class CommandApprovalRequest(BaseModel):
+    workspace_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    payload_hash: str = Field(min_length=16, max_length=128)
+    confirm_high_risk: bool = False
 
 
 class GitFileStatus(BaseModel):

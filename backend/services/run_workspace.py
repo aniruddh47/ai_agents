@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,7 @@ class RunWorkspace:
     path: Path
     base_ref: str
     is_git_worktree: bool
+    branch_name: str | None = None
 
 
 class RunWorkspaceManager:
@@ -76,23 +78,32 @@ class RunWorkspaceManager:
         if is_git:
             base = base_ref or self._git(source, ["rev-parse", "HEAD"])
             branch = f"mantis/{safe_id}"
+            # Test reruns and interrupted recovery can leave a prior branch
+            # behind. Never reuse or delete a branch that this run did not
+            # create; choose an owned suffix when the preferred name exists.
+            if self._git(source, ["branch", "--list", branch]):
+                branch = f"{branch}-{uuid.uuid4().hex[:8]}"
             self._git(source, ["worktree", "add", "-b", branch, str(path), base])
-            return RunWorkspace(run_id, source, path, base, True)
+            return RunWorkspace(run_id, source, path, base, True, branch)
         path.mkdir(parents=True, exist_ok=False)
         try:
             self._copy_workspace(source, path)
         except Exception:
             shutil.rmtree(path, ignore_errors=True)
             raise
-        return RunWorkspace(run_id, source, path, "non-git", False)
+        return RunWorkspace(run_id, source, path, "non-git", False, None)
 
     @staticmethod
     def _has_git_metadata(source: Path) -> bool:
-        try:
-            result = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=source, capture_output=True, text=True, timeout=10, check=False)
-            return result.returncode == 0 and result.stdout.strip() == "true"
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+        # A run workspace must be an independent repository before it can be
+        # represented by a Git worktree.  `git rev-parse` searches ancestors,
+        # which incorrectly classified temporary projects nested inside the
+        # Mantis repository as the Mantis repository itself.  That caused the
+        # detached worktree to omit the temporary project's untracked files.
+        # Treat parent-repository membership as non-Git here; the caller's
+        # source root is the isolation boundary.
+        metadata = source / ".git"
+        return metadata.is_dir() or metadata.is_file()
 
     def _copy_workspace(self, source: Path, destination: Path) -> None:
         total = 0
@@ -202,7 +213,8 @@ class RunWorkspaceManager:
         if run.is_git_worktree:
             try:
                 self._git(run.source_root, ["worktree", "remove", "--force", str(run.path)])
-                self._git(run.source_root, ["branch", "-D", f"mantis/{self._safe_run_id(run.run_id)}"])
+                if run.branch_name:
+                    self._git(run.source_root, ["branch", "-D", run.branch_name])
             except RunWorkspaceError:
                 if not force:
                     raise

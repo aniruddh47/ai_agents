@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
 import { fetchWithTimeout, transportFor } from "./http";
 import { request as nodeRequest } from "node:http";
-import type { ChatResult, Conversation, OptimizationSnapshot, UsageSnapshot, WorkspaceResponse } from "../types";
+import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecord, OptimizationSnapshot, UsageSnapshot, WorkspaceResponse } from "../types";
 
 export interface ModelProfile {
   name: string;
@@ -144,6 +144,75 @@ export class MantisClient {
       body: JSON.stringify(payload),
       signal
     });
+  }
+
+  public async createPlan(payload: {
+    task_id: string; request: string; workspace_id?: string; conversation_id?: string; model_profile?: string;
+    current_file?: string; current_content?: string; selection?: string; context_refs?: string[];
+    prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
+  }, signal?: AbortSignal): Promise<AgentPlan> {
+    return this.request<AgentPlan>("/api/v1/development/planning", { method: "POST", body: JSON.stringify(payload), signal });
+  }
+
+  public async listPlans(workspaceId?: string, conversationId?: string, signal?: AbortSignal): Promise<AgentPlan[]> {
+    const params = new URLSearchParams();
+    if (workspaceId) params.set("workspace_id", workspaceId);
+    if (conversationId) params.set("conversation_id", conversationId);
+    const suffix = params.size ? `?${params.toString()}` : "";
+    return this.request<AgentPlan[]>(`/api/v1/development/planning${suffix}`, { signal });
+  }
+
+  public async modifyPlan(plan: AgentPlan, payload: { operation: "modify" | "add_step" | "remove_step" | "update_step" | "reorder"; instruction?: string; step_id?: string; title?: string; description?: string; order?: number }): Promise<AgentPlan> {
+    return this.request<AgentPlan>(`/api/v1/development/planning/${encodeURIComponent(plan.plan_id)}/modify`, { method: "POST", body: JSON.stringify({ ...payload, expected_revision: plan.revision, workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null }) });
+  }
+
+  public async decidePlan(plan: AgentPlan, action: "approve" | "reject" | "cancel"): Promise<AgentPlan> {
+    return this.request<AgentPlan>(`/api/v1/development/planning/${encodeURIComponent(plan.plan_id)}/${action}`, { method: "POST", body: JSON.stringify({ revision: plan.revision, content_hash: plan.content_hash, workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null }) });
+  }
+
+  public async executePlan(plan: AgentPlan): Promise<ExecutionRecord> {
+    return this.request<ExecutionRecord>(`/api/v1/development/planning/${encodeURIComponent(plan.plan_id)}/execute`, {
+      method: "POST",
+      body: JSON.stringify({ workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null, revision: plan.revision, content_hash: plan.content_hash })
+    });
+  }
+
+  public async listExecutions(workspaceId: string, conversationId?: string, signal?: AbortSignal): Promise<ExecutionRecord[]> {
+    const params = new URLSearchParams({ workspace_id: workspaceId });
+    if (conversationId) params.set("conversation_id", conversationId);
+    return this.request<ExecutionRecord[]>(`/api/v1/development/executions?${params.toString()}`, { signal });
+  }
+
+  public async getExecution(executionId: string, workspaceId: string, conversationId?: string, signal?: AbortSignal): Promise<ExecutionRecord> {
+    const params = new URLSearchParams({ workspace_id: workspaceId });
+    if (conversationId) params.set("conversation_id", conversationId);
+    return this.request<ExecutionRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}?${params.toString()}`, { signal });
+  }
+
+  public async controlExecution(executionId: string, action: "pause" | "resume" | "cancel", workspaceId: string, conversationId?: string): Promise<ExecutionRecord> {
+    return this.request<ExecutionRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/${action}`, {
+      method: "POST", body: JSON.stringify({ workspace_id: workspaceId, conversation_id: conversationId ?? null })
+    });
+  }
+
+  public async retryExecution(executionId: string, workspaceId: string, conversationId?: string, stepId?: string): Promise<ExecutionRecord> {
+    return this.request<ExecutionRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/retry`, {
+      method: "POST", body: JSON.stringify({ workspace_id: workspaceId, conversation_id: conversationId ?? null, step_id: stepId ?? null })
+    });
+  }
+
+  public async requestCommand(executionId: string, payload: { workspace_id: string; conversation_id?: string; step_id: string; tool_id: string; arguments?: Record<string, unknown> }): Promise<CommandRecord> {
+    return this.request<CommandRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/commands/request`, { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  public async listExecutionCommands(executionId: string, workspaceId: string, conversationId?: string): Promise<CommandRecord[]> {
+    const params = new URLSearchParams({ workspace_id: workspaceId });
+    if (conversationId) params.set("conversation_id", conversationId);
+    return this.request<CommandRecord[]>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/commands?${params.toString()}`);
+  }
+
+  public async commandDecision(commandId: string, action: "approve" | "reject" | "cancel" | "retry", payload: { workspace_id: string; conversation_id?: string; payload_hash: string; confirm_high_risk?: boolean }): Promise<CommandRecord> {
+    return this.request<CommandRecord>(`/api/v1/development/commands/${encodeURIComponent(commandId)}/${action}`, { method: "POST", body: JSON.stringify(payload) });
   }
 
   public async proposeEdit(payload: {

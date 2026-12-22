@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import subprocess
+from contextlib import suppress
 from time import perf_counter
 
 from backend.agents.development.schemas import AgentCommand, AgentCommandResult
@@ -23,6 +24,8 @@ class AgentCommandService:
 
     def __init__(self, workspace_service: WorkspaceService):
         self.workspace_service = workspace_service
+        self._running: dict[str, asyncio.subprocess.Process] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
 
     def validate(self, workspace_id: str, command: list[str], timeout_seconds: float = 30) -> AgentCommand:
         if not isinstance(timeout_seconds, (int, float)) or not math.isfinite(float(timeout_seconds)) or not 1 <= float(timeout_seconds) <= 120:
@@ -33,24 +36,34 @@ class AgentCommandService:
         executable = os.path.basename(normalized[0]).lower()
         if executable.endswith(".cmd"):
             executable = executable[:-4]
-        allowed = {"pytest", "python", "py", "npm", "node", "tsc", "ruff", "mypy"}
+        allowed = {"pytest", "python", "py", "npm", "node", "tsc", "ruff", "mypy", "git", "pip"}
         if executable not in allowed:
             raise AgentCommandError("This command is not allowlisted for Agent Mode", code="command_not_allowed")
         if executable == "npm":
             if len(normalized) < 2 or normalized[1] not in {"test", "run"} or (normalized[1] == "run" and len(normalized) < 3) or any(item.startswith("-") and item not in {"--", "--if-present"} for item in normalized[2:]):
-                raise AgentCommandError("Only npm test and npm run <build|lint|test> are allowed", code="command_not_allowed")
-            if normalized[1] == "run" and normalized[2] not in {"build", "lint", "test"}:
-                raise AgentCommandError("Only npm build, lint, and test scripts are allowed", code="command_not_allowed")
+                raise AgentCommandError("Only npm test and npm run <build|lint|test|typecheck> are allowed", code="command_not_allowed")
+            if normalized[1] == "run" and normalized[2] not in {"build", "lint", "test", "typecheck"}:
+                raise AgentCommandError("Only approved npm project scripts are allowed", code="command_not_allowed")
         elif executable == "python":
-            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] != "pytest":
-                raise AgentCommandError("Python module execution is limited to pytest", code="command_not_allowed")
-            if len(normalized) >= 2 and normalized[1] in {"-c", "-mypy", "-mypy"}:
+            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] not in {"pytest", "compileall", "pip"}:
+                raise AgentCommandError("Python module execution is limited to approved development checks", code="command_not_allowed")
+            if len(normalized) >= 2 and normalized[1] in {"-c", "-mypy"}:
                 raise AgentCommandError("Inline Python execution is not allowed", code="command_not_allowed")
+            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] == "pip" and normalized[3:] != ["check"]:
+                raise AgentCommandError("Only python -m pip check is allowed", code="command_not_allowed")
+            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] == "compileall" and any(item in {"-i", "-e"} for item in normalized[3:]):
+                raise AgentCommandError("Compile checks cannot change import paths", code="command_not_allowed")
         elif executable == "py" and len(normalized) >= 2 and normalized[1] in {"-c", "-m"} and (len(normalized) < 3 or normalized[2] != "pytest"):
             raise AgentCommandError("The py launcher is limited to pytest or workspace files", code="command_not_allowed")
         elif executable in {"node", "py"}:
             if len(normalized) < 2 or normalized[1].startswith("-"):
                 raise AgentCommandError("Only workspace source files may be executed", code="command_not_allowed")
+        elif executable == "git":
+            if len(normalized) < 2 or normalized[1] not in {"status", "diff"} or any(item in {"-C", "--git-dir", "--work-tree", "--config", "-c"} for item in normalized[2:]):
+                raise AgentCommandError("Only workspace git status and git diff are allowed", code="command_not_allowed")
+        elif executable == "pip":
+            if normalized[1:] != ["check"]:
+                raise AgentCommandError("Only pip check is allowed; package installation is blocked", code="command_not_allowed")
         elif executable in {"tsc", "ruff", "mypy"} and any(item in {"-c", "--config", "--config-file"} for item in normalized[1:]):
             raise AgentCommandError("Configurable command execution is disabled", code="command_not_allowed")
         root = self.workspace_service.root_for(workspace_id)
@@ -68,30 +81,79 @@ class AgentCommandService:
         approval_key = hashlib.sha256("\x00".join(normalized).encode("utf-8")).hexdigest()
         return AgentCommand(command=normalized, cwd=str(root), timeout_seconds=timeout_seconds, approval_key=approval_key)
 
-    async def run(self, workspace_id: str, command: AgentCommand) -> AgentCommandResult:
+    @staticmethod
+    def _safe_environment() -> dict[str, str]:
+        allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "MANTIS_OFFLINE_MODE", "MANTIS_WORKER_PROVIDER", "PYTHONUNBUFFERED", "PYTHONIOENCODING", "CI"}
+        return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+
+    async def run(self, workspace_id: str, command: AgentCommand, *, request_id: str | None = None, cancel_event: asyncio.Event | None = None) -> AgentCommandResult:
         root = self.workspace_service.root_for(workspace_id)
         if str(root) != command.cwd:
             raise AgentCommandError("Command working directory no longer matches the workspace", code="workspace_mismatch")
+        request_id = request_id or command.approval_key
+        cancel_event = cancel_event or asyncio.Event()
         executable = shutil.which(command.command[0]) or shutil.which(f"{command.command[0]}.cmd")
         if not executable:
             raise AgentCommandError("The requested command is not installed", code="command_unavailable")
-        secret_suffixes = ("_API_KEY", "_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_PRIVATE_KEY")
-        env = {key: value for key, value in os.environ.items() if not key.upper().endswith(secret_suffixes)}
-        process = await asyncio.create_subprocess_exec(executable, *command.command[1:], cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
+        env = self._safe_environment()
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+        process = await asyncio.create_subprocess_exec(executable, *command.command[1:], cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, creationflags=creationflags)
+        self._running[request_id] = process
+        self._cancel_events[request_id] = cancel_event
         started = perf_counter()
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=command.timeout_seconds)
-        except asyncio.TimeoutError as exc:
-            if os.name == "nt":
-                taskkill = shutil.which("taskkill")
-                if taskkill:
-                    subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
-            else:
-                process.kill()
-            await process.communicate()
-            raise AgentCommandError("Approved command timed out", code="command_timeout") from exc
+            communication = asyncio.create_task(process.communicate())
+            cancel_wait = asyncio.create_task(cancel_event.wait())
+            try:
+                done, _ = await asyncio.wait({communication, cancel_wait}, timeout=command.timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
+                if cancel_wait in done and cancel_event.is_set():
+                    await self._terminate(process)
+                    with suppress(asyncio.CancelledError):
+                        await communication
+                    return AgentCommandResult(command=command.command, exit_code=None, stdout="", stderr="Command cancelled", duration_ms=(perf_counter() - started) * 1000, cancelled=True)
+                if communication not in done:
+                    await self._terminate(process)
+                    communication.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await communication
+                    return AgentCommandResult(command=command.command, exit_code=None, stdout="", stderr="Approved command timed out", duration_ms=(perf_counter() - started) * 1000, timed_out=True)
+                stdout, stderr = communication.result()
+            except asyncio.CancelledError:
+                await self._terminate(process)
+                communication.cancel()
+                with suppress(asyncio.CancelledError):
+                    await communication
+                raise
+            finally:
+                cancel_wait.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_wait
+        finally:
+            self._running.pop(request_id, None)
+            self._cancel_events.pop(request_id, None)
         output_limit = self.max_output_chars
         decoded_stdout = stdout.decode("utf-8", errors="replace")
         decoded_stderr = stderr.decode("utf-8", errors="replace")
         truncated = len(decoded_stdout) > output_limit or len(decoded_stderr) > output_limit
         return AgentCommandResult(command=command.command, exit_code=process.returncode, stdout=decoded_stdout[:output_limit], stderr=decoded_stderr[:output_limit], duration_ms=(perf_counter() - started) * 1000, truncated=truncated)
+
+    async def _terminate(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        if os.name == "nt":
+            taskkill = shutil.which("taskkill")
+            if taskkill:
+                subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+            else:
+                process.kill()
+        else:
+            process.kill()
+        with suppress(Exception):
+            await asyncio.wait_for(process.wait(), timeout=5)
+
+    async def cancel(self, request_id: str) -> bool:
+        event = self._cancel_events.get(request_id)
+        if event is None:
+            return False
+        event.set()
+        return True
