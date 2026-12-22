@@ -46,6 +46,37 @@ class NormalizedResponse:
         }
 
 
+def _text_from_content(value: Any) -> str:
+    """Normalize OpenAI-compatible text content without exposing raw SDK objects."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    if isinstance(value, dict):
+        text = value.get("text") or value.get("content")
+        return text if isinstance(text, str) else ""
+    return ""
+
+
+def openai_message_text(message: Any) -> str:
+    """Extract only provider content intended for the user-facing answer.
+
+    Reasoning fields are deliberately excluded. They are internal/provider
+    reasoning, not a documented final-answer channel, and must never be
+    surfaced as the assistant's response.
+    """
+    content = _text_from_content(getattr(message, "content", None))
+    return content if content.strip() else ""
+
+
 class LLMAdapter(ABC):
     name = "unknown"
 
@@ -80,7 +111,7 @@ def _normalized_response(response: Any) -> NormalizedResponse:
         total_tokens=getattr(raw_usage, "total_tokens", 0) or 0,
     )
     return NormalizedResponse(
-        text=getattr(message, "content", "") or "",
+        text=openai_message_text(message),
         tool_calls=calls,
         usage=usage,
         finish_reason=getattr(choice, "finish_reason", None),
@@ -112,6 +143,8 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 "api_base": self.base_url,
                 "timeout": float(limits.get("timeout", 60)),
             }
+            if limits.get("max_tokens") is not None:
+                kwargs["max_tokens"] = int(limits["max_tokens"])
             if limits.get("response_format"):
                 kwargs["response_format"] = limits["response_format"]
             if tools:

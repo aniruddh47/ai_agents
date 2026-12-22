@@ -7,6 +7,7 @@ from backend.core.exceptions import ModelTimeoutError, ProviderError
 from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.core.security import redact_secrets
 from .errors import classify_provider_error
+from .adapters import openai_message_text
 
 from .base_provider import BaseProvider
 
@@ -37,6 +38,8 @@ class GroqProvider(BaseProvider):
             kwargs["tools"] = request.tools
         if request.tool_choice:
             kwargs["tool_choice"] = request.tool_choice
+        if request.max_tokens is not None:
+            kwargs["max_tokens"] = int(request.max_tokens)
 
         try:
             # LiteLLM's async transport is unreliable under Uvicorn's Windows
@@ -63,7 +66,7 @@ class GroqProvider(BaseProvider):
 
         choice = response.choices[0]
         message = getattr(choice, "message", None)
-        content = getattr(message, "content", "") or ""
+        content = openai_message_text(message)
         tool_calls = []
         for call in getattr(message, "tool_calls", None) or []:
             tool_calls.append(call.model_dump() if hasattr(call, "model_dump") else dict(call))

@@ -130,7 +130,7 @@ class Settings(BaseSettings):
     anthropic_live_calls_enabled: bool = False
     anthropic_model_routing: str = "auto"
     anthropic_opus_require_approval: bool = True
-    anthropic_cross_provider_fallback: bool = False
+    anthropic_cross_provider_fallback: bool = True
     anthropic_max_request_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
     anthropic_max_session_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
     anthropic_max_daily_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)

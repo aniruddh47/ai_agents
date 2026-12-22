@@ -102,7 +102,7 @@ class EditService:
                         messages,
                         profile="sonnet",
                         response_format={"type": "json_object"},
-                        allow_fallback=False,
+                        allow_fallback=True,
                     )
                 except Exception as exc:
                     code = getattr(exc, "code", "")
@@ -113,7 +113,7 @@ class EditService:
                             response = await self.gateway.complete(
                                 messages,
                                 profile="sonnet",
-                                allow_fallback=False,
+                                allow_fallback=True,
                             )
                             parsed = self._parse_json_text(response.content)
                             response = response.model_copy(update={"structured_data": parsed})

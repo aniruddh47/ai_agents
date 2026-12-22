@@ -153,7 +153,7 @@ async def run_worker(run_id: str) -> int:
             budgets=state.get("budgets"),
             profile=str(state.get("model_profile", "auto")),
             allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-            allow_fallback=False,
+            allow_fallback=True,
         )
         if result.provider_error and result.next_retry_at:
             state["status"] = "waiting_for_provider"

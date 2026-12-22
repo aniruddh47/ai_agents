@@ -13,5 +13,5 @@
     "types": ["node", "vscode"]
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["node_modules", "dist", "webview"]
+  "exclude": ["nopde_modules", "dist", "webview"]
 }

@@ -21,7 +21,7 @@ def build_development_graph(gateway: Any, model_profile: str = MODEL_PROFILE) ->
         response = await gateway.complete(
             state["messages"],
             profile=model_profile,
-            allow_fallback=False,
+            allow_fallback=True,
         )
         return {
             "answer": response.content,

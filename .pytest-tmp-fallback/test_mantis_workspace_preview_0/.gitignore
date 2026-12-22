@@ -1,0 +1,3 @@
+ignored-folder
+*.log
+!keep.log

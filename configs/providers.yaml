@@ -9,16 +9,16 @@ providers:
     supports_tools: true
     approved_for_repo_code: true
     priority: 10
-  # Retained for other platform agents and migration compatibility. No Mantis
-  # Development Agent profile points at this provider.
+  # Real secondary provider. It is eligible for repository-code fallback after
+  # the configured primary provider fails.
   - name: groq
     base_url: https://api.groq.com/openai/v1
     api_key_env: GROQ_API_KEY
     models:
-      - qwen/qwen3.8-27b
       - openai/gpt-oss-20b
+      - qwen/qwen3.8-27b
     supports_tools: true
-    approved_for_repo_code: false
+    approved_for_repo_code: true
     priority: 100
   - name: openai_compatible
     base_url: ""

@@ -385,7 +385,7 @@ def create_app(
     ) -> dict:
         try:
             response = await runtime_gateway.complete(
-                [{"role": "user", "content": payload.prompt}], profile=payload.profile, allow_fallback=False
+                [{"role": "user", "content": payload.prompt}], profile=payload.profile, allow_fallback=True
             )
         except FrameworkError as exc:
             error_status = (

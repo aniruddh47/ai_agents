@@ -642,7 +642,7 @@ def test_mantis_edit_workflow_supports_reject_create_partial_apply_and_undo(tmp_
     body = proposal.json()
     assert body["progress"][-1] == "Completed proposal"
     assert body["changes"][0]["additions"] == 1
-    assert gateway.calls[0]["allow_fallback"] is False
+    assert gateway.calls[0]["allow_fallback"] is True
 
     rejected = client.post("/api/v1/development/edit/multi-edit/reject", json={"paths": ["main.py"]})
     assert rejected.status_code == 200

@@ -155,7 +155,7 @@ class IntentRouter:
     async def _model_classify(self, text: str, prior_messages: list[dict[str, str]], profile: str) -> IntentDecision:
         messages = [{"role": "system", "content": "Classify without tools. Return JSON with intent, task_kind, reason, question, options, control, scope, language, read_only, confidence and requires_context. intent must be chat, question, small_edit, multi_step_task or ambiguous. Never claim changes or test results."}, *[{"role": item.get("role", "user"), "content": redact_secrets(item.get("content", ""))[:2_000]} for item in prior_messages[-6:]], {"role": "user", "content": redact_secrets(text)}]
         try:
-            response = await self.gateway.complete(messages, profile=profile, response_format={"type": "json_object"}, allow_fallback=False)
+            response = await self.gateway.complete(messages, profile=profile, response_format={"type": "json_object"}, allow_fallback=True)
             raw: Any = response.structured_data
             if raw is None:
                 raw_text = response.content.strip()

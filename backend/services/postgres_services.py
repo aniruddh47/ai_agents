@@ -313,21 +313,8 @@ class PostgresMemoryService:
         )
         try:
             response = await gateway.complete(
-                [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": f"Current project memory:\n{self.read(workspace_id)[0][:MAX_MEMORY_CONTEXT_CHARS]}"},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Task:\n{task[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
-                            f"Answer:\n{answer[:MAX_MEMORY_CONTEXT_CHARS]}\n\n"
-                            f"Context:\n{context[:MAX_MEMORY_CONTEXT_CHARS]}"
-                        ),
-                    },
-                ],
-                profile=profile,
-                response_format={"type": "json_object"},
-                allow_fallback=False,
+                [{"role": "system", "content": prompt}, {"role": "user", "content": f"Task:\n{task[:12000]}\nAnswer:\n{answer[:12000]}\nContext:\n{context[:12000]}"}],
+                profile=profile, response_format={"type": "json_object"}, allow_fallback=True,
             )
             raw = response.structured_data
             if raw is None:
