@@ -25,6 +25,7 @@ from backend.services.workspace_service import WorkspaceService
 from backend.services.code_index_service import CodeIndexService
 from backend.services.run_store import RunStore
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
+from backend.services.tool_output_compression import compact_tool_output
 
 AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
 MAX_STEPS = 14
@@ -274,8 +275,10 @@ class AgentLoop:
         profile: str = AGENT_PROFILE,
         allowed_scope: list[str] | None = None,
         allow_fallback: bool = False,
+        session_id: str | None = None,
     ) -> LoopResult:
         started = perf_counter()
+        metrics_session_id = session_id or task_id
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
         user = f"Task:\n{redact_secrets(task)}"
         if context:
@@ -314,6 +317,7 @@ class AgentLoop:
         budget_reason: str | None = None
         read_hashes: dict[str, str] = {}
         read_cache: dict[str, dict[str, Any]] = {}
+        seen_tool_outputs: dict[str, str] = {}
 
         for step in range(step_limit):
             if is_cancelled():
@@ -326,13 +330,50 @@ class AgentLoop:
                     {"role": "user", "content": "Step limit almost reached. Finish now: call finish with a summary."}
                 )
 
-            response = await self.gateway.complete(
-                self._compact_messages(messages),
-                profile=profile,
-                tools=tools,
-                tool_choice="auto",
-                allow_fallback=False,
-            )
+            self._worker_test_hook("before_model_call")
+            try:
+                response = await self.gateway.complete(
+                    messages,
+                    profile=profile,
+                    tools=tools,
+                    tool_choice="auto",
+                    allow_fallback=allow_fallback,
+                    limits={
+                        "workspace_id": workspace_id, "session_id": metrics_session_id, "task": task,
+                        "context_budgets": limits.get("context_budgets"),
+                    },
+                    checkpoint_callback=(
+                        (lambda model_id, reason: self.run_store.checkpoint(
+                            task_id, f"{reason}:{model_id}", len(messages), staged
+                        ))
+                        if self.run_store is not None
+                        else None
+                    ),
+                )
+            except ProviderError as exc:
+                if exc.code == "waiting_for_provider" or (
+                    getattr(exc, "category", "") == "rate_limited"
+                    and (getattr(exc, "retry_after_seconds", 0) or 0) > 60
+                ):
+                    retry_at = getattr(exc, "next_retry_at", None)
+                    if self.run_store is not None:
+                        self.run_store.checkpoint(task_id, "waiting_for_provider", len(messages), staged)
+                        self.run_store.set_status(task_id, "waiting_for_provider", phase="provider retry scheduled", error=str(exc))
+                        self.run_store.append_event(task_id, "provider_waiting", {"error": str(exc), "next_retry_at": retry_at})
+                    return LoopResult(
+                        "Waiting for provider before retrying.",
+                        self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
+                        model_used,
+                        provider_error=str(exc),
+                        next_retry_at=retry_at,
+                        usage=usage,
+                        latency_ms=(perf_counter() - started) * 1000,
+                        model_calls=calls,
+                        tool_calls=tool_call_count,
+                        checklist=checklist,
+                        read_hashes=read_hashes,
+                    )
+                raise
             calls += 1
             model_used = response.model_used
             for key, value in response.usage.model_dump().items():
@@ -363,6 +404,7 @@ class AgentLoop:
                 call_id = call.get("id") or f"call_{step}_{index}"
                 raw_args = function.get("arguments") or "{}"
                 error_key = ""
+                args: dict[str, Any] = {}
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     if not isinstance(args, dict):
@@ -431,11 +473,22 @@ class AgentLoop:
                         self._worker_test_hook("after_edit_file_applied" if name == "edit_file" and not error_key else "after_action_result")
                     if error_key:
                         repeated_failures[error_key] = repeated_failures.get(error_key, 0) + 1
+                compacted_result, reduction = compact_tool_output(
+                    name, result, seen_hashes=seen_tool_outputs, max_chars=MAX_TOOL_CHARS,
+                    relevance=" ".join([task, *(str(value)[:200] for value in args.values())]),
+                )
+                metrics = getattr(self.gateway, "optimization_metrics", None)
+                if metrics is not None:
+                    metrics.record_tool_output(
+                        result, compacted_result, workspace_id=workspace_id,
+                        session_id=metrics_session_id, duplicate_tokens=reduction["duplicate_tokens"],
+                        truncated_tokens=reduction["truncated_tokens"],
+                    )
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": json.dumps(result, ensure_ascii=False)[:MAX_TOOL_CHARS],
+                        "content": compacted_result if isinstance(compacted_result, str) else json.dumps(compacted_result, ensure_ascii=False, separators=(",", ":")),
                     }
                 )
                 if self.run_store is not None:
@@ -591,7 +644,9 @@ class AgentLoop:
             if name == "read_file":
                 progress.append(f"Reading {path}")
                 if read_hashes is not None and path not in read_hashes:
-                    original, _ = self.workspace_service.read_file(workspace_id, path)
+                    target = self.workspace_service.safe_path(workspace_id, path, must_exist=True)
+                    with target.open("r", encoding="utf-8", newline="") as source:
+                        original = source.read()
                     read_hashes[path] = content_hash(original)
                 content = self._current(workspace_id, staged, path)
                 if content is None:

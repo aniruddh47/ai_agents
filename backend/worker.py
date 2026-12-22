@@ -70,12 +70,20 @@ async def run_worker(run_id: str) -> int:
     postgres = PostgresDatabase(settings) if settings.database_backend == "postgresql" else None
     code_index = PostgresCodeIndexService(workspace, postgres) if postgres else CodeIndexService(
         workspace,
-        state.get("code_index_db_path") or Path(str(store.db_path) + ".code-index.sqlite3"),
+        state.get("code_index_db_path") or Path(str(store.db_path) + f".{run_id}.code-index.sqlite3"),
     )
-    try:
-        code_index.refresh(workspace_id)
-    except Exception:
-        pass
+    # Index refresh is useful context, but it must not delay worker startup or
+    # approval-state publication when several isolated workers start together.
+    # AgentLoop continues to use the same authoritative index service; the
+    # refresh runs in a bounded background thread and is never an execution
+    # permission boundary.
+    async def refresh_index() -> None:
+        try:
+            await asyncio.to_thread(code_index.refresh, workspace_id)
+        except Exception:
+            pass
+
+    index_refresh_task = asyncio.create_task(refresh_index())
     loop = AgentLoop(gateway, workspace, edit_service, git_service=git_service, run_store=store, code_index=code_index)
     progress = state.setdefault("progress", ["Worker started"])
     state["status"] = "running"
@@ -196,6 +204,9 @@ async def run_worker(run_id: str) -> int:
         heartbeat_stop.set()
         heartbeat_task.cancel()
         await asyncio.gather(heartbeat_task, return_exceptions=True)
+        if not index_refresh_task.done():
+            index_refresh_task.cancel()
+        await asyncio.gather(index_refresh_task, return_exceptions=True)
 
 
 def main() -> None:

@@ -138,7 +138,7 @@ class IntentRouter:
     @classmethod
     def _language(cls, text: str) -> Literal["english", "hindi", "hinglish", "other"]:
         devanagari = sum("\u0900" <= char <= "\u097f" for char in text)
-        hindi_markers = re.findall(r"\b(ye|isme|isko|kya|kaise|kyu|batao|bhai|sirf|pehle|hua|nahi|nahin|badlo|hatao)\b", text, re.I)
+        hindi_markers = re.findall(r"\b(ye|isme|isko|kya|kaise|kyu|batao|bhai|sirf|pehle|hua|nahi|nahin|badlo|hatao|aur|me|banao|karo|jodo|chahiye)\b", text, re.I)
         if devanagari:
             return "hindi"
         if hindi_markers and re.search(r"[a-zA-Z]", text):

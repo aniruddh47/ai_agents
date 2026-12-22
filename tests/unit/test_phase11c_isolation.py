@@ -45,6 +45,7 @@ def test_non_git_copy_respects_ignored_and_sensitive_files(tmp_path):
     (tmp_path / "nested/keep.txt").write_text("safe", encoding="utf-8")
     manager = RunWorkspaceManager(tmp_path.parent / "isolated-runs")
     run = manager.prepare("copy-test", tmp_path)
+    assert run.is_git_worktree is False
     assert not (run.path / "ignored.txt").exists()
     assert not (run.path / ".env").exists()
     assert (run.path / "nested/keep.txt").exists()

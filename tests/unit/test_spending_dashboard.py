@@ -37,5 +37,10 @@ def test_spending_snapshot_contains_persistent_usage_dashboard(tmp_path):
     assert len(snapshot["request_history"]) == 2
     assert snapshot["request_history"][0]["status"] in {"failed", "succeeded"}
     assert snapshot["remaining_demo_budget_usd"] != "0.50000000"
-    assert snapshot["estimated_remaining_purchased_credits_usd"] != "20.00000000"
+    assert snapshot["provider_balance_available"] is False
+    assert snapshot["estimated_remaining_purchased_credits_usd"] is None
+    assert snapshot["purchased_credit_reference_usd"] is None
+    assert snapshot["session_usage"]["total_tokens"] == 150
+    assert snapshot["today_usage"]["total_tokens"] == 150
+    assert snapshot["month_usage"]["total_tokens"] == 150
 

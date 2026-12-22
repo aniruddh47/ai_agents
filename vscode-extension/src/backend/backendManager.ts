@@ -128,7 +128,12 @@ export class BackendManager implements vscode.Disposable {
     }
 
     const installation = this.installationDirectory();
-    this.log(`Resolved backend root: ${installation}`);
+    this.log(`Resolved backend root: ${installation || "not configured"}`);
+    if (!installation || !existsSync(join(installation, "backend", "main.py"))) {
+      const message = "Mantis backend is not configured. Set the trusted 'Mantis: Backend Installation Directory' setting to the backend repository.";
+      this.setStatus({ state: "configuration-required", url: this.configUrl(), owned: false, offlineTestMode: this.offlineMode(), message });
+      throw new Error(message);
+    }
     const python = this.pythonPath(installation);
     this.log(`Resolved Python executable: ${python}`);
     if (!existsSync(installation)) {
@@ -452,6 +457,12 @@ export class BackendManager implements vscode.Disposable {
   private installationDirectory(): string {
     const configured = String(this.configuration("installationDirectory", "")).trim();
     if (configured) return resolve(configured);
+    const environmentConfigured = String(process.env.MANTIS_BACKEND_INSTALLATION_DIRECTORY ?? process.env.MANTIS_BACKEND_ROOT ?? "").trim();
+    if (environmentConfigured) return resolve(environmentConfigured);
+
+    // A development checkout contains the backend beside the extension. An
+    // installed VSIX does not, so never guess from the user's workspace or
+    // arbitrary extension-storage parents.
     let candidate = resolve(dirname(this.context.extensionPath));
     for (let depth = 0; depth < 5; depth += 1) {
       if (existsSync(join(candidate, "backend", "main.py"))) return candidate;
@@ -459,7 +470,7 @@ export class BackendManager implements vscode.Disposable {
       if (parent === candidate) break;
       candidate = parent;
     }
-    return resolve(dirname(this.context.extensionPath));
+    return "";
   }
   private pythonPath(installation: string): string {
     const configured = String(this.configuration("pythonPath", "")).trim();

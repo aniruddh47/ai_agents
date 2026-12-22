@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     anthropic_max_session_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
     anthropic_max_daily_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
     anthropic_max_total_cost_usd: Decimal = Field(default=Decimal("0"), ge=0)
+    purchased_credit_reference_usd: Decimal | None = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices("MANTIS_PURCHASED_CREDIT_REFERENCE_USD", "purchased_credit_reference_usd"),
+    )
     anthropic_prompt_caching_enabled: bool = False
     anthropic_prompt_cache_min_tokens: int = Field(default=1_000, ge=0)
     allow_paid_models: bool = False

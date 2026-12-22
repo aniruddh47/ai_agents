@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any, TypedDict
 
@@ -14,6 +15,7 @@ from backend.agents.development.schemas import ChangeSet, ProposedChange
 from backend.core.exceptions import FrameworkError, InvalidModelResponseError
 from backend.providers.model_gateway import ModelGateway
 from backend.services.checkpoint_service import content_hash
+from backend.services.edit_proposal_store import EditProposalStore
 from backend.services.workspace_service import WorkspaceService
 from backend.core.security import redact_secrets
 
@@ -42,11 +44,12 @@ class EditService:
 
     _binary_suffixes = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".exe", ".dll"}
 
-    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService):
+    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, proposal_store: EditProposalStore | None = None):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.proposals: dict[str, ChangeSet] = {}
         self.workspace_for_task: dict[str, str] = {}
+        self.proposal_store = proposal_store
         self.graph = self._build_graph()
 
     @staticmethod
@@ -149,7 +152,8 @@ class EditService:
 
             changes, validation_results = self._validate_changes(state["workspace_id"], model_set.changes)
             if not changes:
-                return {"errors": ["The model returned no usable file changes."], "progress": [*state.get("progress", []), "Validating changes"]}
+                message = "Offline MockProvider has no matching deterministic edit fixture. Try one of the documented fixture tasks or configure a live provider." if model_set.summary == "Offline MockProvider limitation" else "The model returned no usable file changes."
+                return {"errors": [message], "progress": [*state.get("progress", []), "Validating changes"]}
             change_set = ChangeSet(
                 task_id=state["task_id"],
                 workspace_id=state["workspace_id"],
@@ -202,8 +206,22 @@ class EditService:
                 errors.append("duplicate change path")
             seen.add(normalized)
             change.path = normalized
+            dependencies: list[str] = []
+            for dependency in change.depends_on:
+                dependency = dependency.replace("\\", "/")
+                while dependency.startswith("./"):
+                    dependency = dependency[2:]
+                if not dependency or dependency.startswith("/") or any(part in {"", ".", ".."} for part in dependency.split("/")):
+                    errors.append("dependency paths must be normalized workspace-relative paths")
+                elif dependency == normalized:
+                    errors.append("a change cannot depend on itself")
+                elif dependency not in dependencies:
+                    dependencies.append(dependency)
+            change.depends_on = dependencies
             try:
                 path = self.workspace_service.safe_path(workspace_id, normalized)
+                if self.workspace_service.is_edit_protected(normalized):
+                    errors.append("generated, dependency, or repository-internal paths cannot be edited")
                 if self.workspace_service._is_sensitive(path):
                     errors.append("sensitive or credential files cannot be modified")
                 if path.suffix.lower() in self._binary_suffixes:
@@ -219,7 +237,8 @@ class EditService:
                     errors.append("target is a directory")
                 if exists and path.is_file():
                     try:
-                        original = path.read_text(encoding="utf-8")
+                        with path.open("r", encoding="utf-8", newline="") as source:
+                            original = source.read()
                     except UnicodeDecodeError:
                         errors.append("binary or non-UTF-8 modifications are not supported")
                     else:
@@ -235,9 +254,43 @@ class EditService:
             except FrameworkError as exc:
                 errors.append(str(exc))
             change.validation_errors = list(dict.fromkeys(errors))
+            change.proposed_hash = content_hash(change.proposed_content)
             change.validation_status = "invalid" if errors else "valid"
             validation_results.append(f"{change.path}: {'; '.join(errors) if errors else 'valid'}")
             validated.append(change)
+        proposed_paths = {change.path for change in validated}
+        for change in validated:
+            missing = [dependency for dependency in change.depends_on if dependency not in proposed_paths]
+            if missing:
+                message = "required dependency is not included in this proposal: " + ", ".join(missing)
+                change.validation_errors.append(message)
+                change.validation_status = "invalid"
+                validation_results.append(f"{change.path}: {message}")
+        graph = {change.path: [dependency for dependency in change.depends_on if dependency in proposed_paths] for change in validated}
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        cyclic: set[str] = set()
+
+        def visit(path: str, trail: list[str]) -> None:
+            if path in visiting:
+                cyclic.update(trail[trail.index(path):])
+                return
+            if path in visited:
+                return
+            visiting.add(path)
+            for dependency in graph[path]:
+                visit(dependency, [*trail, dependency])
+            visiting.remove(path)
+            visited.add(path)
+
+        for path in graph:
+            visit(path, [path])
+        for change in validated:
+            if change.path in cyclic:
+                message = "cyclic change dependencies cannot be approved"
+                change.validation_errors.append(message)
+                change.validation_status = "invalid"
+                validation_results.append(f"{change.path}: {message}")
         return validated, validation_results
 
     @staticmethod
@@ -257,6 +310,35 @@ class EditService:
         if state.get("errors") or not state.get("change_set"):
             raise InvalidModelResponseError(state.get("errors", ["Unable to generate a valid change set"])[0])
         change_set = state["change_set"]
-        self.proposals[task_id] = change_set
-        self.workspace_for_task[task_id] = workspace_id
         return change_set
+
+    def contains_task(self, task_id: str) -> bool:
+        return task_id in self.proposals or bool(self.proposal_store and self.proposal_store.contains_task(task_id))
+
+    def register(self, proposal: ChangeSet) -> None:
+        root = self.workspace_service.root_for(proposal.workspace_id)
+        proposal.modified_at = datetime.now(timezone.utc)
+        if self.proposal_store:
+            self.proposal_store.save(proposal, root)
+        self.proposals[proposal.task_id] = proposal
+        self.workspace_for_task[proposal.task_id] = proposal.workspace_id
+
+    def restore_for_workspace(self, workspace_id: str, conversation_id: str | None) -> list[ChangeSet]:
+        root = self.workspace_service.root_for(workspace_id)
+        if not self.workspace_service.is_trusted(workspace_id) or not conversation_id or not self.proposal_store:
+            return []
+        restored = self.proposal_store.load_for_workspace(workspace_id, root, conversation_id)
+        for proposal in restored:
+            self.register(proposal)
+        return restored
+
+    def restore_task_for_workspace(self, workspace_id: str, task_id: str) -> ChangeSet | None:
+        root = self.workspace_service.root_for(workspace_id)
+        if not self.workspace_service.is_trusted(workspace_id):
+            return None
+        proposal = self.proposals.get(task_id)
+        if proposal is None or proposal.workspace_id != workspace_id:
+            proposal = self.proposal_store.load_task_for_workspace(task_id, workspace_id, root) if self.proposal_store else None
+        if proposal is not None:
+            self.register(proposal)
+        return proposal

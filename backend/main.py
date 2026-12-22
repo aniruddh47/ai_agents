@@ -26,9 +26,11 @@ from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
 from backend.services.code_runner import CodeRunner
 from backend.services.execution_service import ExecutionService
+from backend.services.agent_execution_service import AgentExecutionService, AgentExecutionStore
 from backend.services.task_service import TaskService
 from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
+from backend.services.edit_proposal_store import EditProposalStore
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.run_store import RunStore
@@ -46,6 +48,8 @@ from backend.services.agent_task_store import AgentTaskStore
 from backend.services.code_index_service import CodeIndexService
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.services.memory_service import MemoryService
+from backend.services.optimization_metrics import OptimizationMetrics
+from backend.services.planning_service import PlanningService, PlanningStore
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
@@ -109,7 +113,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, worker_mode: bool | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, planning_db_path: str | Path | None = None, agent_execution_db_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     # Extension-managed offline sessions must use the deterministic provider in
@@ -150,6 +154,9 @@ def create_app(
     app.add_middleware(LocalSessionMiddleware, session_token=session_token, allowed_origins=allowed_origins)
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
+    optimization_metrics = OptimizationMetrics()
+    runtime_gateway.optimization_metrics = optimization_metrics
+    app.state.optimization_metrics = optimization_metrics
     app.state.model_router = getattr(runtime_gateway, "model_router", None)
     app.state.spending_manager = getattr(runtime_gateway, "spending_manager", None)
     app.state.registry = build_registry(runtime_gateway, development_agent)
@@ -158,7 +165,21 @@ def create_app(
     app.state.execution_service = ExecutionService(workspace_service)
     app.state.task_service = TaskService(workspace_service)
     app.state.checkpoint_service = CheckpointService(workspace_service, checkpoint_storage_path)
-    app.state.edit_service = EditService(runtime_gateway, workspace_service)
+    if edit_proposal_db_path is None:
+        if gateway is not None:
+            edit_proposal_db_path = ":memory:"
+        else:
+            preferred_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "edit-proposals.sqlite3"
+            try:
+                app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(preferred_path))
+            except OSError:
+                # Match CheckpointService's app-local fallback for managed
+                # environments where LocalAppData is not writable. Keep a
+                # stable filename so proposals survive ordinary restarts.
+                fallback_path = Path(tempfile.gettempdir()) / "Mantis" / "edit-proposals.sqlite3"
+                app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(fallback_path))
+    if not hasattr(app.state, "edit_service"):
+        app.state.edit_service = EditService(runtime_gateway, workspace_service, EditProposalStore(edit_proposal_db_path))
     app.state.git_service = GitService(workspace_service, app.state.checkpoint_service)
     code_index = PostgresCodeIndexService(workspace_service, postgres) if postgres else CodeIndexService(workspace_service, code_index_db_path)
     memory_service = PostgresMemoryService(workspace_service, postgres) if postgres else MemoryService(workspace_service, memory_db_path)
@@ -196,7 +217,7 @@ def create_app(
     app.state.code_index = code_index
     app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)
     app.state.memory_service = memory_service
-    app.state.context_service = ContextService(workspace_service, app.state.code_index)
+    app.state.context_service = ContextService(workspace_service, app.state.code_index, optimization_metrics)
     app.state.context_service.set_memory_service(app.state.memory_service)
     app.state.productivity_service = ProductivityService(workspace_service)
     app.state.history_service = (
@@ -216,6 +237,28 @@ def create_app(
     )
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
+    if gateway is not None and planning_db_path is None:
+        planning_db_path = Path(tempfile.gettempdir()) / f"mantis-test-plans-{secrets.token_hex(8)}.sqlite3"
+    app.state.planning_store = PlanningStore(planning_db_path)
+    app.state.planning_service = PlanningService(
+        workspace_service,
+        app.state.context_service,
+        app.state.intent_router,
+        app.state.agent_service.loop,
+        app.state.conversation_service,
+        app.state.planning_store,
+    )
+    if gateway is not None and agent_execution_db_path is None:
+        agent_execution_db_path = Path(tempfile.gettempdir()) / f"mantis-test-executions-{secrets.token_hex(8)}.sqlite3"
+    app.state.agent_execution_store = AgentExecutionStore(agent_execution_db_path)
+    app.state.agent_execution_service = AgentExecutionService(
+        workspace_service,
+        app.state.context_service,
+        app.state.planning_service,
+        app.state.agent_service.loop,
+        app.state.edit_service,
+        app.state.agent_execution_store,
+    )
     app.state.startup_ready = False
     app.include_router(development_router)
 
@@ -232,6 +275,8 @@ def create_app(
     async def stop_agent_supervisor() -> None:
         await app.state.index_coordinator.shutdown()
         await app.state.agent_service.shutdown()
+        app.state.agent_execution_service.close()
+        app.state.planning_service.close()
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
