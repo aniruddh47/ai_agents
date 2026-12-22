@@ -204,6 +204,11 @@ export class BackendManager implements vscode.Disposable {
       env.ANTHROPIC_CROSS_PROVIDER_FALLBACK = "false";
       env.MANTIS_WORKER_PROVIDER = "mock";
       env.MANTIS_OFFLINE_MODE = "1";
+    } else {
+      // A previous offline launch must never leak its mock-provider switch into
+      // a live restart. The live backend owns provider selection from .env.
+      delete env.MANTIS_OFFLINE_MODE;
+      delete env.MANTIS_WORKER_PROVIDER;
     }
     env.MANTIS_RUNTIME_INSTANCE_ID = claim.record.runtimeId;
     env.MANTIS_RUNTIME_PROTOCOL_VERSION = claim.record.protocolVersion;
@@ -441,7 +446,7 @@ export class BackendManager implements vscode.Disposable {
   }
 
   private mode(): "managed" | "existing" { return String(this.configuration<string>("mode", "managed")) === "existing" ? "existing" : "managed"; }
-  private offlineMode(): boolean { return this.configuration("offlineTestMode", true); }
+  private offlineMode(): boolean { return this.configuration("offlineTestMode", false); }
   private automaticRestart(): boolean { return this.configuration("automaticRestart", true); }
   private maxRestartAttempts(): number { return this.configuration("maxAutomaticRestartAttempts", 3); }
   public startupDeadlineMs(): number { return Math.max(1_000, Number(this.configuration("startupTimeoutSeconds", 60)) * 1_000); }

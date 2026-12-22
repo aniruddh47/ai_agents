@@ -1,4 +1,7 @@
 {
     "python.terminal.useEnvFile": true,
-    "postman.settings.dotenv-detection-notification-visibility": false
+    "postman.settings.dotenv-detection-notification-visibility": false,
+    "mantis.backend.offlineTestMode": false,
+    "mantis.backend.mode": "managed",
+    "mantis.backend.installationDirectory": "D:\\ai_agents"
 }

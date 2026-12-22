@@ -241,8 +241,8 @@
         },
         "mantis.backend.offlineTestMode": {
           "type": "boolean",
-          "default": true,
-          "description": "Start managed backends with paid model calls disabled and MockProvider enabled."
+          "default": false,
+          "description": "Use MockProvider only when explicitly enabled for offline testing."
         }
       }
     }

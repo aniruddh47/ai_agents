@@ -20,6 +20,7 @@ ERROR_CATEGORIES = {
     "model_not_found",
     "context_too_long",
     "malformed_tool_call",
+    "empty_response",
     "stream_interrupted",
     "budget",
     "configuration_error",

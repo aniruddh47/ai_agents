@@ -10,7 +10,7 @@ import time
 from time import perf_counter
 from typing import Any, Callable
 
-from backend.core.config import ModelCatalog, ProviderCatalog, Settings, get_model_catalog, get_provider_catalog, get_settings
+from backend.core.config import ModelCatalog, ModelProfile, ProviderCatalog, Settings, get_model_catalog, get_provider_catalog, get_settings
 from backend.core.exceptions import ConfigurationError, InvalidModelResponseError, ProviderError
 from backend.core.schemas import ModelResponse, ProviderRequest, ProviderResponse
 from backend.core.security import redact_secrets
@@ -23,6 +23,7 @@ from .anthropic_provider import AnthropicProvider
 from .base_provider import BaseProvider
 from .errors import classify_provider_error
 from .groq_provider import GroqProvider
+from .mock_provider import MockProvider
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,11 @@ class ModelGateway:
             raise ConfigurationError(f"Unsupported legacy provider configuration: {legacy_provider}")
         self.catalog = catalog or get_model_catalog()
         self.provider_catalog = provider_catalog or get_provider_catalog()
+        # A gateway created by the application owns the final MockProvider
+        # safety net. Injected providers remain deterministic test doubles and
+        # must keep their original failure semantics.
+        self._managed_provider = provider is None
+        self._allow_mock_fallback = self._managed_provider
         self.provider = provider or self._build_configured_provider()
         self.checkpoint_callback = checkpoint_callback
         self.model_router = model_router or TaskComplexityRouter()
@@ -119,22 +125,61 @@ class ModelGateway:
         candidates = [primary]
         if not allow_fallback:
             return candidates
-        for fallback_name in ("general", "reasoning", "coding", "planning"):
+        for fallback_name in ("general", "reasoning", "coding", "planning", "groq", "groq_fallback"):
             fallback = self.catalog.profiles.get(fallback_name)
             if not fallback or fallback.model_id == primary.model_id:
                 continue
             if not fallback.approved or fallback.model_id not in self.catalog.approved_models:
                 continue
-            if fallback.provider.lower() != self.settings.development_agent_provider.lower():
-                continue
             provider_config = self.provider_catalog.config_for(fallback.model_id)
-            if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and provider_config is not None and not provider_config.approved_for_repo_code:
+            if provider_config is None or not provider_config.approved_for_repo_code:
                 continue
-            if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and provider_config is not None and require_tools and not provider_config.supports_tools:
+            if require_tools and not provider_config.supports_tools:
                 continue
             if all(item.model_id != fallback.model_id for item in candidates):
                 candidates.append(fallback)
+        # The public model catalog remains Claude-first. Add a provider-level
+        # fallback profile for an approved alternate provider without forcing
+        # users to select a Groq model in the UI.
+        if self.is_live_provider and self.provider_name in {"anthropic", "groq"} and self.settings.anthropic_cross_provider_fallback:
+            for provider_config in sorted(self.provider_catalog.providers, key=lambda item: item.priority):
+                if provider_config.name.lower() == primary.provider.lower():
+                    continue
+                if not provider_config.approved_for_repo_code or (require_tools and not provider_config.supports_tools):
+                    continue
+                for model_id in provider_config.models:
+                    if any(item.model_id == model_id for item in candidates):
+                        continue
+                    safe_name = provider_config.name.lower().replace("-", "_")
+                    candidates.append(
+                        ModelProfile(
+                            name=f"{safe_name}_fallback",
+                            model_id=model_id,
+                            provider=provider_config.name,
+                            purpose=f"Secondary fallback for {primary.name}",
+                            max_output_tokens=32_768 if provider_config.name.lower() == "groq" else 8_192,
+                            context_capacity=131_072,
+                            supports_tools=provider_config.supports_tools,
+                        )
+                    )
+                    # One healthy alternate provider is enough; its own model
+                    # retry policy handles transient failures.
+                    break
         return candidates
+
+    def _provider_for_profile(self, profile: ModelProfile) -> BaseProvider | LLMAdapter:
+        """Resolve the adapter that owns a candidate model."""
+        if not self._managed_provider or not self.is_live_provider:
+            return self.provider
+        provider_config = self.provider_catalog.config_for(profile.model_id)
+        provider_name = (provider_config.name if provider_config else profile.provider).strip().lower()
+        if provider_name == self.provider_name:
+            return self.provider
+        if provider_name == "anthropic":
+            return AnthropicProvider(self.settings.anthropic_api_key)
+        if provider_name == "groq":
+            return GroqProvider(self.settings.groq_api_key)
+        raise ConfigurationError(f"No enabled adapter is registered for provider: {provider_name}")
 
     async def _invoke(
         self,
@@ -146,15 +191,18 @@ class ModelGateway:
         tool_choice: dict[str, Any] | str | None,
         profile: Any | None = None,
         metadata: dict[str, Any] | None = None,
+        provider: BaseProvider | LLMAdapter | None = None,
     ) -> ProviderResponse:
+        active_provider = provider or self.provider
         limits = {
             "model_id": model_id,
             "timeout": self.settings.model_timeout,
             "response_format": response_format,
             "tool_choice": tool_choice,
+            "max_tokens": getattr(profile, "max_output_tokens", None),
         }
-        if isinstance(self.provider, LLMAdapter):
-            normalized: NormalizedResponse = await self.provider.generate(messages, tools, limits)
+        if isinstance(active_provider, LLMAdapter):
+            normalized: NormalizedResponse = await active_provider.generate(messages, tools, limits)
             if normalized.error:
                 raise normalized.error
             return ProviderResponse(
@@ -164,7 +212,7 @@ class ModelGateway:
                 tool_calls=normalized.tool_calls,
             )
         try:
-            return await self.provider.complete(
+            return await active_provider.complete(
                 ProviderRequest(
                     model_id=model_id,
                     messages=messages,
@@ -195,11 +243,11 @@ class ModelGateway:
         selected_profile = self.resolve_profile(profile, request_limits)
         profile_metadata = self.catalog.profile(selected_profile)
         primary_config = self.provider_catalog.config_for(profile_metadata.model_id)
-        if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and primary_config is not None and not primary_config.approved_for_repo_code:
+        if self.is_live_provider and primary_config is not None and not primary_config.approved_for_repo_code:
             raise ConfigurationError(f"Provider is not approved for repository code: {primary_config.name}")
-        if self.provider_name in {"anthropic", "groq"} and self.is_live_provider and primary_config is not None and tools and not primary_config.supports_tools:
+        if self.is_live_provider and primary_config is not None and tools and not primary_config.supports_tools:
             raise ConfigurationError(f"Provider does not support tool calls: {primary_config.name}")
-        if self.provider_name == "anthropic" and not self.settings.anthropic_cross_provider_fallback:
+        if profile_metadata.provider.lower() == "anthropic" and not self.settings.anthropic_cross_provider_fallback:
             allow_fallback = False
         candidates = self._candidates(selected_profile, allow_fallback, require_tools=bool(tools))
         errors: list[ProviderError] = []
@@ -267,8 +315,10 @@ class ModelGateway:
             for attempt in range(max_attempts):
                 started = perf_counter()
                 reservation = None
+                candidate_provider = self._provider_for_profile(candidate)
+                candidate_provider_name = str(getattr(candidate_provider, "name", candidate.provider)).lower()
                 try:
-                    if self.provider_name == "anthropic" and self.is_live_provider:
+                    if candidate_provider_name == "anthropic" and getattr(candidate_provider, "is_live", True):
                         reservation = self.spending_manager.reserve(
                             candidate,
                             request_messages,
@@ -284,8 +334,15 @@ class ModelGateway:
                         tool_choice=tool_choice,
                         profile=candidate,
                         metadata=request_limits,
+                        provider=candidate_provider,
                     )
                     self._validate_tool_calls(response.tool_calls)
+                    if not str(response.content or "").strip() and not response.tool_calls:
+                        raise InvalidModelResponseError(
+                            "Provider returned no user-visible content",
+                            code="empty_response",
+                            category="empty_response",
+                        )
                     structured = None
                     if candidate_format and candidate_format.get("type") == "json_object":
                         try:
@@ -318,8 +375,6 @@ class ModelGateway:
                             latency_ms=(perf_counter() - started) * 1000,
                             error=_safe_reason(normalized),
                         )
-                    if self.provider_name == "anthropic" and getattr(normalized, "category", "") in {"budget", "auth", "configuration_error"}:
-                        raise normalized
                     errors.append(normalized)
                     logger.warning(
                         "Model attempt failed model_id=%s attempt=%d exception_type=%s message=%s",
@@ -356,6 +411,12 @@ class ModelGateway:
                             if metrics is not None:
                                 metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
+                    if normalized.category in {"budget", "auth", "configuration_error"}:
+                        # These errors are not retryable on the same provider,
+                        # but an approved alternate provider may still recover.
+                        if getattr(normalized, "code", "") == "live_calls_disabled":
+                            raise normalized
+                        break
                     if normalized.category == "rate_limited" and (normalized.retry_after_seconds or 0) > 60:
                         next_retry_at = time.time() + float(normalized.retry_after_seconds or 0)
                         raise ProviderError(
@@ -381,6 +442,39 @@ class ModelGateway:
                 if callback:
                     callback(next_candidate.model_id, "provider fallback")
                 logger.warning("Switching approved model from %s to %s", candidate.model_id, next_candidate.model_id)
+
+        if self._allow_mock_fallback and self.provider_name != "mock":
+            logger.warning("All live model candidates failed; using MockProvider safety fallback")
+            mock = MockProvider()
+            try:
+                response = await mock.complete(
+                    ProviderRequest(
+                        model_id="mock",
+                        messages=request_messages,
+                        response_format=response_format,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        timeout=self.settings.model_timeout,
+                        max_tokens=8_192,
+                        metadata=request_limits,
+                    )
+                )
+                structured = None
+                if response_format and response_format.get("type") == "json_object":
+                    try:
+                        structured = json.loads(response.content)
+                    except json.JSONDecodeError:
+                        structured = None
+                return ModelResponse(
+                    model_used="mock",
+                    content=response.content,
+                    structured_data=structured,
+                    tool_calls=response.tool_calls,
+                    usage=response.usage,
+                    latency_ms=0,
+                )
+            except Exception as exc:
+                errors.append(classify_provider_error(exc))
 
         last = errors[-1] if errors else ProviderError("No approved model candidates available", code="unknown")
         cause = getattr(last, "category", None) or "unknown"

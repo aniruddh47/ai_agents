@@ -58,11 +58,14 @@ class RunStore:
         connection = sqlite3.connect(self.db_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA journal_mode=WAL")
         return connection
 
     def _initialize(self) -> None:
         with self._lock, self._connect() as connection:
+            # WAL is a database-level setting. Configure it once during store
+            # initialization instead of reacquiring the journal lock on every
+            # short-lived polling or state-update connection.
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS runs (

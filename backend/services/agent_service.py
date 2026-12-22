@@ -256,7 +256,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=False,
+                allow_fallback=True,
             )
         except Exception as exc:
             if task_id not in self.cancelled:
@@ -360,7 +360,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=False,
+                allow_fallback=True,
             )
         except Exception as exc:
             state.update(status="failed", error=f"{getattr(exc, 'code', 'agent_failed')}: {exc}")
@@ -664,7 +664,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=False,
+                allow_fallback=True,
             )
         except Exception as exc:
             state["status"] = "failed"

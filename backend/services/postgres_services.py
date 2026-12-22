@@ -118,7 +118,7 @@ class PostgresMemoryService:
         try:
             response = await gateway.complete(
                 [{"role": "system", "content": prompt}, {"role": "user", "content": f"Task:\n{task[:12000]}\nAnswer:\n{answer[:12000]}\nContext:\n{context[:12000]}"}],
-                profile=profile, response_format={"type": "json_object"}, allow_fallback=False,
+                profile=profile, response_format={"type": "json_object"}, allow_fallback=True,
             )
             data = response.structured_data or json.loads(response.content or "{}")
             proposals: list[MemoryProposal] = []

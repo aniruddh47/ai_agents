@@ -272,7 +272,7 @@ class AgentLoop:
         initial_checklist: list[dict[str, str]] | None = None,
         profile: str = AGENT_PROFILE,
         allowed_scope: list[str] | None = None,
-        allow_fallback: bool = False,
+        allow_fallback: bool = True,
         session_id: str | None = None,
     ) -> LoopResult:
         started = perf_counter()
