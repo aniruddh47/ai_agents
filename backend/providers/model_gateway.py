@@ -56,11 +56,12 @@ class ModelGateway:
             raise ConfigurationError(f"Unsupported legacy provider configuration: {legacy_provider}")
         self.catalog = catalog or get_model_catalog()
         self.provider_catalog = provider_catalog or get_provider_catalog()
-        # A gateway created by the application owns the final MockProvider
-        # safety net. Injected providers remain deterministic test doubles and
-        # must keep their original failure semantics.
+        # Mock responses are reserved for explicit offline mode and injected
+        # test doubles. A failed live request must be visible to the caller;
+        # silently returning fixture text hides provider/configuration defects
+        # and produces misleading zero-token usage.
         self._managed_provider = provider is None
-        self._allow_mock_fallback = self._managed_provider
+        self._allow_mock_fallback = False
         self.provider = provider or self._build_configured_provider()
         self.checkpoint_callback = checkpoint_callback
         self.model_router = model_router or TaskComplexityRouter()

@@ -50,6 +50,20 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     assert chat.status_code == 200
     assert chat.json()["model_used"] == "openai/gpt-oss-20b"
 
+    coding = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "coding-flow", "task": "Add validation to main.py", "mode": "ask", "workspace_id": workspace_id, "current_file": "main.py"},
+    )
+    assert coding.status_code == 200
+    assert coding.json()["metadata"]["workflow"] == "propose_edit"
+
+    testing = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "testing-flow", "task": "Generate tests for main.py", "mode": "ask", "workspace_id": workspace_id, "current_file": "main.py"},
+    )
+    assert testing.status_code == 200
+    assert testing.json()["metadata"]["workflow"] == "generate_tests"
+
 
 def test_mantis_persistent_code_index_api(mock_gateway, tmp_path):
     (tmp_path / "main.py").write_text(
@@ -467,7 +481,6 @@ def test_mantis_agent_mode_inspects_and_waits_for_approval(tmp_path):
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('edited')"
 
 
-<<<<<<< HEAD
 def test_mantis_pending_agent_task_survives_backend_restart(tmp_path):
     (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
     task_database = tmp_path / "agent_tasks.sqlite3"
@@ -494,22 +507,10 @@ def test_mantis_pending_agent_task_survives_backend_restart(tmp_path):
         )
         for _ in range(100):
             state = first.get("/api/v1/development/agent/recover-agent").json()
-=======
-def test_mantis_agent_rejects_stale_real_workspace_before_apply(tmp_path):
-    (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
-    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway())) as client:
-        workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
-        started = client.post("/api/v1/development/agent/start", json={"task_id": "agent-stale", "workspace_id": workspace_id, "task": "Update output", "current_file": "main.py"})
-        assert started.status_code == 200
-        for _ in range(100):
-            state = client.get("/api/v1/development/agent/agent-stale").json()
->>>>>>> a52dd8dc11557d669fe4c7daba0bce812b1a63d8
             if state["status"] == "pending_approval":
                 break
             time.sleep(0.01)
         assert state["status"] == "pending_approval"
-<<<<<<< HEAD
-
     with TestClient(
         create_app(
             settings=Settings(),
@@ -564,13 +565,6 @@ def test_mantis_pending_plan_survives_backend_restart(tmp_path):
     assert recovered.status_code == 200
     assert recovered.json()["status"] == "pending_plan"
     assert recovered.json()["plan"]
-=======
-        (tmp_path / "main.py").write_text("print('external change')", encoding="utf-8")
-        conflict = client.post("/api/v1/development/agent/agent-stale/approve", json={"paths": []})
-        assert conflict.status_code == 409
-        assert conflict.json()["detail"]["code"] == "stale_change"
-        assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('external change')"
->>>>>>> a52dd8dc11557d669fe4c7daba0bce812b1a63d8
 
 
 def test_mantis_agent_partial_approval_rejection_and_undo(tmp_path):

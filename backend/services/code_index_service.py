@@ -316,7 +316,7 @@ class CodeIndexService:
         try:
             with self._lock, self._connect() as connection:
                 rows = connection.execute(
-                    "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
+                    "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM chunks c WHERE c.workspace_key=chunks_fts.workspace_key AND c.path=chunks_fts.path AND c.content=chunks_fts.content),1) AS line_start, bm25(chunks_fts) AS rank FROM chunks_fts WHERE chunks_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
                     (match, key, limit),
                 ).fetchall()
         except sqlite3.OperationalError:
@@ -328,13 +328,13 @@ class CodeIndexService:
                 with self._lock, self._connect() as fallback_connection:
                     fallback_match = " OR ".join(f'"{term.replace(chr(34), "")}"' for term in terms)
                     rows = fallback_connection.execute(
-                        "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM code_index_chunks c WHERE c.workspace_key=code_index_fts.workspace_key AND c.path=code_index_fts.path AND c.content=code_index_fts.content),1) AS line_start, bm25(code_index_fts) AS rank FROM code_index_fts WHERE code_index_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
+                        "SELECT path, content, COALESCE((SELECT MIN(c.line_start) FROM chunks c WHERE c.workspace_key=chunks_fts.workspace_key AND c.path=chunks_fts.path AND c.content=chunks_fts.content),1) AS line_start, bm25(chunks_fts) AS rank FROM chunks_fts WHERE chunks_fts MATCH ? AND workspace_key = ? ORDER BY rank LIMIT ?",
                         (fallback_match, key, min(500, max(limit * 8, limit))),
                     ).fetchall()
             except sqlite3.OperationalError:
                 with self._lock, self._connect() as fallback_connection:
                     rows = fallback_connection.execute(
-                        "SELECT path, content, line_start, 0 AS rank FROM code_index_chunks WHERE workspace_key = ? AND (" + " OR ".join("content LIKE ?" for _ in terms) + ") LIMIT ?",
+                        "SELECT path, content, line_start, 0 AS rank FROM chunks WHERE workspace_key = ? AND (" + " OR ".join("content LIKE ?" for _ in terms) + ") LIMIT ?",
                         (key, *(f"%{term}%" for term in terms), min(500, max(limit * 8, limit))),
                     ).fetchall()
         symbol_names: dict[str, list[tuple[str, int]]] = {}
@@ -344,7 +344,7 @@ class CodeIndexService:
                 path_clause = ",".join("?" for _ in paths)
                 symbol_clause = " OR ".join("lower(name) LIKE ?" for _ in terms)
                 symbol_rows = symbol_connection.execute(
-                    f"SELECT path, name, line FROM code_index_symbols WHERE workspace_key = ? AND path IN ({path_clause}) AND ({symbol_clause}) LIMIT 200",
+                    f"SELECT path, name, line FROM symbols WHERE workspace_key = ? AND path IN ({path_clause}) AND ({symbol_clause}) LIMIT 200",
                     (key, *paths, *(f"%{term}%" for term in terms)),
                 ).fetchall()
             for symbol in symbol_rows:
@@ -373,11 +373,17 @@ class CodeIndexService:
     def symbols(self, workspace_id: str, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
+        clauses = ["workspace_key = ?"]
+        values: list[Any] = [key]
+        if query.strip():
+            clauses.append("(name LIKE ? COLLATE NOCASE OR path LIKE ? COLLATE NOCASE)")
+            values.extend([f"%{query.strip()}%", f"%{query.strip()}%"])
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT path, name, kind, line, column_number AS column, signature, container "
-                f"FROM code_index_symbols WHERE {' AND '.join(clauses)} "
-                "ORDER BY CASE WHEN lower(name)=lower(?) THEN 0 WHEN lower(name) LIKE lower(?) THEN 1 ELSE 2 END, name, path, line LIMIT ?", [*values[:-1], query, f"%{query}%", values[-1]]
+                "SELECT path, name, kind, line, column AS column, signature, container "
+                f"FROM symbols WHERE {' AND '.join(clauses)} "
+                "ORDER BY CASE WHEN lower(name)=lower(?) THEN 0 WHEN lower(name) LIKE lower(?) THEN 1 ELSE 2 END, name, path, line LIMIT ?",
+                [*values, query, f"%{query}%", min(max(limit, 1), 500)],
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -389,7 +395,7 @@ class CodeIndexService:
         key = _workspace_key(root)
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT path, line_start, line_end, content FROM code_index_chunks "
+                "SELECT path, line_start, line_end, content FROM chunks "
                 "WHERE workspace_key = ? ORDER BY path, line_start", (key,)
             ).fetchall()
         by_path: dict[str, list[Any]] = {}

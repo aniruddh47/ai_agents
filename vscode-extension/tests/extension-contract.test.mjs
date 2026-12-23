@@ -38,7 +38,7 @@ test("managed backend is loopback-only, owned, and offline-safe", () => {
 });
 
 test("Edit Mode is wired through authenticated proposals and native read-only diffs", () => {
-  for (const command of ["mantis.editSelection", "mantis.editCurrentFile", "mantis.reviewPendingChanges", "mantis.acceptAllChanges", "mantis.rejectAllChanges", "mantis.undoLastEdit"]) {
+  for (const command of ["mantis.editSelection", "mantis.editCurrentFile", "mantis.generateTestsForActiveFile", "mantis.reviewPendingChanges", "mantis.acceptAllChanges", "mantis.rejectAllChanges", "mantis.undoLastEdit"]) {
     assert.ok(packageJson.contributes.commands.some((item) => item.command === command), `${command} is contributed`);
   }
   assert.match(clientSource, /\/api\/v1\/development\/edit\/propose/);
@@ -55,6 +55,15 @@ test("Edit Mode is wired through authenticated proposals and native read-only di
   assert.match(appSource, /Reject All/);
   assert.match(appSource, /insertAt = index \+ 1/);
   assert.match(appSource, /No files were modified\./);
+});
+
+test("test generation is available both after an approved edit and on demand", () => {
+  assert.match(extensionSource, /generateTestsForActiveFile/);
+  assert.match(viewSource, /proposeAutonomousTests/);
+  assert.match(viewSource, /runAutonomousTests/);
+  assert.match(viewSource, /Generated \$\{count\} test file/);
+  assert.match(clientSource, /\/tests\/autonomous\/propose/);
+  assert.match(clientSource, /\/tests\/autonomous\/.*\/run/);
 });
 
 test("proposal cards have one heading, actionable dependencies, and a compact applied summary", () => {

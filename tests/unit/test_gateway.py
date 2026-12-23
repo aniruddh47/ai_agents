@@ -92,12 +92,13 @@ class FailingThenMockProvider(BaseProvider):
 
 
 @pytest.mark.asyncio
-async def test_gateway_falls_back_to_second_approved_model(settings, catalog):
+async def test_gateway_never_returns_mock_text_after_a_provider_failure(settings, catalog):
     provider = FailingThenMockProvider(1, RateLimitError("limited"))
     gateway = ModelGateway(provider, settings=settings, catalog=catalog)
-    response = await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")
-    assert response.model_used == "openai/gpt-oss-20b"
-    assert [call.model_id for call in provider.calls] == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")
+    assert error.value.code == "all_approved_models_unavailable"
+    assert [call.model_id for call in provider.calls] == ["qwen/qwen3.8-27b"]
 
 
 @pytest.mark.asyncio

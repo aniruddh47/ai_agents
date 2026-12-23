@@ -59,18 +59,21 @@ class AutonomousTestingService:
         changed_paths: list[str],
         profile: str = "auto",
         conversation_id: str | None = None,
+        requirement: str | None = None,
     ) -> dict[str, Any]:
         root = self.workspace_service.root_for(workspace_id)
         discovered = self.test_explorer.discover(workspace_id)
         framework = discovered["framework"]
         if framework == "unknown":
-            return {
-                "workflow_id": None,
-                "framework": framework,
-                "status": "framework_unavailable",
-                "message": "No supported testing framework was detected. Approve a framework setup before test-file generation.",
-                "test_cases": [],
-            }
+            framework = self._bootstrap_framework(changed_paths)
+            if framework is None:
+                return {
+                    "workflow_id": None,
+                    "framework": "unknown",
+                    "status": "framework_unavailable",
+                    "message": "No executable test runner could be selected from the changed source files. Add a project test runner or select Python/JavaScript source files.",
+                    "test_cases": [],
+                }
 
         code_sections: list[str] = []
         for relative in changed_paths[:20]:
@@ -86,8 +89,12 @@ class AutonomousTestingService:
             "test_files is an array of {path, content}; test_cases is an array of "
             "{name, objective, input, expected_output}. "
             "Use the existing framework and project conventions. Never weaken assertions "
-            "or create tests that only assert a constant. Avoid secrets and production operations.\n\n"
-            f"Framework: {framework}\n\n" + "\n\n".join(code_sections)
+            "or create tests that only assert a constant. Avoid secrets and production operations. "
+            "Only create new test files; do not replace an existing test file.\n\n"
+            f"User requirement: {requirement or 'No requirement text was retained; infer behavior from the changed code.'}\n\n"
+            f"Framework: {framework}\n"
+            + ("Use Python pytest syntax." if framework == "pytest" else "Use Node's built-in node:test module only; do not import npm packages.")
+            + "\n\n" + "\n\n".join(code_sections)
         )
         response = await self.gateway.complete(
             [{"role": "system", "content": "You are Mantis's test-generation agent. Return valid JSON only."},
@@ -110,6 +117,7 @@ class AutonomousTestingService:
         workflow_id = uuid4().hex
         changes: list[ProposedChange] = []
         normalized_files: list[dict[str, str]] = []
+        seen_paths: set[str] = set()
         for item in test_files:
             if not isinstance(item, dict):
                 continue
@@ -118,19 +126,26 @@ class AutonomousTestingService:
             if not isinstance(path, str) or not isinstance(content, str):
                 continue
             normalized = path.replace("\\", "/").lstrip("/")
-            if not normalized or normalized.startswith("../") or ".." in Path(normalized).parts:
+            name = Path(normalized).name.casefold()
+            is_test_path = "/tests/" in f"/{normalized.casefold()}/" or "/test/" in f"/{normalized.casefold()}/" or name.startswith("test_") or ".test." in name or ".spec." in name
+            if not normalized or normalized.startswith("../") or ".." in Path(normalized).parts or not is_test_path or normalized in seen_paths:
                 continue
-            normalized_files.append({"path": normalized, "content": content})
+            seen_paths.add(normalized)
             original = ""
             try:
                 original, _ = self.workspace_service.read_file(workspace_id, normalized)
             except Exception:
                 pass
+            # Automatic test generation must not overwrite a user's existing
+            # test. Corrections to existing tests remain an explicit proposal.
+            if original:
+                continue
+            normalized_files.append({"path": normalized, "content": content})
             changes.append(
                 ProposedChange(
                     path=normalized,
-                    change_type="modify" if original else "create",
-                    original_hash=__import__("hashlib").sha256(original.encode()).hexdigest() if original else None,
+                    change_type="create",
+                    original_hash=None,
                     proposed_content=content,
                     explanation="Autonomous test generated for changed code.",
                     additions=len(content.splitlines()),
@@ -163,6 +178,7 @@ class AutonomousTestingService:
             "workflow_id": workflow_id,
             "workspace_id": workspace_id,
             "conversation_id": conversation_id,
+            "requirement": requirement,
             "changed_paths": changed_paths,
             "framework": framework,
             "test_cases": test_cases if isinstance(test_cases, list) else [],
@@ -205,8 +221,36 @@ class AutonomousTestingService:
         workflow["results"] = results
         if workflow["status"] in {"failed", "retry_limit_reached"}:
             workflow["failure_analysis"] = await self._analyze_failures(workflow, profile="auto")
+        workflow["report"] = self._report(workflow, results)
         self._save()
         return workflow
+
+    @staticmethod
+    def _report(workflow: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, Any]:
+        """Produce an evidence-backed, framework-neutral execution summary."""
+        passed_files = sum(item.get("status") == "passed" for item in results)
+        failed_files = len(results) - passed_files
+        passed_cases = failed_cases = 0
+        observed = False
+        for item in results:
+            output = str(item.get("output", ""))
+            # pytest, Jest and Vitest all include these summary terms.  We keep
+            # file-level counts when a runner does not expose case counts.
+            for match in re.finditer(r"(?<!\d)(\d+)\s+passed\b", output, re.I):
+                passed_cases += int(match.group(1)); observed = True
+            for match in re.finditer(r"(?<!\d)(\d+)\s+(?:failed|failing)\b", output, re.I):
+                failed_cases += int(match.group(1)); observed = True
+        generated = len(workflow.get("test_cases", []))
+        return {
+            "test_cases_generated": generated,
+            "test_files_executed": len(results),
+            "passed_test_files": passed_files,
+            "failed_test_files": failed_files,
+            "tests_executed": (passed_cases + failed_cases) if observed else len(results),
+            "passed_tests": passed_cases if observed else passed_files,
+            "failed_tests": failed_cases if observed else failed_files,
+            "execution_evidence": results,
+        }
 
     async def _analyze_failures(self, workflow: dict[str, Any], *, profile: str) -> dict[str, Any]:
         output = "\n\n".join(
@@ -346,3 +390,16 @@ class AutonomousTestingService:
             else:
                 return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _bootstrap_framework(changed_paths: list[str]) -> str | None:
+        """Choose a zero-install runner when a repository has no test setup."""
+        suffixes = {Path(path).suffix.casefold() for path in changed_paths}
+        if ".py" in suffixes:
+            return "pytest"
+        # HTML uses generated node:test checks against the implemented markup
+        # and linked plain JavaScript. Browser-library setup is deliberately
+        # not installed silently.
+        if suffixes & {".js", ".mjs", ".cjs", ".html", ".htm"}:
+            return "node"
+        return None

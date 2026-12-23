@@ -166,8 +166,8 @@ class AgentService:
     def _save(self, task_id: str) -> None:
         state = self.tasks.get(task_id)
         if state is not None:
-            self.task_store.save(state)
             self.run_store.save_state(state, phase=str(state.get("phase", "")))
+            self._persist(task_id)
 
     async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, conversation_id: str | None = None, intake: dict[str, Any] | None = None, conversation_history: list[dict[str, str]] | None = None, context_metadata: dict[str, Any] | None = None) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)

@@ -244,7 +244,7 @@ export class MantisClient {
     return this.request<EditProposal[]>(`/api/v1/development/edit?${params.toString()}`, { signal });
   }
 
-  public async proposeAutonomousTests(workspaceId: string, payload: { changed_paths: string[]; model_profile?: string; conversation_id?: string }, signal?: AbortSignal): Promise<{ workflow_id: string | null; framework: string; status: string; message?: string; test_cases: unknown[]; proposal?: EditProposal }> {
+  public async proposeAutonomousTests(workspaceId: string, payload: { changed_paths: string[]; model_profile?: string; conversation_id?: string; requirement?: string }, signal?: AbortSignal): Promise<{ workflow_id: string | null; framework: string; status: string; message?: string; test_cases: unknown[]; proposal?: EditProposal }> {
     return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/autonomous/propose`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -257,6 +257,12 @@ export class MantisClient {
       method: "POST",
       body: "{}",
       signal,
+    });
+  }
+
+  public async runWorkspaceTests(workspaceId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/run`, {
+      method: "POST", body: JSON.stringify({}), signal,
     });
   }
 

@@ -26,6 +26,7 @@ from backend.services.code_index_service import CodeIndexService
 from backend.services.run_store import RunStore
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 from backend.services.tool_output_compression import compact_tool_output
+from backend.services.error_policy import error_metadata
 
 AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
 MAX_STEPS = 14

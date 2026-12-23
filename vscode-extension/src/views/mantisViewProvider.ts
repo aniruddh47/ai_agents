@@ -304,6 +304,18 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   public async rejectAllChanges(): Promise<void> { const proposal = [...this.proposals.values()].reverse().find((item) => item.status === "pending"); if (proposal) await this.editAction({ type: "editAction", action: "rejectAll", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else this.reviewPendingChanges(); }
   public async undoLastEdit(): Promise<void> { await this.restoreProposalCards(); const proposal = [...this.proposals.values()].reverse().find((item) => item.changes.some((change) => change.status === "applied")); if (proposal) await this.editAction({ type: "editAction", action: "undo", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else vscode.window.showInformationMessage("There is no Mantis edit to undo."); }
 
+  /** Propose tests for an already-written file, without modifying it. */
+  public async generateTestsForActiveFile(): Promise<void> {
+    if (!this.workspaceId || !this.workspacePath || !vscode.workspace.isTrusted) {
+      throw new Error("Trust and register a workspace before generating tests.");
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) throw new Error("Open the source file that needs tests first.");
+    const path = vscode.workspace.asRelativePath(editor.document.uri, false).replace(/\\/g, "/");
+    if (!path || path.startsWith("../")) throw new Error("The active file is outside the registered workspace.");
+    await this.proposeTests([path]);
+  }
+
   public dispose(): void { this.preview.dispose(); if (this.indexingTimer) clearInterval(this.indexingTimer); for (const timer of this.executionTimers.values()) clearInterval(timer); this.executionTimers.clear(); }
 
   private async send(message: Extract<HostMessage, { type: "send" }>): Promise<void> {
@@ -375,6 +387,25 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       // greetings and general programming questions.
     }, controller.signal);
     this.postResult(result);
+    const workflow = String(result.metadata?.workflow ?? "");
+    if (workflow === "propose_edit" && this.workspaceId) {
+      const proposal = await this.client.proposeEdit({
+        task_id: randomUUID(), task: text, model_profile: message.model, workspace_id: this.workspaceId, conversation_id: this.conversationId,
+        current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(), selection,
+        selection_start_line: captured?.startLine ?? (editor && selection ? editor.selection.start.line : undefined),
+        selection_end_line: captured?.endLine ?? (editor && selection ? editor.selection.end.line : undefined),
+        document_version: captured?.version ?? editor?.document.version, language_id: captured?.language ?? editor?.document.languageId,
+        allow_broader_changes: Boolean(selection && /\b(outside the selection|whole file|entire file|other files as needed|broader changes)\b/i.test(text)),
+      }, controller.signal);
+      this.proposals.set(proposal.task_id, proposal);
+      this.post({ type: "proposal", proposal });
+    } else if (workflow === "generate_tests" && this.workspaceId) {
+      const paths = Array.isArray(result.metadata?.changed_paths) ? result.metadata.changed_paths.filter((item): item is string => typeof item === "string") : [];
+      await this.proposeTests(paths, text);
+    } else if (workflow === "tests_ran") {
+      const testResult = result.metadata?.test_result;
+      if (testResult) this.post({ type: "assistant", content: `Test execution result: ${JSON.stringify(testResult)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+    }
     await this.showUsage();
     this.post({ type: "busy", value: false });
     if (this.activeRequestController === controller) this.activeRequestController = undefined;
@@ -482,24 +513,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
             this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
           }
         }
-      } else if (this.workspaceId) {
-        try {
-          const testPlan = await this.client.proposeAutonomousTests(this.workspaceId, {
-            changed_paths: affected,
-            model_profile: "auto",
-            conversation_id: this.conversationId,
-          });
-          if (testPlan.proposal) {
-            this.proposals.set(testPlan.proposal.task_id, testPlan.proposal);
-            if (testPlan.workflow_id) this.testingWorkflows.set(testPlan.proposal.task_id, testPlan.workflow_id);
-            this.post({ type: "proposal", proposal: testPlan.proposal });
-          } else if (testPlan.message) {
-            this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
-          }
-        } catch (error: unknown) {
-          this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test proposal unavailable: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
+    } else if (this.workspaceId) await this.proposeTests(affected, proposal.instruction);
     } else if (message.action === "reject" || message.action === "rejectAll" || message.action === "cancel") {
       const action = message.action === "cancel" ? "cancel" : "reject";
       const result = await this.client.decideEdit(proposal.task_id, action, proposal, paths) as EditProposal;
@@ -513,6 +527,41 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       await this.preview.closeProposal(proposal.change_set_id);
     }
     await this.showUsage();
+  }
+
+  private async proposeTests(changedPaths: string[], requirement?: string): Promise<void> {
+    if (!this.workspaceId || !changedPaths.length) return;
+    try {
+      const testPlan = await this.client.proposeAutonomousTests(this.workspaceId, {
+        changed_paths: changedPaths,
+        model_profile: "auto",
+        conversation_id: this.conversationId,
+        requirement,
+      });
+      if (testPlan.proposal) {
+        // Generated tests are restricted by the backend to new test files.
+        // The user has already approved the source edit, so apply and execute
+        // this low-impact verification step without another interaction.
+        const applied = await this.client.decideEdit(testPlan.proposal.task_id, "apply", testPlan.proposal);
+        if (!('changes' in applied)) throw new Error("The generated test proposal could not be applied.");
+        this.proposals.set(applied.task_id, applied);
+        if (testPlan.workflow_id) {
+          this.testingWorkflows.set(applied.task_id, testPlan.workflow_id);
+          const report = await this.client.runAutonomousTests(testPlan.workflow_id);
+          this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report.report ?? report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          if (["failed", "retry_limit_reached"].includes(String(report.status ?? "").toLowerCase())) {
+            const correction = await this.client.proposeAutonomousCorrection(testPlan.workflow_id, { model_profile: "auto" });
+            if (correction.proposal) { this.proposals.set(correction.proposal.task_id, correction.proposal); this.testingWorkflows.set(correction.proposal.task_id, testPlan.workflow_id); this.post({ type: "proposal", proposal: correction.proposal }); }
+          }
+        }
+      } else if (testPlan.message) {
+        this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+      }
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test proposal unavailable: ${detail}`);
+      this.post({ type: "assistant", content: `Test generation could not start: ${detail}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+    }
   }
 
   private async showHistory(): Promise<void> {

@@ -41,7 +41,7 @@ class IntentRouter:
 
     _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)(\s+(bhai|bro|yaar))?[!. ]*$", re.I)
     _question = re.compile(r"^(what|why|how|where|when|which|who|can you|could you|explain|describe|is |are |does |tell me)", re.I)
-    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|generate|run|test)\b", re.I)
+    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|generate|run|test|work on)\b", re.I)
     _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|full feature|full[- ]stack|end[- ]to[- ]end|implement .*feature|architecture)\b", re.I)
     _cancel = re.compile(r"^(stop|cancel|abort|ruk jao|roko|band karo|बस करो|रोक दो)$", re.I)
     _pause = re.compile(r"^(wait|pause|hold on|ruk|ठहरो)$", re.I)
@@ -94,9 +94,12 @@ class IntentRouter:
             return IntentDecision(intent="small_edit", task_kind="follow_up", reason="follow-up to an existing task", control="follow_up", scope=scope, language=language, read_only=read_only, requires_context=True)
         if self._is_ambiguous(text):
             return IntentDecision(intent="ambiguous", task_kind="ambiguous", reason="the requested scope or operation is not specific enough", question="What should I change, and which file or files should it affect?", options=["Explain the change", "Edit the active file", "Edit named files"], scope=scope, language=language, read_only=read_only, confidence=0.45)
-        if use_model and self.gateway and re.match(r"^(could|would|should|might)\b", text, re.I):
-            return await self._model_classify(text, history, profile)
         task_kind = self._task_kind(text, read_only=read_only)
+        # Keep genuine explanation questions deterministic, but preserve the
+        # model-assisted interpretation of tentative change requests such as
+        # "Could this be improved for maintainability?".
+        if use_model and self.gateway and re.match(r"^(could|would|should|might)\b", text, re.I) and not re.match(r"^(?:could|would|should|might)\s+(?:you\s+)?(?:explain|describe|tell)\b", text, re.I):
+            return await self._model_classify(text, history, profile)
         if task_kind == "planning":
             return IntentDecision(intent="multi_step_task", task_kind=task_kind, reason="request asks for an explicit implementation plan", scope=scope, language=language, read_only=True, requires_context=True)
         documentation_action = task_kind == "documentation" and not self._question.match(text) and not read_only
@@ -111,7 +114,7 @@ class IntentRouter:
             return IntentDecision(intent="small_edit", task_kind=task_kind, reason="request names a concrete change", scope=scope, language=language, read_only=read_only, requires_context=task_kind in {"bug_fixing", "feature_implementation", "refactoring"})
         if use_model and self.gateway:
             return await self._model_classify(text, history, profile)
-        return IntentDecision(intent="ambiguous", task_kind="ambiguous", reason="intent could not be determined without guessing", question="Would you like an explanation, a plan, or an approved code edit?", options=["Explain", "Plan", "Edit"], language=language, confidence=0.35)
+        return IntentDecision(intent="ambiguous", task_kind="ambiguous", reason="intent could not be determined without guessing", question="What outcome should I implement, and which file or files should it affect?", options=["Describe the outcome", "Edit the active file", "Name files to change"], language=language, confidence=0.35)
 
     @classmethod
     def _task_kind(cls, text: str, *, read_only: bool) -> TaskKind:
@@ -164,7 +167,7 @@ class IntentRouter:
                 raw = json.loads(raw_text)
             decision = IntentDecision.model_validate(raw)
             if decision.intent == "ambiguous" and not decision.question:
-                decision.question = "Would you like an explanation, a plan, or an approved code edit?"
+                decision.question = "What outcome should I implement, and which file or files should it affect?"
             return decision
         except Exception:
-            return IntentDecision(intent="ambiguous", task_kind="ambiguous", reason="classification failed safely; clarification is required", question="Would you like an explanation, a plan, or an approved code edit?", options=["Explain", "Plan", "Edit"], confidence=0.2)
+            return IntentDecision(intent="ambiguous", task_kind="ambiguous", reason="classification failed safely; clarification is required", question="What outcome should I implement, and which file or files should it affect?", options=["Describe the outcome", "Edit the active file", "Name files to change"], confidence=0.2)
