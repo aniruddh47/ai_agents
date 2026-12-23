@@ -77,6 +77,7 @@ from backend.core.exceptions import FrameworkError
 from backend.core.config import get_model_catalog
 from backend.core.schemas import TaskRequest
 from backend.core.security import redact_secrets
+from backend.agents.development.prompts import SYSTEM_PROMPT
 from backend.services.code_runner import CodeRunnerError
 from backend.services.execution_service import ExecutionError
 from backend.services.task_service import TaskService
@@ -117,8 +118,15 @@ def _chat_greeting(message: str) -> str:
     return "Hi! I’m ready to help with your project."
 
 
-def _ask_context_bundle(request: Request, payload: DevelopmentChatRequest, model_profile: str, context: str, history: list[dict[str, str]]):
-    """Build the Phase 1 Ask bundle around the existing context assembly."""
+def _ask_context_bundle(
+    request: Request,
+    payload: DevelopmentChatRequest,
+    model_profile: str,
+    context: str,
+    history: list[dict[str, str]],
+    tools: list[dict[str, object]],
+):
+    """Build the complete initial Ask prompt from one scoped bundle."""
     profile = request.app.state.gateway.catalog.profile(model_profile)
     capacity = max(1, int(profile.context_capacity))
     output_reserve = max(1, int(profile.max_output_tokens))
@@ -139,11 +147,14 @@ def _ask_context_bundle(request: Request, payload: DevelopmentChatRequest, model
         output_reserve=output_reserve,
         hard_input_limit=hard_limit,
         preferred_input_limit=hard_limit,
+        system_prompt=SYSTEM_PROMPT,
+        tools=tools,
     )
     for index, message in enumerate(history):
         builder.add(ContextItemInput(
             source="conversation",
             content=str(message.get("content", "")),
+            role=str(message.get("role", "user")) if message.get("role") in {"user", "assistant", "system"} else "user",
             conversation_id=payload.conversation_id,
             source_reference=f"history[{index}]",
             retrieval_method="conversation_service",
@@ -1463,13 +1474,16 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     except WorkspaceError as exc:
         _raise_http(exc)
         raise AssertionError("unreachable")
-    try:
-        ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history)
-    except RequiredContextTooLarge as exc:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={"code": exc.code, "message": str(exc)},
-        ) from exc
+    ask_bundle = None
+    if payload.mode == "ask":
+        try:
+            ask_tools = request.app.state.agent_service.loop._select_tools(payload.task, False)
+            ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history, ask_tools)
+        except RequiredContextTooLarge as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
     bundle_summary = {
         "schema_version": ask_bundle.schema_version,
         "mode": ask_bundle.mode,
@@ -1481,24 +1495,39 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         "estimated_input_tokens": ask_bundle.token_budget.estimated_input_tokens,
         "allocated_input_tokens": ask_bundle.token_budget.allocated_input_tokens,
         "hard_input_limit": ask_bundle.token_budget.hard_input_limit,
+        "items": [
+            {
+                "item_id": item.item_id,
+                "source": item.source,
+                "path": item.path,
+                "included": item.included,
+                "truncated": item.truncated,
+                "token_estimate": item.token_estimate,
+            }
+            for item in ask_bundle.items
+        ],
         "excluded_items": [
             {"source": item.source, "reason": item.exclusion_reason}
             for item in ask_bundle.items if not item.included
         ],
-    }
+    } if ask_bundle is not None else {}
     if decision.intent == "question" and payload.workspace_id:
+        if ask_bundle is None:
+            raise HTTPException(status_code=500, detail={"code": "ask_context_bundle_missing", "message": "Ask context bundle was not built."})
         readonly = await request.app.state.agent_service.loop.run(
             task_id=payload.task_id,
             session_id=payload.conversation_id or payload.task_id,
             workspace_id=payload.workspace_id,
             task=payload.task,
-            context=context,
-            initial_messages=history,
+            context="",
+            initial_messages=ask_bundle.render_messages(SYSTEM_PROMPT),
+            initial_messages_complete=True,
             progress=["Understanding request", "Reading relevant files"],
             is_cancelled=lambda: False,
             allow_edits=False,
             profile=model_profile,
             allow_fallback=model_profile == "auto",
+            context_bundle_owned=True,
         )
         memory_metadata = await _memory_metadata(request, payload.workspace_id, payload, readonly.summary, context)
         return ChatResult(
@@ -1513,6 +1542,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": bundle_summary, **memory_metadata},
         )
     agent = request.app.state.development_agent
+    bundle_messages = ask_bundle.render_messages(SYSTEM_PROMPT) if ask_bundle is not None else None
     result = await agent.execute(
         TaskRequest(
             task_id=payload.task_id,
@@ -1520,9 +1550,11 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             task=payload.task,
             input_data={
                 "mode": payload.mode,
-                "context": context,
                 "context_files": context_files,
-                "prior_messages": history,
+                **({"context_bundle_messages": bundle_messages} if bundle_messages is not None else {
+                    "context": context,
+                    "prior_messages": history,
+                }),
             },
             context={"application": "Mantis"},
             priority="normal",

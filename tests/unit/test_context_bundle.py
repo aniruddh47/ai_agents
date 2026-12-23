@@ -101,3 +101,27 @@ def test_path_and_conversation_scope_are_rejected_before_mode_wiring():
         ContextBundleBuilder(
             request_id="ask-2", mode="ask", conversation_id="conversation-1"
         ).add(ContextItemInput(source="conversation", content="x", conversation_id="conversation-2")).build("Explain")
+
+
+def test_rendered_bundle_contains_each_included_item_once_and_no_excluded_item():
+    bundle = (
+        ContextBundleBuilder(
+            request_id="ask-render",
+            mode="ask",
+            system_prompt="SYSTEM",
+            hard_input_limit=90,
+            preferred_input_limit=90,
+        )
+        .add(ContextItemInput(source="conversation", content="history-marker", role="user", authorized=True))
+        .add(ContextItemInput(source="memory", content="memory-marker " * 200, memory_id="m1", authorized=True))
+        .build("request-marker", selection="selection-marker")
+    )
+    rendered = bundle.render_messages("SYSTEM")
+    encoded = "\n".join(item["content"] for item in rendered)
+    included = [item for item in bundle.items if item.included]
+    excluded = [item for item in bundle.items if not item.included]
+    assert sum("history-marker" in item["content"] for item in rendered) == 1
+    assert all(item.content in encoded for item in included)
+    assert all(item.content not in encoded for item in excluded)
+    assert all(item.truncated is False for item in bundle.items)
+    assert bundle.token_budget.allocated_input_tokens <= bundle.token_budget.hard_input_limit

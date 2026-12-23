@@ -60,6 +60,89 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     assert "hello" not in json.dumps(bundle)
 
 
+def test_ask_model_prompt_is_rendered_once_from_context_bundle(tmp_path):
+    provider = MockProvider(response_text="grounded answer")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway, conversation_db_path=tmp_path / "conversations.sqlite3"))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    conversation = client.post("/api/v1/development/conversations", json={"title": "Ask", "workspace_id": workspace_id}).json()
+    client.post(
+        f"/api/v1/development/conversations/{conversation['conversation_id']}/messages",
+        json={"role": "user", "content": "history-marker"},
+    )
+    (tmp_path / "main.py").write_text("API_KEY = gsk_synthetic_secret_value\nprint('ok')\n", encoding="utf-8")
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-bundle-render",
+        "task": "Explain the active file",
+        "mode": "ask",
+        "workspace_id": workspace_id,
+        "conversation_id": conversation["conversation_id"],
+        "current_file": "main.py",
+        "context_refs": ["@file:main.py"],
+    })
+    assert response.status_code == 200, response.text
+    rendered = provider.calls[-1].messages
+    encoded = "\n".join(str(message.get("content", "")) for message in rendered)
+    assert encoded.count("history-marker") == 1
+    assert encoded.count("Explain the active file") == 1
+    assert "gsk_synthetic_secret_value" not in encoded
+    assert "[redacted]" in encoded
+    bundle_items = response.json()["metadata"]["context_bundle"]["items"]
+    assert all(item["truncated"] is False for item in bundle_items)
+    assert {item["source"] for item in bundle_items if item["included"]} >= {"user_request", "conversation", "assembled_context"}
+
+
+def test_ask_context_bundle_scopes_memory_to_the_active_workspace(tmp_path):
+    provider = MockProvider(response_text="scoped answer")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    (first / ".mantis").mkdir(parents=True)
+    (second / ".mantis").mkdir(parents=True)
+    (first / ".mantis" / "memory.md").write_text("- first-workspace-memory\n", encoding="utf-8")
+    (second / ".mantis" / "memory.md").write_text("- second-workspace-memory\n", encoding="utf-8")
+    first_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(first)}).json()["workspace_id"]
+    client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(second)})
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-memory-scope",
+        "task": "Explain the project memory",
+        "mode": "ask",
+        "workspace_id": first_id,
+        "context_refs": ["@memory"],
+    })
+    assert response.status_code == 200, response.text
+    encoded = "\n".join(str(message.get("content", "")) for message in provider.calls[-1].messages)
+    assert "first-workspace-memory" in encoded
+    assert "second-workspace-memory" not in encoded
+
+
+def test_ask_rejects_history_from_another_workspace_before_rendering(tmp_path):
+    provider = MockProvider(response_text="should not run")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway, conversation_db_path=tmp_path / "conversations.sqlite3"))
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    first_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(first)}).json()["workspace_id"]
+    second_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(second)}).json()["workspace_id"]
+    conversation = client.post("/api/v1/development/conversations", json={"title": "Other", "workspace_id": second_id}).json()
+    client.post(
+        f"/api/v1/development/conversations/{conversation['conversation_id']}/messages",
+        json={"role": "user", "content": "other-workspace-history"},
+    )
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-cross-workspace",
+        "task": "Explain the project",
+        "mode": "ask",
+        "workspace_id": first_id,
+        "conversation_id": conversation["conversation_id"],
+    })
+    assert response.status_code == 409
+    assert not provider.calls
+
+
 def test_ask_fails_clearly_when_request_and_selection_exceed_hard_limit(tmp_path):
     profile = ModelProfile(
         name="haiku",

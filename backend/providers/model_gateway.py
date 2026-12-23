@@ -262,6 +262,7 @@ class ModelGateway:
         errors: list[ProviderError] = []
         request_messages = list(messages)
         uncompacted_request_messages = request_messages
+        context_bundle_owned = bool(request_limits.get("context_bundle_owned"))
         # Fit before reservation/provider invocation. Keep all system messages,
         # the active request, tools, and complete tool-call/result groups.
         capacity = max(1, int(getattr(profile_metadata, "context_capacity", 200_000)))
@@ -281,7 +282,7 @@ class ModelGateway:
         # The adaptive target controls when history compaction starts. It does
         # not truncate protected content; the hard model limit remains the
         # final safety boundary for provider invocation.
-        input_budget = min(hard_input_budget, preferred_budget)
+        input_budget = hard_input_budget if context_bundle_owned else min(hard_input_budget, preferred_budget)
         unique_system_text: set[str] = set()
         duplicate_systems: list[dict[str, Any]] = []
         for item in request_messages:
@@ -291,7 +292,7 @@ class ModelGateway:
                     duplicate_systems.append(item)
                 else:
                     unique_system_text.add(content)
-        compaction_attempted = input_before > input_budget or bool(duplicate_systems)
+        compaction_attempted = False if context_bundle_owned else input_before > input_budget or bool(duplicate_systems)
         if compaction_attempted:
             request_messages, input_after = compact_conversation_with_tokens(
                 request_messages, budget=input_budget, tools=tools, known_input_tokens=input_before,
@@ -400,7 +401,7 @@ class ModelGateway:
                         type(exc).__name__,
                         _safe_reason(normalized),
                     )
-                    if normalized.category == "context_too_long" and not compacted:
+                    if normalized.category == "context_too_long" and not compacted and not context_bundle_owned:
                         request_messages = _compact_messages(request_messages)
                         compacted = True
                         if metrics is not None:

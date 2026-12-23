@@ -24,6 +24,7 @@ class DevelopmentAgent(BaseAgent):
         context = redact_secrets(str(input_data.get("context", "")))
         task = redact_secrets(request.task)
         context_files = list(input_data.get("context_files", []))
+        bundle_messages = input_data.get("context_bundle_messages")
         history: list[dict[str, str]] = []
         raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
         if len(raw_history) > 20:
@@ -58,6 +59,15 @@ class DevelopmentAgent(BaseAgent):
         user_content = f"Mode: {mode}\n\nTask:\n{task}"
         if context:
             user_content += f"\n\nAuthorized read-only context:\n{context}"
+        rendered_messages = (
+            [dict(message) for message in bundle_messages]
+            if mode == "ask" and isinstance(bundle_messages, list) and bundle_messages
+            else [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                *prior_messages,
+                {"role": "user", "content": user_content},
+            ]
+        )
         workflow = build_development_graph(self.gateway, request.model_profile or MODEL_PROFILE)
         state = await workflow.ainvoke(
             {
@@ -65,11 +75,8 @@ class DevelopmentAgent(BaseAgent):
                 "mode": mode,
                 "user_request": task,
                 "context_files": context_files,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *prior_messages,
-                    {"role": "user", "content": user_content},
-                ],
+                "messages": rendered_messages,
+                "context_bundle_owned": mode == "ask" and bool(bundle_messages),
             }
         )
         if state.get("errors"):

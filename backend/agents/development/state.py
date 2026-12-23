@@ -13,6 +13,7 @@ class DevelopmentState(TypedDict, total=False):
     approval_required: bool
     errors: list[str]
     messages: list[dict[str, str]]
+    context_bundle_owned: bool
     answer: str
     model_used: str
     provider: str

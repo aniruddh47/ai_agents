@@ -25,6 +25,7 @@ def build_development_graph(gateway: Any, model_profile: str = MODEL_PROFILE) ->
             # policy strict so a Groq general request cannot silently become a
             # Claude request, and coding stays on the selected Claude tier.
             allow_fallback=model_profile == "auto",
+            limits={"context_bundle_owned": bool(state.get("context_bundle_owned"))},
         )
         return {
             "answer": response.content,

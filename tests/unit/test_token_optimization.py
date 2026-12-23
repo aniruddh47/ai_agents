@@ -62,6 +62,27 @@ def test_exact_duplicate_system_instructions_are_removed_without_losing_latest_t
     assert result == [system, task]
 
 
+@pytest.mark.asyncio
+async def test_context_bundle_owned_prompt_is_not_compacted_by_gateway():
+    catalog = copy.deepcopy(get_model_catalog())
+    catalog.profiles["sonnet"].context_capacity = 20_000
+    catalog.profiles["sonnet"].max_output_tokens = 100
+    provider = MockProvider()
+    gateway = ModelGateway(provider, settings=Settings(model_provider="groq", model_max_retries=0), catalog=catalog)
+    messages = [
+        {"role": "system", "content": "SYSTEM"},
+        {"role": "user", "content": "history-marker " * 12_000},
+        {"role": "user", "content": "request-marker"},
+    ]
+    await gateway.complete(
+        messages,
+        profile="sonnet",
+        allow_fallback=False,
+        limits={"context_bundle_owned": True, "task": "Explain"},
+    )
+    assert provider.calls[0].messages == messages
+
+
 def test_structured_tool_compression_keeps_paths_diagnostics_and_valid_json():
     data = {"path": "src/auth.py", "total_lines": 800, "content": "\n".join(
         [*(f"{n}| ordinary" for n in range(1, 400)), "401| ERROR: token validation", *(f"{n}| tail" for n in range(402, 800))]

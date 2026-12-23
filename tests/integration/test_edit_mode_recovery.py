@@ -102,6 +102,16 @@ def test_edit_never_keeps_a_real_secret_in_proposal_metadata(tmp_path):
     ).text
 
 
+def test_edit_with_literal_placeholder_and_real_secret_blocks_only_secret_writeback(tmp_path):
+    original = "LABEL = '[redacted]'\nAPI_KEY = gsk_synthetic_secret_value\nVALUE = 1\n"
+    proposed = "LABEL = '[redacted]'\nAPI_KEY = [redacted]\nVALUE = 2\n"
+    client, _, root, _, response = proposal(root=tmp_path, original=original, proposed=proposed)
+    assert response.status_code == 200
+    assert response.json()["changes"][0]["validation_status"] == "invalid"
+    assert client.post("/api/v1/development/edit/edit-test/apply", json={}).status_code == 409
+    assert (root / "main.py").read_text(encoding="utf-8") == original
+
+
 def test_create_apply_exact_content_and_undo(tmp_path):
     client, _, root, _, response = proposal(root=tmp_path, path="src/new.py", operation="create", proposed="print('✓')\n")
     assert response.status_code == 200 and not (root / "src/new.py").exists()

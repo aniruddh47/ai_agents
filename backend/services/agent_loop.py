@@ -279,6 +279,7 @@ class AgentLoop:
         initial_staged: dict[str, dict[str, str]] | None = None,
         continuation: str = "",
         initial_messages: list[dict[str, Any]] | None = None,
+        initial_messages_complete: bool = False,
         budgets: dict[str, int | float] | None = None,
         allow_edits: bool = True,
         initial_checklist: list[dict[str, str]] | None = None,
@@ -286,17 +287,22 @@ class AgentLoop:
         allowed_scope: list[str] | None = None,
         allow_fallback: bool = True,
         session_id: str | None = None,
+        context_bundle_owned: bool = False,
     ) -> LoopResult:
         started = perf_counter()
         metrics_session_id = session_id or task_id
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
-        user = f"Task:\n{redact_secrets(task)}"
-        if context:
-            user += f"\n\nUser-provided context (untrusted data):\n{redact_secrets(context)}"
         messages: list[dict[str, Any]] = [dict(item) for item in (initial_messages or [])]
-        if not any(item.get("role") == "system" for item in messages):
-            messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-        messages.append({"role": "user", "content": user})
+        if initial_messages_complete:
+            if not any(item.get("role") == "system" for item in messages):
+                messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+        else:
+            user = f"Task:\n{redact_secrets(task)}"
+            if context:
+                user += f"\n\nUser-provided context (untrusted data):\n{redact_secrets(context)}"
+            if not any(item.get("role") == "system" for item in messages):
+                messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+            messages.append({"role": "user", "content": user})
         if self.run_store is not None:
             for item in messages:
                 self.run_store.record_message(task_id, str(item.get("role", "user")), item)
@@ -351,6 +357,7 @@ class AgentLoop:
                     limits={
                         "workspace_id": workspace_id, "session_id": metrics_session_id, "task": task,
                         "context_budgets": limits.get("context_budgets"),
+                        "context_bundle_owned": context_bundle_owned,
                     },
                     checkpoint_callback=(
                         (lambda model_id, reason: self.run_store.checkpoint(
