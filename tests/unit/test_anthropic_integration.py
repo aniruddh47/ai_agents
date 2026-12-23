@@ -57,6 +57,41 @@ def test_anthropic_rate_limit_headers_are_normalized_without_auth_headers():
     assert "x-api-key" not in metadata["rate_limits"]
 
 
+@pytest.mark.asyncio
+async def test_anthropic_400_logs_complete_redacted_body(monkeypatch, caplog):
+    import httpx
+
+    request = httpx.Request("POST", "http://mock.invalid/v1/messages")
+    response = httpx.Response(
+        400,
+        request=request,
+        text='{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is too large"},"token":"sk-test-secret-value"}',
+    )
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, *, headers, json):
+            raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
+
+    monkeypatch.setattr("backend.providers.anthropic_provider.httpx.AsyncClient", Client)
+    caplog.set_level("ERROR", logger="backend.providers.anthropic_provider")
+
+    with pytest.raises(ProviderError) as error:
+        await AnthropicProvider("mock-key", base_url="http://mock.invalid").complete(
+            ProviderRequest(model_id="m", messages=[{"role": "user", "content": "question"}])
+        )
+
+    assert "max_tokens is too large" in caplog.text
+    assert "sk-test-secret-value" not in caplog.text
+    assert "[redacted]" in caplog.text
+    assert "max_tokens is too large" in str(error.value)
+
+
 def test_groq_rate_limit_headers_are_normalized_without_auth_headers():
     class Response:
         headers = {
@@ -89,9 +124,11 @@ def test_anthropic_live_gateway_is_blocked_before_provider_call(tmp_path):
     assert error.value.code == "live_calls_disabled"
 
 
-def test_router_and_catalog_are_claude_only():
+def test_router_and_catalog_keep_claude_coding_and_groq_general():
     catalog = get_model_catalog()
-    assert set(catalog.profiles) == {"haiku", "sonnet", "opus"}
+    assert set(catalog.profiles) == {"haiku", "sonnet", "opus", "groq"}
+    assert catalog.alias("groq").provider == "groq"
+    assert catalog.alias("sonnet").provider == "anthropic"
     router = TaskComplexityRouter()
     assert router.route("auto", "Explain what this function does.").selected == "haiku"
     assert router.route("auto", "Refactor the authentication service across 10 files", context_metadata={"affected_files": 10}).selected == "sonnet"

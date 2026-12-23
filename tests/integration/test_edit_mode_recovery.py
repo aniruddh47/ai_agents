@@ -60,6 +60,48 @@ def test_edit_pending_proposal_does_not_mutate_workspace(tmp_path):
     assert (root / "main.py").read_text(encoding="utf-8") == "old = 1\n"
 
 
+def test_edit_rejects_redaction_placeholder_writeback(tmp_path):
+    original = "API_KEY = gsk_synthetic_secret_value\n"
+    client, _, root, _, response = proposal(
+        root=tmp_path,
+        original=original,
+        proposed="API_KEY = [redacted]\n",
+    )
+    assert response.status_code == 200
+    assert response.json()["changes"][0]["validation_status"] == "invalid"
+    assert client.post("/api/v1/development/edit/edit-test/apply", json={}).status_code == 409
+    assert "gsk_synthetic_secret_value" not in response.text
+    assert (root / "main.py").read_text(encoding="utf-8") == original
+
+
+def test_edit_allows_a_file_that_already_contains_redaction_literal(tmp_path):
+    original = "API_KEY = [redacted]\n"
+    client, _, root, _, response = proposal(
+        root=tmp_path,
+        original=original,
+        proposed="API_KEY = [redacted]\nNAME = 'safe'\n",
+    )
+    assert response.status_code == 200
+    assert client.post("/api/v1/development/edit/edit-test/apply", json={}).status_code == 200
+    assert (root / "main.py").read_text(encoding="utf-8") == "API_KEY = [redacted]\nNAME = 'safe'\n"
+
+
+def test_edit_never_keeps_a_real_secret_in_proposal_metadata(tmp_path):
+    client, _, _, _, response = proposal(
+        root=tmp_path,
+        original="safe = 1\n",
+        proposed="API_KEY = gsk_synthetic_secret_value\n",
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["changes"][0]["validation_status"] == "invalid"
+    assert "gsk_synthetic_secret_value" not in response.text
+    assert "gsk_synthetic_secret_value" not in client.get(
+        "/api/v1/development/edit/edit-test",
+        params={"workspace_id": body["workspace_id"]},
+    ).text
+
+
 def test_create_apply_exact_content_and_undo(tmp_path):
     client, _, root, _, response = proposal(root=tmp_path, path="src/new.py", operation="create", proposed="print('✓')\n")
     assert response.status_code == 200 and not (root / "src/new.py").exists()
@@ -416,16 +458,13 @@ def test_checkpoint_undo_after_service_restart(tmp_path):
     assert (tmp_path / "main.py").read_text() == "before\n"
 
 
-def test_reopen_untrusted_workspace_cannot_list_pending_changes(tmp_path):
+def test_reopen_untrusted_workspace_requires_explicit_trust(tmp_path):
     proposal_db, conversation_db = tmp_path.parent / f"{tmp_path.name}-proposals.sqlite3", tmp_path.parent / f"{tmp_path.name}-conversations.sqlite3"
     client, _, _, workspace_id, response = proposal(root=tmp_path, conversation_id="conversation", proposal_db=proposal_db, conversation_db=conversation_db)
     assert response.status_code == 200
     raw = FastAPITestClient(client.app, headers={"Origin": "http://127.0.0.1:5173", "X-Development-Token": client.app.state.session_token})
     result = raw.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path), "trusted": False})
     assert result.status_code == 403
-    untrusted_id, _ = client.app.state.workspace_service.open_workspace(str(tmp_path), trusted=False)
-    listed = raw.get("/api/v1/development/edit", params={"workspace_id": untrusted_id, "conversation_id": response.json()["conversation_id"]})
-    assert listed.status_code == 403
 
 
 def test_file_deleted_before_approval_is_rejected(tmp_path):

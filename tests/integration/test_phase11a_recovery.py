@@ -44,6 +44,18 @@ def _write_script(path: Path, *, edit: bool = True) -> None:
     path.write_text(json.dumps(responses), encoding="utf-8")
 
 
+def _write_redaction_script(path: Path) -> None:
+    responses = [
+        {"tool_calls": [_tool_call("edit-secret-1", "edit_file", {
+            "path": "main.py",
+            "old_str": "API_KEY = gsk_synthetic_secret_value",
+            "new_str": "API_KEY = [redacted]",
+        })]},
+        {"tool_calls": [_tool_call("finish-secret-1", "finish", {"summary": "Updated the key."})]},
+    ]
+    path.write_text(json.dumps(responses), encoding="utf-8")
+
+
 def _seed(store: RunStore, workspace: Path, run_id: str, *, status: str = "running") -> dict:
     state = {
         "task_id": run_id,
@@ -343,3 +355,41 @@ def test_pause_then_resume_restarts_the_same_persisted_run(tmp_path, monkeypatch
     supervisor.recover()
     final = _wait_for(lambda: store.get_state("pause-resume") if (store.get_state("pause-resume") or {}).get("status") == "pending_approval" else None)
     assert final["task_id"] == "pause-resume"
+
+
+def test_real_worker_approval_rejects_redaction_placeholder_writeback(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    original = "API_KEY = gsk_synthetic_secret_value\n"
+    file_path = workspace / "main.py"
+    file_path.write_text(original, encoding="utf-8")
+    script = tmp_path / "responses.json"
+    _write_redaction_script(script)
+    monkeypatch.setenv("MANTIS_WORKER_PROVIDER", "mock")
+    monkeypatch.setenv("MANTIS_WORKER_MOCK_SCRIPT", str(script))
+    with TestClient(create_app(
+        settings=Settings(),
+        gateway=ModelGateway(MockProvider(), settings=Settings()),
+        worker_mode=True,
+        run_db_path=tmp_path / "runs.sqlite3",
+        agent_task_db_path=tmp_path / "tasks.sqlite3",
+        checkpoint_storage_path=tmp_path / "checkpoints.json",
+    )) as client:
+        workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(workspace)}).json()["workspace_id"]
+        started = client.post("/api/v1/development/agent/start", json={
+            "task_id": "worker-redaction",
+            "workspace_id": workspace_id,
+            "task": "Update the key",
+        })
+        assert started.status_code == 200
+        store = client.app.state.agent_service.run_store
+        state = _wait_for(
+            lambda: store.get_state("worker-redaction")
+            if (store.get_state("worker-redaction") or {}).get("status") == "pending_approval" else None,
+            timeout=60,
+        )
+        assert state["change_set"]["changes"][0]["validation_status"] == "invalid"
+        approved = client.post("/api/v1/development/agent/worker-redaction/approve", json={"paths": []})
+        assert approved.status_code == 409
+        assert "gsk_synthetic_secret_value" not in approved.text
+        assert file_path.read_text(encoding="utf-8") == original

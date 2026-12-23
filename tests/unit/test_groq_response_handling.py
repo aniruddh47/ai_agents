@@ -68,6 +68,22 @@ async def test_groq_forwards_output_limit_and_preserves_usage(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_groq_clamps_qwen_output_limit_to_provider_maximum(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def completion(**kwargs):
+        captured.update(kwargs)
+        return _response(SimpleNamespace(content="complete answer", tool_calls=[]))
+
+    monkeypatch.setitem(__import__("sys").modules, "litellm", SimpleNamespace(completion=completion))
+    await GroqProvider("test-key").complete(
+        ProviderRequest(model_id="qwen/qwen3.8-27b", messages=[{"role": "user", "content": "x"}], max_tokens=32_768)
+    )
+
+    assert captured["max_tokens"] == 16_384
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
 async def test_gateway_rejects_reasoning_only_without_exposing_internal_reasoning(monkeypatch, field):
     message = SimpleNamespace(content=None, tool_calls=[])

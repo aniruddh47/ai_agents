@@ -1,14 +1,18 @@
 import json
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.core.config import Settings
+from backend.core.config import ModelCatalog, ModelProfile, Settings
 from backend.core.schemas import ModelResponse, TokenUsage
 from backend.main import create_app
+from backend.providers.mock_provider import MockProvider
+from backend.providers.model_gateway import ModelGateway
 from tests.conftest import authorized_client
 
 TestClient = authorized_client
@@ -49,6 +53,40 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     )
     assert chat.status_code == 200
     assert chat.json()["model_used"] == "openai/gpt-oss-20b"
+    bundle = chat.json()["metadata"]["context_bundle"]
+    assert bundle["mode"] == "ask"
+    assert "assembled_context" in bundle["sources"]
+    assert bundle["workspace_id"] == workspace_id
+    assert "hello" not in json.dumps(bundle)
+
+
+def test_ask_fails_clearly_when_request_and_selection_exceed_hard_limit(tmp_path):
+    profile = ModelProfile(
+        name="haiku",
+        alias="haiku",
+        model_id="mock-small",
+        provider="mock",
+        purpose="small test profile",
+        context_capacity=100,
+        max_output_tokens=20,
+    )
+    catalog = ModelCatalog(approved_models=["mock-small"], profiles={"haiku": profile})
+    settings = Settings(model_max_retries=0)
+    gateway = ModelGateway(MockProvider(), settings=settings, catalog=catalog)
+    client = TestClient(create_app(settings=settings, gateway=gateway))
+    response = client.post(
+        "/api/v1/development/chat",
+        json={
+            "task_id": "ask-context-overflow",
+            "task": "Explain " + ("word " * 200),
+            "mode": "ask",
+            "model_profile": "haiku",
+            "selection": "selected " * 200,
+        },
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "required_context_exceeds_hard_limit"
+    assert "shorten the request or selection" in response.json()["detail"]["message"]
 
 
 def test_mantis_blocks_unavailable_modes(mock_gateway):
@@ -293,6 +331,61 @@ class AgentModeGateway:
         )
 
 
+class RedactionAgentGateway:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, messages, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            tool_calls = [{
+                "id": "edit-secret-1",
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "arguments": json.dumps({
+                        "path": "main.py",
+                        "old_str": "API_KEY = gsk_synthetic_secret_value",
+                        "new_str": "API_KEY = [redacted]",
+                    }),
+                },
+            }]
+        else:
+            tool_calls = [{
+                "id": "finish-secret-1",
+                "type": "function",
+                "function": {
+                    "name": "finish",
+                    "arguments": json.dumps({"summary": "Updated the key"}),
+                },
+            }]
+        return ModelResponse(
+            model_used="openai/gpt-oss-20b",
+            content="",
+            tool_calls=tool_calls,
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+            latency_ms=1,
+        )
+
+
+class NoChangeAgentGateway:
+    async def complete(self, messages, **kwargs):
+        return ModelResponse(
+            model_used="openai/gpt-oss-20b",
+            content="",
+            tool_calls=[{
+                "id": "finish-no-change",
+                "type": "function",
+                "function": {
+                    "name": "finish",
+                    "arguments": json.dumps({"summary": "The issue is already correct."}),
+                },
+            }],
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+            latency_ms=1,
+        )
+
+
 class MultiChangeAgentGateway:
     def __init__(self):
         self.calls = 0
@@ -377,6 +470,111 @@ def test_mantis_agent_mode_inspects_and_waits_for_approval(tmp_path):
         approved = client.post("/api/v1/development/agent/agent-1/approve", json={"paths": []})
         assert approved.status_code == 200
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('edited')"
+
+
+def test_mantis_agent_rejects_redaction_placeholder_writeback(tmp_path):
+    original = "API_KEY = gsk_synthetic_secret_value\n"
+    (tmp_path / "main.py").write_text(original, encoding="utf-8")
+    with TestClient(create_app(settings=Settings(), gateway=RedactionAgentGateway())) as client:
+        workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+        started = client.post(
+            "/api/v1/development/agent/start",
+            json={"task_id": "agent-redaction", "workspace_id": workspace_id, "task": "Update the key", "current_file": "main.py"},
+        )
+        assert started.status_code == 200
+        state = None
+        for _ in range(100):
+            current = client.get("/api/v1/development/agent/agent-redaction").json()
+            if current["status"] == "pending_approval":
+                state = current
+                break
+            time.sleep(0.01)
+        assert state is not None
+        approved = client.post("/api/v1/development/agent/agent-redaction/approve", json={"paths": []})
+        assert approved.status_code == 409
+        assert "gsk_synthetic_secret_value" not in approved.text
+        assert (tmp_path / "main.py").read_text(encoding="utf-8") == original
+
+
+def test_fix_request_without_file_changes_does_not_report_completed(tmp_path):
+    (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
+    gateway = ModelGateway(MockProvider(scripted_responses=[{
+        "tool_calls": [{
+            "id": "finish-no-change",
+            "type": "function",
+            "function": {"name": "finish", "arguments": json.dumps({"summary": "The issue is already correct."})},
+        }],
+    }]), settings=Settings(model_max_retries=0))
+    with TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway, workspace_identity_path=tmp_path / "workspace-identities.json")) as client:
+        opened = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)})
+        assert opened.status_code == 200, opened.text
+        workspace_id = opened.json()["workspace_id"]
+        started = client.post(
+            "/api/v1/development/agent/start",
+            json={
+                "task_id": "agent-no-change-fix",
+                "workspace_id": workspace_id,
+                "task": "Fix the failing calculation in main.py",
+                "current_file": "main.py",
+            },
+        )
+        assert started.status_code == 200
+        final = None
+        for _ in range(100):
+            state = client.get("/api/v1/development/agent/agent-no-change-fix").json()
+            if state["status"] not in {"running", "queued", "waiting_for_provider"}:
+                final = state
+                break
+            time.sleep(0.01)
+        assert final is not None
+        assert final["status"] == "failed"
+        assert "no file changes" in final["error"].lower()
+
+
+def test_passing_fix_request_reports_no_change_with_test_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
+    (tmp_path / "main.py").write_text("def calculate(value):\n    return value + 1\n", encoding="utf-8")
+    (tmp_path / "test_main.py").write_text("from main import calculate\n\ndef test_calculate():\n    assert calculate(2) == 3\n", encoding="utf-8")
+    gateway = ModelGateway(MockProvider(scripted_responses=[
+        {
+            "tool_calls": [{
+                "id": "run-passing-tests",
+                "type": "function",
+                "function": {"name": "run_command", "arguments": json.dumps({"command": ["python", "-m", "pytest", "-q", "test_main.py"], "timeout_seconds": 30})},
+            }],
+        },
+        {
+            "tool_calls": [{
+                "id": "finish-no-change-passing",
+                "type": "function",
+                "function": {"name": "finish", "arguments": json.dumps({"summary": "Tests already pass; no file changes are needed."})},
+            }],
+        },
+    ]), settings=Settings(model_max_retries=0))
+    with TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway, workspace_identity_path=tmp_path / "workspace-identities.json")) as client:
+        opened = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)})
+        workspace_id = opened.json()["workspace_id"]
+        started = client.post(
+            "/api/v1/development/agent/start",
+            json={"task_id": "agent-passing-no-change", "workspace_id": workspace_id, "task": "Fix the failing calculation in main.py; run pytest and if tests already pass, make no changes and report the test evidence.", "current_file": "main.py"},
+        )
+        assert started.status_code == 200, started.text
+        state = None
+        for _ in range(100):
+            current = client.get("/api/v1/development/agent/agent-passing-no-change").json()
+            if current["status"] == "pending_command":
+                approved = client.post("/api/v1/development/agent/agent-passing-no-change/command/approve")
+                assert approved.status_code == 200, approved.text
+            elif current["status"] not in {"running", "queued", "waiting_for_provider"}:
+                state = current
+                break
+            time.sleep(0.02)
+        assert state is not None
+        assert state["status"] == "completed"
+        assert state["verification_status"] == "verified"
+        assert state["verification_evidence"]
+        assert state["verification_evidence"][-1]["exit_code"] == 0
+        assert "no file changes" in state["plan"].lower()
 
 
 def test_mantis_agent_rejects_stale_real_workspace_before_apply(tmp_path):

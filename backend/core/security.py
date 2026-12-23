@@ -31,15 +31,92 @@ SECRET_PATTERNS = (
     re.compile(r"(?i)\b(?:gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
     re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?key|secret|token|password|private[_-]?key)\s*[:=]\s*['\"]?[^\s,;'\"]+"),
 )
+REDACTION_PLACEHOLDER = "[redacted]"
+_REDACTION_SENTINEL = "\x00mantis-redaction-placeholder\x00"
 
 
 def redact_secrets(value: str, *, replacement: str = "[redacted]") -> str:
     """Redact common provider, cloud, source-control, and key material."""
 
-    redacted = value
+    # Protect placeholders that were already present in source text. Without
+    # this sentinel, the generic assignment rule would treat a literal
+    # ``API_KEY=[redacted]`` as a fresh secret and rewrite the whole assignment.
+    redacted = value.replace(replacement, _REDACTION_SENTINEL)
+    # Run assignment-shaped rules first so a generated placeholder cannot be
+    # mistaken for a literal assignment on a later pass. The literal sentinel
+    # still keeps source text such as API_KEY=[redacted] unchanged.
+    for pattern in (SECRET_PATTERNS[2], SECRET_PATTERNS[0], SECRET_PATTERNS[1]):
+        redacted = pattern.sub(lambda match: _redact_match(match, replacement), redacted)
+    return redacted.replace(_REDACTION_SENTINEL, replacement)
+
+
+def _redact_match(match: re.Match[str], replacement: str) -> str:
+    matched = match.group(0)
+    if _REDACTION_SENTINEL in matched:
+        return matched
+    if matched.strip(" \t\r\n'\"").casefold() == replacement.casefold():
+        return matched
+    assignment = re.search(r"(?i)([A-Za-z_][A-Za-z0-9_-]*)\s*[:=]", matched)
+    if assignment and matched[assignment.end():].strip().strip("'\"").casefold() == replacement.casefold():
+        return matched
+    return replacement
+
+
+def redaction_placeholder_would_replace_secret(original: str, proposed: str) -> bool:
+    """Return whether a proposed file would write our placeholder over a secret.
+
+    This deliberately returns only a boolean.  It never returns the matched
+    value, so callers can use it in validation without putting secret material
+    into errors, diffs, logs, or persisted metadata.  A literal placeholder in
+    the original file is not treated as a secret and remains editable.
+    """
+
     for pattern in SECRET_PATTERNS:
-        redacted = pattern.sub(replacement, redacted)
-    return redacted
+        for match in pattern.finditer(original):
+            matched = match.group(0)
+            if matched.strip(" \t\r\n'\"").casefold() == REDACTION_PLACEHOLDER:
+                continue
+            line_start = original.rfind("\n", 0, match.start()) + 1
+            line_end = original.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(original)
+            line = original[line_start:line_end]
+            relative_start = match.start() - line_start
+            relative_end = match.end() - line_start
+
+            # Assignment-style matches include the key name in the secret
+            # match. Require that same key assignment to contain the literal
+            # placeholder in the proposed line; this avoids treating an
+            # unrelated placeholder elsewhere in the file as a collision.
+            assignment = re.search(r"(?i)([A-Za-z_][A-Za-z0-9_-]*)\s*[:=]", matched)
+            if assignment:
+                key = assignment.group(1)
+                value_part = matched[assignment.end():].strip().strip("'\"")
+                if value_part.casefold() == REDACTION_PLACEHOLDER:
+                    continue
+                key_pattern = re.compile(
+                    rf"(?i)\b{re.escape(key)}\s*[:=]\s*['\"]?{re.escape(REDACTION_PLACEHOLDER)}['\"]?"
+                )
+                if key_pattern.search(proposed):
+                    return True
+                continue
+
+            proposed_lines = proposed.splitlines()
+            original_line = line
+            if REDACTION_PLACEHOLDER not in original_line and any(
+                REDACTION_PLACEHOLDER in candidate for candidate in proposed_lines
+            ):
+                # Standalone provider tokens/private-key material have no
+                # assignment key. A placeholder on the corresponding line is
+                # conservative and safe; it still never exposes the original.
+                redacted_line = (
+                    original_line[:relative_start]
+                    + REDACTION_PLACEHOLDER
+                    + original_line[relative_end:]
+                )
+                if redacted_line in proposed_lines or len(proposed_lines) == len(original.splitlines()):
+                    return True
+    return False
 
 
 def _headers(scope: dict[str, Any]) -> dict[str, str]:

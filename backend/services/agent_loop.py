@@ -596,7 +596,15 @@ class AgentLoop:
                     results = None
                 if results is None:
                     results = self.workspace_service.search(workspace_id, SearchRequest(query=query, max_results=40))
-                return {"results": [item.model_dump() for item in results]}
+                return {
+                    "results": [
+                        {
+                            **item.model_dump(),
+                            "preview": redact_secrets(item.preview),
+                        }
+                        for item in results
+                    ]
+                }
 
             if name == "search_symbols":
                 query = str(args.get("query", "")).strip()
@@ -671,7 +679,12 @@ class AgentLoop:
                     cached["cached"] = True
                     return cached
                 numbered = "\n".join(f"{n}| {lines[n - 1]}" for n in range(start, end + 1))
-                result = {"path": path, "total_lines": len(lines), "staged": path in staged, "content": numbered}
+                result = {
+                    "path": path,
+                    "total_lines": len(lines),
+                    "staged": path in staged,
+                    "content": redact_secrets(numbered),
+                }
                 if read_cache is not None:
                     read_cache[cache_key] = result
                 return result
@@ -779,7 +792,7 @@ class AgentLoop:
                 path = str(args.get("path", "")).strip() or None
                 scope = str(args.get("scope", "working"))
                 progress.append("Reading Git diff")
-                return {"diff": (await self.git_service.diff(workspace_id, path, scope))[:MAX_TOOL_CHARS]}
+                return {"diff": redact_secrets((await self.git_service.diff(workspace_id, path, scope))[:MAX_TOOL_CHARS])}
             progress.append("Reading Git history")
             return {"commits": (await self.git_service.history(workspace_id, limit=20))[:20]}
         except Exception as exc:

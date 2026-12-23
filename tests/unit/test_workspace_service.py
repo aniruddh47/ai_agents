@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from backend.agents.development.schemas import SearchRequest
@@ -44,3 +46,33 @@ def test_workspace_service_file_operations(tmp_path):
     service.delete(workspace_id, "copied.py")
     with pytest.raises(WorkspaceError, match="does not exist"):
         service.read_file(workspace_id, "copied.py")
+
+
+def test_workspace_identity_reuses_canonical_path_variants(tmp_path):
+    identity_path = tmp_path / "workspace-identities.json"
+    service = WorkspaceService(identity_path=identity_path)
+    first, _ = service.open_workspace(str(tmp_path), trusted=True)
+
+    variants = [str(tmp_path) + os.sep]
+    if os.name == "nt":
+        variants.append(str(tmp_path).swapcase())
+    for variant in variants:
+        reopened, _ = service.open_workspace(variant)
+        assert reopened == first
+        assert service.is_trusted(reopened)
+
+    restarted = WorkspaceService(identity_path=identity_path)
+    restored, _ = restarted.open_workspace(str(tmp_path))
+    assert restored == first
+
+
+def test_workspace_identity_restore_rejects_ambiguous_old_records(tmp_path):
+    identity_path = tmp_path / "workspace-identities.json"
+    service = WorkspaceService(identity_path=identity_path)
+    adopted = service.restore_persisted_identities([
+        (str(tmp_path), "workspace-a"),
+        (str(tmp_path), "workspace-b"),
+    ])
+    assert adopted == {}
+    workspace_id, _ = service.open_workspace(str(tmp_path))
+    assert workspace_id not in {"workspace-a", "workspace-b"}

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend.agents.development.schemas import ProposedChange
+from backend.core.security import redact_secrets, redaction_placeholder_would_replace_secret
 from backend.services.protected_storage import decode_protected_text, encode_protected_text
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
@@ -167,6 +168,16 @@ class CheckpointService:
                 or (content_hash(current) != change.original_hash and _normalized_content_hash(current) != change.original_hash)
             ):
                 raise WorkspaceError(f"File changed since the proposal was generated: {change.path}", code="stale_change")
+            if current is not None and redaction_placeholder_would_replace_secret(current, change.proposed_content):
+                raise WorkspaceError(
+                    "Proposed content would overwrite protected secret material with a redaction placeholder",
+                    code="secret_redaction_writeback",
+                )
+            if redact_secrets(change.proposed_content) != change.proposed_content:
+                raise WorkspaceError(
+                    "Proposed content contains protected secret material and cannot be processed",
+                    code="secret_content_blocked",
+                )
             if change.change_type == "create" and path.exists():
                 raise WorkspaceError(f"File already exists: {change.path}", code="stale_change")
             if change.change_type == "delete" and (

@@ -452,13 +452,14 @@ export class BackendManager implements vscode.Disposable {
     // A workspace-level true/false value is respected; no workspace override
     // means live provider mode.
     const configuration = vscode.workspace.getConfiguration("mantis.backend");
+    // The production VS Code API exposes inspect(), but lightweight Extension
+    // Host/test doubles may only implement get(). Keep the compatibility check
+    // before invoking inspect so startup never crashes in those environments.
+    if (typeof configuration.inspect !== "function") return configuration.get<boolean>("offlineTestMode", false);
     const inspected = configuration.inspect<boolean>("offlineTestMode");
     if (inspected && Object.prototype.hasOwnProperty.call(inspected, "workspaceFolderValue")) {
       return inspected.workspaceFolderValue === true;
     }
-    // The fallback keeps the isolated Extension Host harness deterministic;
-    // real VS Code exposes inspect() and therefore never uses globalValue.
-    if (typeof configuration.inspect !== "function") return configuration.get<boolean>("offlineTestMode", false);
     return false;
   }
   private automaticRestart(): boolean { return this.configuration("automaticRestart", true); }

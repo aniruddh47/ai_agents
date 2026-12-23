@@ -15,7 +15,8 @@ from backend.main import create_app
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_execution_service import AgentExecutionError, AgentExecutionService, AgentExecutionStore
-from backend.services.workspace_service import WorkspaceService
+from backend.services.checkpoint_service import CheckpointService, content_hash
+from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
 
 class FakePlanning:
@@ -39,22 +40,31 @@ class FakeLoop:
 
 
 class FakeEdit:
-    def __init__(self):
+    def __init__(self, change_type: str = "create"):
         self.proposals: dict[str, ChangeSet] = {}
+        self.change_type = change_type
 
     async def propose(self, task_id: str, workspace_id: str, task: str, context: str) -> ChangeSet:
+        path = "src/app.py"
+        original = None
+        if self.change_type == "modify":
+            original, _ = self.workspace_service.read_file(workspace_id, path)
         proposal = ChangeSet(
             task_id=task_id,
             workspace_id=workspace_id,
             instruction=task,
             summary="Offline edit proposal",
-            changes=[ProposedChange(path="src/app.py", change_type="create", proposed_content="print('ok')\n")],
+            changes=[ProposedChange(path=path, change_type=self.change_type, original_hash=content_hash(original) if original is not None else None, proposed_content="print('ok')\n")],
             model_used="mock",
             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             latency_ms=1,
         )
         self.proposals[task_id] = proposal
         return proposal
+
+    @property
+    def workspace_service(self) -> WorkspaceService:
+        return self._workspace_service
 
     def register(self, proposal: ChangeSet) -> None:
         self.proposals[proposal.task_id] = proposal
@@ -73,13 +83,14 @@ def make_plan(workspace_id: str, *, status: str = "APPROVED_PENDING_EXECUTION", 
     )
 
 
-def service_for(tmp_path, plan: AgentPlan) -> tuple[AgentExecutionService, AgentExecutionStore, WorkspaceService]:
+def service_for(tmp_path, plan: AgentPlan, edit: FakeEdit | None = None) -> tuple[AgentExecutionService, AgentExecutionStore, WorkspaceService]:
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path), trusted=True)
     plan.workspace_id = workspace_id
     planning = FakePlanning(plan)
     store = AgentExecutionStore(tmp_path / "executions.sqlite3")
-    edit = FakeEdit()
+    edit = edit or FakeEdit()
+    edit._workspace_service = workspace
     service = AgentExecutionService(workspace, FakeContext(), planning, FakeLoop(), edit, store)
     return service, store, workspace
 
@@ -136,6 +147,59 @@ async def test_edit_step_waits_for_explicit_proposal_decision(tmp_path):
     await service.on_edit_decision(proposal, True)
     assert (await wait_for(service, record.execution_id, "COMPLETED")).steps[1].status == "COMPLETED"
     service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement_mode", ["appears", "changes"])
+async def test_pending_execution_rejects_stale_edit_at_same_workspace_path(tmp_path, replacement_mode):
+    (tmp_path / "src").mkdir()
+    if replacement_mode == "changes":
+        (tmp_path / "src" / "app.py").write_text("print('old')\n", encoding="utf-8")
+    edit = FakeEdit("modify" if replacement_mode == "changes" else "create")
+    service, _, workspace = service_for(tmp_path, make_plan("placeholder"), edit=edit)
+    workspace_id = next(iter(workspace._workspaces))
+    record = await service.start("plan-1", workspace_id, None)
+    waiting = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+    proposal = service.edit_service.proposals[f"{record.execution_id}:edit"]
+    if replacement_mode == "appears":
+        (tmp_path / "src" / "app.py").write_text("external replacement\n", encoding="utf-8")
+    else:
+        (tmp_path / "src" / "app.py").write_text("external change\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="changed|exists") as error:
+        CheckpointService(workspace, tmp_path / f"{replacement_mode}-checkpoints.json").apply(workspace_id, proposal.changes, task_id=record.execution_id)
+    assert error.value.code == "stale_change"
+    assert service.store.get(record.execution_id).status == "WAITING_FOR_APPROVAL"
+    service.close()
+
+
+def test_workspace_identity_fallback_is_reloaded_after_primary_becomes_writable(tmp_path, monkeypatch):
+    primary = tmp_path / "localappdata" / "Mantis" / "workspace-identities.json"
+    fallback = tmp_path / "temp" / "Mantis" / "workspace-identities.json"
+    monkeypatch.setattr(WorkspaceService, "_fallback_identity_path", staticmethod(lambda: fallback))
+    first = WorkspaceService(identity_path=primary)
+    original_write = first._write_workspace_identities
+
+    def primary_unavailable(path):
+        if path == primary:
+            raise OSError("LocalAppData unavailable")
+        return original_write(path)
+
+    monkeypatch.setattr(first, "_write_workspace_identities", primary_unavailable)
+    workspace_id, _ = first.open_workspace(str(tmp_path), trusted=True)
+    assert fallback.is_file()
+
+    second = WorkspaceService(identity_path=primary)
+    restored, _ = second.open_workspace(str(tmp_path))
+    assert restored == workspace_id
+
+    # Primary is writable again. Saving another workspace migrates the full
+    # loaded mapping to primary, and a later restart must still reuse the ID.
+    another = tmp_path / "another"
+    another.mkdir()
+    second.open_workspace(str(another), trusted=True)
+    third = WorkspaceService(identity_path=primary)
+    restored_again, _ = third.open_workspace(str(tmp_path))
+    assert restored_again == workspace_id
 
 
 @pytest.mark.asyncio
@@ -223,3 +287,59 @@ def test_execution_api_returns_persisted_status(tmp_path):
                 break
             time.sleep(0.01)
         assert result.json()["status"] == "COMPLETED"
+
+
+def test_execution_scope_rebinds_same_path_after_restart_but_rejects_other_path(tmp_path):
+    identity_path = tmp_path / "workspace-identities.json"
+    execution_db = tmp_path / "executions.sqlite3"
+    conversation_id = "restart-conversation"
+    first_app = create_app(
+        settings=Settings(model_max_retries=0),
+        gateway=ModelGateway(MockProvider(), settings=Settings(model_max_retries=0)),
+        agent_execution_db_path=execution_db,
+        workspace_identity_path=identity_path,
+    )
+    with TestClient(first_app, headers={"Origin": "http://127.0.0.1:5173", "X-Development-Token": first_app.state.session_token}) as first:
+        opened = first.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path), "trusted": True})
+        original_workspace_id = opened.json()["workspace_id"]
+        record = ExecutionRecord(
+            execution_id="restart-execution",
+            plan_id="restart-plan",
+            task_id="restart-task",
+            workspace_id=original_workspace_id,
+            workspace_path=str(tmp_path),
+            conversation_id=conversation_id,
+            plan_revision=1,
+            plan_content_hash="a" * 64,
+            original_request="Resume the persisted execution",
+            status="PAUSED",
+            steps=[],
+        )
+        first.app.state.agent_execution_store.save(record)
+
+    other_path = tmp_path / "other-workspace"
+    other_path.mkdir()
+    restarted_app = create_app(
+        settings=Settings(model_max_retries=0),
+        gateway=ModelGateway(MockProvider(), settings=Settings(model_max_retries=0)),
+        agent_execution_db_path=execution_db,
+        workspace_identity_path=identity_path,
+    )
+    with TestClient(restarted_app, headers={"Origin": "http://127.0.0.1:5173", "X-Development-Token": restarted_app.state.session_token}) as restarted:
+        same = restarted.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path), "trusted": True})
+        restored_workspace_id = same.json()["workspace_id"]
+        assert restored_workspace_id == original_workspace_id
+        resumed = restarted.post(
+            "/api/v1/development/executions/restart-execution/resume",
+            json={"workspace_id": restored_workspace_id, "conversation_id": conversation_id},
+        )
+        assert resumed.status_code == 200, resumed.text
+
+        different = restarted.post("/api/v1/development/workspaces/open", json={"workspace_path": str(other_path), "trusted": True})
+        different_workspace_id = different.json()["workspace_id"]
+        denied = restarted.get(
+            "/api/v1/development/executions/restart-execution",
+            params={"workspace_id": different_workspace_id, "conversation_id": conversation_id},
+        )
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["code"] == "execution_scope_mismatch"

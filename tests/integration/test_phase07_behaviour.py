@@ -119,6 +119,17 @@ def test_phase07_read_results_are_cached_until_the_file_changes(tmp_path):
     assert "value = 2" in refreshed["content"]
 
 
+def test_phase07_read_results_redact_secret_values_before_model_context(tmp_path):
+    (tmp_path / "config.py").write_text("API_KEY = gsk_synthetic_secret_value\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    gateway = ModelGateway(MockProvider(), settings=Settings(model_max_retries=0), catalog=get_model_catalog())
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace))
+    result = loop._dispatch(workspace_id, {}, "read_file", {"path": "config.py"}, [])
+    assert "gsk_synthetic_secret_value" not in result["content"]
+    assert "[redacted]" in result["content"]
+
+
 def test_phase07_error_policy_does_not_escalate_models():
     policy = classify_execution_error(ProviderError("network unavailable", code="network_unavailable", category="network"), operation="model")
     assert policy.category == "network_error"

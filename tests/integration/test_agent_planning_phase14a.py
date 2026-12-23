@@ -103,6 +103,15 @@ def test_explicit_new_files_are_distinguished(planning_env):
     assert not (planning_env[1] / "src/login.tsx").exists()
 
 
+def test_conceptual_slash_phrase_is_not_treated_as_missing_file(planning_env):
+    plan = create_plan(
+        planning_env,
+        "Build a free parking website/app where users can find nearby spots",
+    )
+    assert "website/app" not in plan["proposed_files"]
+    assert all("website/app" not in step["file_paths"] for step in plan["steps"])
+
+
 def test_modify_plan_increments_revision_and_invalidates_approval(planning_env):
     client, _, _, _ = planning_env
     plan = create_plan(planning_env)
@@ -165,7 +174,7 @@ def test_persistence_survives_app_recreation(planning_env):
     assert listed.status_code == 200 and any(item["plan_id"] == plan["plan_id"] for item in listed.json())
 
 
-def test_plan_rebinds_to_new_workspace_id_after_backend_restart(planning_env, catalog):
+def test_plan_reuses_workspace_id_after_backend_restart(planning_env, catalog):
     client, root, old_workspace_id, provider = planning_env
     plan = create_plan(planning_env, "Review the current project")
     restarted = create_app(
@@ -178,7 +187,7 @@ def test_plan_rebinds_to_new_workspace_id_after_backend_restart(planning_env, ca
     restarted_client = TestClient(restarted)
     opened = restarted_client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(root)})
     new_workspace_id = opened.json()["workspace_id"]
-    assert new_workspace_id != old_workspace_id
+    assert new_workspace_id == old_workspace_id
     restored = restarted_client.get(f"/api/v1/development/planning?workspace_id={new_workspace_id}")
     assert restored.status_code == 200
     assert any(item["plan_id"] == plan["plan_id"] and item["workspace_id"] == new_workspace_id for item in restored.json())

@@ -53,6 +53,7 @@ export interface ChatResult {
   mode: "auto" | "ask" | "plan";
   answer: string;
   model_used: string;
+  provider?: string;
   context_files: string[];
   usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
   latency_ms: number;

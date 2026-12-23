@@ -88,6 +88,7 @@ class DevelopmentAgent(BaseAgent):
             result={
                 "answer": state["answer"],
                 "mode": mode,
+                "provider": state.get("provider", "agent"),
                 "context_files": context_files,
                 "usage": state["usage"],
                 "latency_ms": state["latency_ms"],

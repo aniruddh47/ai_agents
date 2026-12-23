@@ -7,11 +7,13 @@ import shutil
 import uuid
 import base64
 import fnmatch
+import json
 import mimetypes
 import os
+import tempfile
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from backend.core.exceptions import FrameworkError
 from backend.agents.development.schemas import FilePreviewResponse, ReplaceRequest, SearchRequest, SearchResult, WorkspaceFile
@@ -52,10 +54,106 @@ class WorkspaceService:
     sensitive_suffixes = {".pem", ".key"}
     max_read_bytes = 2_000_000
 
-    def __init__(self, authorized_roots: list[str | Path] | None = None) -> None:
+    def __init__(self, authorized_roots: list[str | Path] | None = None, identity_path: str | Path | None = None) -> None:
         self._workspaces: dict[str, Path] = {}
         self._trusted_workspaces: set[str] = set()
         self._authorized_roots = [Path(root).expanduser().resolve() for root in (authorized_roots or [])]
+        self._identity_path = Path(identity_path) if identity_path is not None else None
+        self._workspace_identities: dict[str, dict[str, object]] = self._load_workspace_identities()
+
+    @staticmethod
+    def canonical_workspace_path(raw_path: str | Path) -> tuple[Path, str]:
+        """Resolve aliases before identity lookup, including Windows casing."""
+        root = Path(raw_path).expanduser().resolve(strict=True)
+        canonical = os.path.normcase(os.path.normpath(str(root)))
+        return root, canonical
+
+    def _load_workspace_identities(self) -> dict[str, dict[str, object]]:
+        identity_paths = []
+        if self._identity_path is not None:
+            identity_paths.append(self._identity_path)
+            fallback = self._fallback_identity_path()
+            if fallback != self._identity_path:
+                identity_paths.append(fallback)
+        identity_path = next((path for path in identity_paths if path.is_file()), None)
+        if identity_path is None:
+            return {}
+        try:
+            payload = json.loads(identity_path.read_text(encoding="utf-8"))
+            raw = payload.get("workspaces", {}) if isinstance(payload, dict) else {}
+            if not isinstance(raw, dict):
+                return {}
+            result: dict[str, dict[str, object]] = {}
+            for path, value in raw.items():
+                if isinstance(path, str) and isinstance(value, dict) and isinstance(value.get("workspace_id"), str):
+                    canonical = os.path.normcase(os.path.normpath(str(Path(path).expanduser().resolve(strict=False))))
+                    # Workspace identity survives restart; trust does not. A
+                    # caller must explicitly trust the workspace in the new
+                    # backend session before protected operations are allowed.
+                    identity = {"workspace_id": value["workspace_id"], "trusted": False}
+                    previous = result.get(canonical)
+                    if previous is None or previous.get("workspace_id") == identity["workspace_id"]:
+                        result[canonical] = identity
+                    else:
+                        # A legacy file may contain aliases that collapse to one
+                        # path but disagree on identity. Keep that path unresolved;
+                        # open_workspace will issue a fresh identity instead of
+                        # silently selecting one ambiguous record.
+                        result.pop(canonical, None)
+            return result
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    @staticmethod
+    def _fallback_identity_path() -> Path:
+        return Path(tempfile.gettempdir()) / "Mantis" / "workspace-identities.json"
+
+    def _write_workspace_identities(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps({"version": 1, "workspaces": self._workspace_identities}, sort_keys=True), encoding="utf-8")
+        temporary.replace(path)
+
+    def _save_workspace_identities(self) -> None:
+        if self._identity_path is None:
+            return
+        try:
+            self._write_workspace_identities(self._identity_path)
+        except OSError:
+            fallback = self._fallback_identity_path()
+            if fallback == self._identity_path:
+                raise
+            self._identity_path = fallback
+            self._write_workspace_identities(fallback)
+
+    def restore_persisted_identities(self, candidates: Iterable[tuple[str | Path, str]]) -> dict[str, str]:
+        """Adopt only path-to-ID mappings that persisted data proves unambiguous."""
+        grouped: dict[str, set[str]] = {}
+        for raw_path, workspace_id in candidates:
+            if not raw_path or not workspace_id:
+                continue
+            try:
+                _, canonical = self.canonical_workspace_path(raw_path)
+            except (OSError, ValueError, WorkspaceError):
+                continue
+            grouped.setdefault(canonical, set()).add(str(workspace_id))
+
+        adopted: dict[str, str] = {}
+        changed = False
+        for canonical, workspace_ids in grouped.items():
+            if len(workspace_ids) != 1:
+                continue
+            workspace_id = next(iter(workspace_ids))
+            existing = self._workspace_identities.get(canonical)
+            if existing is not None and existing.get("workspace_id") != workspace_id:
+                continue
+            if existing is None:
+                self._workspace_identities[canonical] = {"workspace_id": workspace_id, "trusted": False}
+                changed = True
+            adopted[canonical] = workspace_id
+        if changed:
+            self._save_workspace_identities()
+        return adopted
 
     @property
     def authorized_roots(self) -> list[Path]:
@@ -74,14 +172,24 @@ class WorkspaceService:
             )
 
     def open_workspace(self, raw_path: str, *, trusted: bool = False) -> tuple[str, Path]:
-        root = Path(raw_path).expanduser().resolve(strict=True)
+        root, canonical = self.canonical_workspace_path(raw_path)
         if not root.is_dir():
             raise WorkspaceError("Workspace path must be a directory", code="invalid_workspace")
         self._check_workspace_root(root)
-        workspace_id = uuid.uuid4().hex
+        identity = self._workspace_identities.get(canonical)
+        workspace_id = str(identity["workspace_id"]) if identity else uuid.uuid4().hex
+        changed = identity is None
+        if identity is None:
+            identity = {"workspace_id": workspace_id, "trusted": False}
+            self._workspace_identities[canonical] = identity
+        if trusted and not bool(identity.get("trusted")):
+            identity["trusted"] = True
+            changed = True
         self._workspaces[workspace_id] = root
         if trusted:
             self._trusted_workspaces.add(workspace_id)
+        if changed:
+            self._save_workspace_identities()
         return workspace_id, root
 
     def is_trusted(self, workspace_id: str) -> bool:

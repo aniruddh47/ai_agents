@@ -17,7 +17,7 @@ from backend.providers.model_gateway import ModelGateway
 from backend.services.checkpoint_service import content_hash
 from backend.services.edit_proposal_store import EditProposalStore
 from backend.services.workspace_service import WorkspaceService
-from backend.core.security import redact_secrets
+from backend.core.security import redact_secrets, redaction_placeholder_would_replace_secret
 
 
 class ModelChangeSet(BaseModel):
@@ -196,6 +196,9 @@ class EditService:
         seen: set[str] = set()
         for change in proposed:
             errors: list[str] = []
+            if redact_secrets(change.proposed_content) != change.proposed_content:
+                errors.append("proposed content contains protected secret material and cannot be processed")
+                change.proposed_content = redact_secrets(change.proposed_content)
             normalized = change.path.replace("\\", "/")
             while normalized.startswith("./"):
                 normalized = normalized[2:]
@@ -245,6 +248,8 @@ class EditService:
                         errors.append("binary or non-UTF-8 modifications are not supported")
                     else:
                         actual_hash = content_hash(original)
+                        if redaction_placeholder_would_replace_secret(original, change.proposed_content):
+                            errors.append("proposed content would overwrite protected secret material with a redaction placeholder")
                         if change.change_type in {"modify", "delete"} and change.original_hash not in {None, "", actual_hash}:
                             errors.append("original_hash does not match the current file")
                         change.original_hash = actual_hash

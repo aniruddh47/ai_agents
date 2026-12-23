@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -21,6 +22,9 @@ from backend.core.security import redact_secrets
 
 from .base_provider import BaseProvider
 from .errors import classify_provider_error
+
+
+logger = logging.getLogger(__name__)
 
 
 class AnthropicProvider(BaseProvider):
@@ -41,6 +45,24 @@ class AnthropicProvider(BaseProvider):
             "anthropic-version": self.api_version,
             "content-type": "application/json",
         }
+
+    @staticmethod
+    def _safe_error_body(response: httpx.Response | None) -> str:
+        """Return the complete provider error body without credential material."""
+        if response is None:
+            return ""
+        try:
+            return redact_secrets(response.text)
+        except Exception:
+            return ""
+
+    @classmethod
+    def _log_http_error(cls, response: httpx.Response | None, *, stream: bool = False) -> str:
+        body = cls._safe_error_body(response)
+        if response is not None and response.status_code == 400:
+            label = "Anthropic stream HTTP 400" if stream else "Anthropic HTTP 400"
+            logger.error("%s response body: %s", label, body or "<empty>")
+        return body
 
     @staticmethod
     def _text_block(content: Any) -> dict[str, Any]:
@@ -209,8 +231,11 @@ class AnthropicProvider(BaseProvider):
         except asyncio.TimeoutError as exc:
             raise ModelTimeoutError("Anthropic request timed out", code="timeout", category="timeout") from exc
         except Exception as exc:
+            response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+            error_body = self._log_http_error(response)
             normalized = classify_provider_error(exc)
-            raise ProviderError(f"Anthropic {normalized.category}: {redact_secrets(str(normalized))}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=normalized.body) from exc
+            detail = error_body or normalized.body or redact_secrets(str(normalized))
+            raise ProviderError(f"Anthropic {normalized.category}: {detail}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=error_body or normalized.body) from exc
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[dict[str, Any]]:
         system, messages = self._messages(request.messages, request.metadata)
@@ -232,8 +257,11 @@ class AnthropicProvider(BaseProvider):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+            error_body = self._log_http_error(response, stream=True)
             normalized = classify_provider_error(exc)
-            raise ProviderError(f"Anthropic stream {normalized.category}: {redact_secrets(str(normalized))}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=normalized.body) from exc
+            detail = error_body or normalized.body or redact_secrets(str(normalized))
+            raise ProviderError(f"Anthropic stream {normalized.category}: {detail}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=error_body or normalized.body) from exc
 
     async def list_models(self) -> list[str]:
         async with httpx.AsyncClient(timeout=10) as client:

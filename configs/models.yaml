@@ -2,6 +2,7 @@ approved_models:
   - claude-haiku-5-5
   - claude-sonnet-5-5
   - claude-opus-5-5
+  - openai/gpt-oss-20b
 profiles:
   haiku:
     name: haiku
@@ -64,6 +65,25 @@ profiles:
     cache_read_price_per_mtok: 0.20
     supports_streaming: true
     supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  groq:
+    name: groq
+    alias: groq
+    display_name: Groq General
+    family: groq
+    model_id: openai/gpt-oss-20b
+    provider: groq
+    purpose: General conversation and non-coding questions
+    approved: true
+    supports_json: true
+    supports_tools: true
+    context_capacity: 131072
+    max_output_tokens: 32768
+    input_price_per_mtok: 0
+    output_price_per_mtok: 0
+    supports_streaming: true
+    supports_vision: false
     supports_reasoning: true
     enabled: true
 

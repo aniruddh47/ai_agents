@@ -209,6 +209,51 @@ class PlanningService:
         return list(dict.fromkeys(candidates))[:30]
 
     @staticmethod
+    def _normalized_path(path: str) -> str:
+        """Return the workspace-relative form used for path comparisons.
+
+        Natural-language requests often contain slash-separated concepts such
+        as ``website/app``.  Those tokens are only valid evidence when they
+        match an actual discovered workspace file.  Keeping comparison logic
+        in one place also handles the Windows slash form consistently.
+        """
+        return path.replace("\\", "/").lstrip("./")
+
+    @classmethod
+    def _existing_explicit_paths(cls, explicit: list[str], existing: list[str]) -> list[str]:
+        existing_by_normalized = {
+            cls._normalized_path(path): path
+            for path in existing
+        }
+        return list(dict.fromkeys(
+            existing_by_normalized[cls._normalized_path(path)]
+            for path in explicit
+            if cls._normalized_path(path) in existing_by_normalized
+        ))
+
+    @staticmethod
+    def _new_file_candidates(explicit: list[str], existing: list[str]) -> list[str]:
+        """Keep only explicit-looking *files* as proposed new files.
+
+        A slash-only token without an extension is frequently prose (for
+        example, ``website/app``).  It must not become a fake file evidence
+        entry.  Real new files such as ``src/login.tsx`` remain proposed.
+        """
+        existing_normalized = {
+            PlanningService._normalized_path(path)
+            for path in existing
+        }
+        candidates: list[str] = []
+        for path in explicit:
+            normalized = PlanningService._normalized_path(path)
+            if normalized in existing_normalized:
+                continue
+            if "." not in Path(normalized).name:
+                continue
+            candidates.append(normalized)
+        return list(dict.fromkeys(candidates))
+
+    @staticmethod
     def _steps(request: str, decision: IntentDecision, existing: list[str], explicit: list[str]) -> list[PlanningStep]:
         evidence_paths = list(dict.fromkeys([*existing[:12], *explicit]))
         steps = [PlanningStep(order=1, title="Confirm scope and constraints", description="Translate the request into an explicit objective, boundaries, assumptions, and acceptance criteria before any implementation work.", expected_result="A reviewable scope with no hidden backend, file, or command expansion.", file_paths=evidence_paths[:6], proposed_operation="review", risk="low")]
@@ -319,8 +364,12 @@ class PlanningService:
         else:
             loop_result = type("PlanningResult", (), {"summary": "No workspace is registered; the plan is based on the request only.", "usage": {}})()
         now = _now()
-        proposed = [path for path in explicit if path not in existing]
-        steps = self._steps(payload.request, decision, context_files, explicit)
+        existing_explicit = self._existing_explicit_paths(explicit, existing)
+        proposed = self._new_file_candidates(explicit, existing)
+        # Only discovered existing files may be attached as execution context.
+        # A prose target such as "website/app" is not a file reference and is
+        # therefore left for the implementation step to interpret.
+        steps = self._steps(payload.request, decision, context_files, existing_explicit)
         self._validate_steps(steps)
         plan = AgentPlan(plan_id=uuid4().hex, task_id=payload.task_id, workspace_id=payload.workspace_id, workspace_path=workspace_path, conversation_id=payload.conversation_id, original_request=payload.request, objective=payload.request.strip(), scope=decision.scope, constraints=self._constraints(payload.request, decision), assumptions=["Only authorized, read-only project evidence was used.", "No file mutation or terminal execution is authorized in this phase."], relevant_project_evidence=evidence, existing_files=existing[:50], proposed_files=proposed, steps=steps, status="AWAITING_APPROVAL", created_at=now, updated_at=now, analysis_summary=loop_result.summary[:20_000], language=decision.language, usage=loop_result.usage or {}, context_files_used=context_files, project_snapshot=self._snapshot(payload.workspace_id, context_files, self.workspace_service))
         plan.content_hash = _hash_plan(plan)

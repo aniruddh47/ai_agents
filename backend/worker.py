@@ -182,8 +182,35 @@ async def run_worker(run_id: str) -> int:
             state["change_set"] = result.change_set
             progress.append("Waiting for approval")
         else:
-            state["status"] = "completed"
-            progress.append("Completed (no file changes)")
+            if state.get("intent") == "small_edit":
+                command_result = state.get("command_result")
+                exit_code = getattr(command_result, "exit_code", None)
+                if isinstance(command_result, dict):
+                    exit_code = command_result.get("exit_code")
+                if command_result is not None and exit_code == 0:
+                    command = list(getattr(command_result, "command", []) or (command_result.get("command", []) if isinstance(command_result, dict) else []))
+                    state["status"] = "completed"
+                    state["execution_status"] = "completed"
+                    state["change_status"] = "not_applicable"
+                    state["verification_status"] = "verified"
+                    state["verification_evidence"] = [{
+                        "command": command,
+                        "exit_code": 0,
+                        "stdout": str(getattr(command_result, "stdout", "") or (command_result.get("stdout", "") if isinstance(command_result, dict) else ""))[:4_000],
+                        "stderr": str(getattr(command_result, "stderr", "") or (command_result.get("stderr", "") if isinstance(command_result, dict) else ""))[:4_000],
+                        "duration_ms": getattr(command_result, "duration_ms", 0) or (command_result.get("duration_ms", 0) if isinstance(command_result, dict) else 0),
+                        "source": "approved_command",
+                    }]
+                    state["error"] = None
+                    progress.append("No file changes needed; verification passed")
+                else:
+                    state["status"] = "failed"
+                    state["execution_status"] = "failed"
+                    state["error"] = "Agent produced no file changes for this edit request."
+                    progress.append("Failed (no file changes)")
+            else:
+                state["status"] = "completed"
+                progress.append("Completed (no file changes)")
         state["plan"] = result.summary
         state["model_used"] = result.model_used
         if result.read_hashes:

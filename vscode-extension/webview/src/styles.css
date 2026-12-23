@@ -132,6 +132,7 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 .proposal-actions button, .plan-editor-actions button { min-height: 28px; transition: background-color .12s ease, border-color .12s ease; }
 .plan-step { border-radius: 5px; }
 .plan-step:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.composer .usage-mini { display: none; }
 @media (max-width: 360px) {
   .welcome { margin-top: 6%; padding-inline: 6px; }
   .message-body { font-size: 12px; }

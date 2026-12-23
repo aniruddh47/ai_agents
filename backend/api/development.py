@@ -76,6 +76,7 @@ from backend.agents.development.schemas import (
 from backend.core.exceptions import FrameworkError
 from backend.core.config import get_model_catalog
 from backend.core.schemas import TaskRequest
+from backend.core.security import redact_secrets
 from backend.services.code_runner import CodeRunnerError
 from backend.services.execution_service import ExecutionError
 from backend.services.task_service import TaskService
@@ -85,6 +86,7 @@ from backend.services.checkpoint_service import content_hash
 from backend.services.code_index_service import CodeIndexError
 from backend.services.memory_service import MemoryError
 from backend.services.agent_execution_service import AgentExecutionError
+from backend.services.context_bundle import ContextBundleBuilder, ContextItemInput, RequiredContextTooLarge
 
 try:
     from watchfiles import awatch
@@ -115,6 +117,58 @@ def _chat_greeting(message: str) -> str:
     return "Hi! I’m ready to help with your project."
 
 
+def _ask_context_bundle(request: Request, payload: DevelopmentChatRequest, model_profile: str, context: str, history: list[dict[str, str]]):
+    """Build the Phase 1 Ask bundle around the existing context assembly."""
+    profile = request.app.state.gateway.catalog.profile(model_profile)
+    capacity = max(1, int(profile.context_capacity))
+    output_reserve = max(1, int(profile.max_output_tokens))
+    hard_limit = max(1, capacity - output_reserve - max(512, capacity // 100))
+    workspace_path = None
+    scope_validated = not bool(payload.workspace_id)
+    if payload.workspace_id:
+        workspace_path = str(request.app.state.workspace_service.root_for(payload.workspace_id))
+        scope_validated = True
+    builder = ContextBundleBuilder(
+        request_id=payload.task_id,
+        mode="ask",
+        workspace_id=payload.workspace_id,
+        canonical_workspace_path=workspace_path,
+        scope_validated=scope_validated,
+        conversation_id=payload.conversation_id,
+        model_capacity=capacity,
+        output_reserve=output_reserve,
+        hard_input_limit=hard_limit,
+        preferred_input_limit=hard_limit,
+    )
+    for index, message in enumerate(history):
+        builder.add(ContextItemInput(
+            source="conversation",
+            content=str(message.get("content", "")),
+            conversation_id=payload.conversation_id,
+            source_reference=f"history[{index}]",
+            retrieval_method="conversation_service",
+            authorized=True,
+        ))
+    if payload.current_file and payload.current_content is not None and payload.workspace_id:
+        builder.add(ContextItemInput(
+            source="active_file",
+            path=payload.current_file,
+            content=payload.current_content,
+            source_reference="editor active document",
+            retrieval_method="editor_buffer",
+            authorized=True,
+        ))
+    if context:
+        builder.add(ContextItemInput(
+            source="assembled_context",
+            content=context,
+            source_reference="ContextService.build_context",
+            retrieval_method="context_service",
+            authorized=bool(payload.workspace_id),
+        ))
+    return builder.build(payload.task, selection=payload.selection)
+
+
 def _raise_http(exc: FrameworkError) -> None:
     code = getattr(exc, "code", "workspace_error")
     error_status = status.HTTP_403_FORBIDDEN if code in {"path_escape", "sensitive_file", "linked_path", "workspace_not_authorized", "workspace_trust_required", "workspace_required", "plan_scope_mismatch", "execution_scope_mismatch", "conversation_mismatch"} else status.HTTP_404_NOT_FOUND if code in {"unknown_workspace", "not_found", "unknown_plan", "unknown_plan_step", "unknown_conversation", "unknown_execution", "unknown_execution_step"} else status.HTTP_409_CONFLICT if code in {"stale_change", "restore_conflict", "duplicate_approval", "checkpoint_already_restored", "workspace_mismatch", "stale_plan_revision", "stale_plan_approval", "plan_not_awaiting_approval", "duplicate_plan_decision", "dependent_plan_step", "circular_plan_dependency", "invalid_plan_dependencies", "invalid_execution_dependencies", "plan_not_approved", "stale_execution_approval", "invalid_execution_transition", "duplicate_execution_control", "stale_execution_plan"} else status.HTTP_400_BAD_REQUEST
@@ -128,11 +182,18 @@ def _model_error_code(exc: Exception, default: str) -> str:
     return getattr(exc, "code", default)
 
 
-def _resolve_model_profile(request: Request, requested: str | None, task: str, *, intent: str | None = None, context_metadata: dict | None = None) -> tuple[str, dict]:
+def _resolve_model_profile(request: Request, requested: str | None, task: str, *, intent: str | None = None, task_kind: str | None = None, context_metadata: dict | None = None) -> tuple[str, dict]:
     gateway = request.app.state.gateway
     router = getattr(gateway, "model_router", None)
     if router is not None:
         decision = router.route(requested or "auto", task, intent=intent, context_metadata=context_metadata)
+        requested_value = (requested or "auto").strip().lower()
+        if requested_value == "auto" and intent == "question" and task_kind in {None, "question"} and "groq" in getattr(getattr(gateway, "catalog", None), "profiles", {}):
+            # General questions are cheap Groq work. Project/code questions
+            # have a more specific task kind and remain on Claude.
+            resolver = getattr(gateway, "resolve_profile", None)
+            selected = resolver("groq", {"task": task, "intent": intent}) if callable(resolver) else "groq"
+            return selected, {**decision.metadata(), "selected_model": selected, "routing_reason": "Groq selected for a non-coding question."}
         resolver = getattr(gateway, "resolve_profile", None)
         selected = resolver(decision.selected, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else decision.selected
         return selected, decision.metadata()
@@ -824,7 +885,7 @@ async def git_status(workspace_id: str, request: Request) -> GitStatusResponse:
 @router.get("/workspaces/{workspace_id}/git/diff")
 async def git_diff(workspace_id: str, request: Request, path: str | None = None, scope: str = "working") -> dict[str, str]:
     try:
-        return {"diff": await request.app.state.git_service.diff(workspace_id, path, scope)}
+        return {"diff": redact_secrets(await request.app.state.git_service.diff(workspace_id, path, scope))}
     except (WorkspaceError, GitServiceError) as exc:
         _raise_http(exc)
     raise AssertionError("unreachable")
@@ -1309,7 +1370,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         [message.model_dump() for message in payload.prior_messages],
     )
     decision = await request.app.state.intent_router.classify(payload.task, history[-6:], profile=payload.model_profile)
-    model_profile, routing_metadata = _resolve_model_profile(request, payload.model_profile, payload.task, intent=decision.intent)
+    model_profile, routing_metadata = _resolve_model_profile(request, payload.model_profile, payload.task, intent=decision.intent, task_kind=decision.task_kind)
     # Controls are handled before any context build or model call. This keeps
     # "stop", "status" and similar steering messages cheap and deterministic.
     if decision.control == "cancel":
@@ -1402,6 +1463,29 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     except WorkspaceError as exc:
         _raise_http(exc)
         raise AssertionError("unreachable")
+    try:
+        ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history)
+    except RequiredContextTooLarge as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    bundle_summary = {
+        "schema_version": ask_bundle.schema_version,
+        "mode": ask_bundle.mode,
+        "workspace_id": ask_bundle.workspace_id,
+        "conversation_id": ask_bundle.conversation_id,
+        "sources": [item.source for item in ask_bundle.included_items],
+        "included_items": len(ask_bundle.included_items),
+        "total_items": len(ask_bundle.items),
+        "estimated_input_tokens": ask_bundle.token_budget.estimated_input_tokens,
+        "allocated_input_tokens": ask_bundle.token_budget.allocated_input_tokens,
+        "hard_input_limit": ask_bundle.token_budget.hard_input_limit,
+        "excluded_items": [
+            {"source": item.source, "reason": item.exclusion_reason}
+            for item in ask_bundle.items if not item.included
+        ],
+    }
     if decision.intent == "question" and payload.workspace_id:
         readonly = await request.app.state.agent_service.loop.run(
             task_id=payload.task_id,
@@ -1414,6 +1498,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             is_cancelled=lambda: False,
             allow_edits=False,
             profile=model_profile,
+            allow_fallback=model_profile == "auto",
         )
         memory_metadata = await _memory_metadata(request, payload.workspace_id, payload, readonly.summary, context)
         return ChatResult(
@@ -1421,10 +1506,11 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             mode=payload.mode,
             answer=readonly.summary,
             model_used=readonly.model_used or _configured_model_id(request),
+            provider=getattr(readonly, "provider", None) or str(getattr(request.app.state.gateway, "provider_name", "agent")),
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
-            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), **memory_metadata},
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": bundle_summary, **memory_metadata},
         )
     agent = request.app.state.development_agent
     result = await agent.execute(
@@ -1452,10 +1538,11 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         mode=payload.mode,
         answer=data["answer"],
         model_used=result.model_used or _configured_model_id(request),
+        provider=str(data.get("provider") or "agent"),
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
-            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), **memory_metadata},
+            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": bundle_summary, **memory_metadata},
     )
 
 
@@ -1703,7 +1790,12 @@ async def get_edit_preview(task_id: str, relative_path: str, workspace_id: str, 
             _raise_http(exc)
         if change.original_hash and content_hash(original) != change.original_hash:
             raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The original file changed after review; regenerate the proposal."})
-    return {"path": normalized, "original_content": original, "proposed_content": change.proposed_content, "operation": change.change_type}
+    return {
+        "path": normalized,
+        "original_content": redact_secrets(original),
+        "proposed_content": redact_secrets(change.proposed_content),
+        "operation": change.change_type,
+    }
 
 
 def _restore_edit_proposals(request: Request, workspace_id: str, conversation_id: str) -> list[ChangeSet]:

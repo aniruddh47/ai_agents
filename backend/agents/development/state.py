@@ -15,6 +15,7 @@ class DevelopmentState(TypedDict, total=False):
     messages: list[dict[str, str]]
     answer: str
     model_used: str
+    provider: str
     usage: dict[str, int]
     latency_ms: float
 

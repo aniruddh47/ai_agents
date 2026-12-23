@@ -747,6 +747,7 @@ class ChatResult(BaseModel):
     mode: DevelopmentMode
     answer: str
     model_used: str
+    provider: str = "agent"
     context_files: list[str]
     usage: dict[str, int]
     latency_ms: float

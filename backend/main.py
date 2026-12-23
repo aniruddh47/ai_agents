@@ -100,7 +100,7 @@ def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -
 
 
 def create_app(
-    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, planning_db_path: str | Path | None = None, agent_execution_db_path: str | Path | None = None, worker_mode: bool | None = None
+    *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, planning_db_path: str | Path | None = None, agent_execution_db_path: str | Path | None = None, workspace_identity_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
     # Extension-managed offline sessions must use the deterministic provider in
@@ -115,7 +115,9 @@ def create_app(
     configured_roots = None
     if runtime_settings.mantis_workspace_roots:
         configured_roots = [root.strip() for root in runtime_settings.mantis_workspace_roots.split(";") if root.strip()]
-    workspace_service = WorkspaceService(configured_roots)
+    if workspace_identity_path is None:
+        workspace_identity_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "workspace-identities.json"
+    workspace_service = WorkspaceService(configured_roots, workspace_identity_path)
     development_agent = DevelopmentAgent(runtime_gateway)
     app = FastAPI(title="AI Agent", version="0.1.0")
     session_token = secrets.token_urlsafe(32)
@@ -226,6 +228,14 @@ def create_app(
     if gateway is not None and agent_execution_db_path is None:
         agent_execution_db_path = Path(tempfile.gettempdir()) / f"mantis-test-executions-{secrets.token_hex(8)}.sqlite3"
     app.state.agent_execution_store = AgentExecutionStore(agent_execution_db_path)
+    persisted_scope_candidates: list[tuple[str | Path, str]] = []
+    for plan in app.state.planning_store.list():
+        if plan.workspace_path and plan.workspace_id:
+            persisted_scope_candidates.append((plan.workspace_path, plan.workspace_id))
+    for record in app.state.agent_execution_store.list():
+        if record.workspace_path and record.workspace_id:
+            persisted_scope_candidates.append((record.workspace_path, record.workspace_id))
+    app.state.workspace_service.restore_persisted_identities(persisted_scope_candidates)
     app.state.agent_execution_service = AgentExecutionService(
         workspace_service,
         app.state.context_service,

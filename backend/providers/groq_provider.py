@@ -16,6 +16,14 @@ from .base_provider import BaseProvider
 class GroqProvider(BaseProvider):
     name = "groq"
 
+    # Groq's Qwen endpoint rejects the larger catalog default with a 400:
+    # ``max_tokens must be less than or equal to 16384``.  Keep this limit at
+    # the provider boundary so catalog values remain usable by other providers
+    # and every Groq caller gets the same safe request shape.
+    _MODEL_MAX_OUTPUT_TOKENS = {
+        "qwen/qwen3.8-27b": 16_384,
+    }
+
     def __init__(self, api_key: str | None):
         self.api_key = api_key
 
@@ -44,6 +52,13 @@ class GroqProvider(BaseProvider):
         }
         return {"rate_limits": values} if values else {}
 
+    @classmethod
+    def _effective_max_tokens(cls, model_id: str, requested: int | None) -> int | None:
+        if requested is None:
+            return None
+        limit = cls._MODEL_MAX_OUTPUT_TOKENS.get(model_id.lower())
+        return min(int(requested), limit) if limit is not None else int(requested)
+
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
         if not self.api_key:
             raise ProviderError("GROQ_API_KEY is not configured", code="missing_api_key", category="auth")
@@ -64,8 +79,9 @@ class GroqProvider(BaseProvider):
             kwargs["tools"] = request.tools
         if request.tool_choice:
             kwargs["tool_choice"] = request.tool_choice
-        if request.max_tokens is not None:
-            kwargs["max_tokens"] = int(request.max_tokens)
+        effective_max_tokens = self._effective_max_tokens(request.model_id, request.max_tokens)
+        if effective_max_tokens is not None:
+            kwargs["max_tokens"] = effective_max_tokens
 
         try:
             # LiteLLM's async transport is unreliable under Uvicorn's Windows

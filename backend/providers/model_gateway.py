@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import time
 from time import perf_counter
@@ -60,7 +61,9 @@ class ModelGateway:
         # safety net. Injected providers remain deterministic test doubles and
         # must keep their original failure semantics.
         self._managed_provider = provider is None
-        self._allow_mock_fallback = self._managed_provider
+        # Evaluation live runs must expose the real provider failure.  This is
+        # intentionally opt-in and does not alter normal application fallback.
+        self._allow_mock_fallback = self._managed_provider and os.environ.get("MANTIS_EVAL_DISABLE_MOCK_FALLBACK") != "1"
         self.provider = provider or self._build_configured_provider()
         self.checkpoint_callback = checkpoint_callback
         self.model_router = model_router or TaskComplexityRouter()
@@ -101,9 +104,15 @@ class ModelGateway:
         selected_profile = self.catalog.alias(selected)
         configured_provider = self.settings.development_agent_provider.strip().lower()
         if selected_profile.provider.strip().lower() != configured_provider:
+            alternate = self.provider_catalog.config_for(selected_profile.model_id)
+            cross_provider_allowed = bool(
+                self.settings.anthropic_cross_provider_fallback
+                and alternate is not None
+                and alternate.approved_for_repo_code
+            )
             # Injected offline providers are intentionally provider-neutral so
             # existing deterministic tests can exercise any catalog profile.
-            if getattr(self.provider, "is_live", True) or configured_provider not in {"anthropic", "groq"}:
+            if (getattr(self.provider, "is_live", True) or configured_provider not in {"anthropic", "groq"}) and not cross_provider_allowed:
                 raise ConfigurationError(f"Model profile provider mismatch: {selected_profile.provider} != {configured_provider}")
         return selected_profile.name
 
@@ -336,11 +345,12 @@ class ModelGateway:
                         metadata=request_limits,
                         provider=candidate_provider,
                     )
-                    if response.provider_metadata:
+                    response_metadata = {**response.provider_metadata, "provider": candidate_provider_name}
+                    if response_metadata:
                         self.spending_manager.record_provider_metadata(
                             candidate_provider_name,
                             response.model,
-                            response.provider_metadata,
+                            response_metadata,
                         )
                     self._validate_tool_calls(response.tool_calls)
                     if not str(response.content or "").strip() and not response.tool_calls:
@@ -369,7 +379,7 @@ class ModelGateway:
                         tool_calls=response.tool_calls,
                         usage=response.usage,
                         latency_ms=(perf_counter() - started) * 1000,
-                        provider_metadata=response.provider_metadata,
+                        provider_metadata=response_metadata,
                     )
                 except Exception as exc:
                     normalized = classify_provider_error(exc)
@@ -479,6 +489,7 @@ class ModelGateway:
                     tool_calls=response.tool_calls,
                     usage=response.usage,
                     latency_ms=0,
+                    provider_metadata={"provider": "mock"},
                 )
             except Exception as exc:
                 errors.append(classify_provider_error(exc))

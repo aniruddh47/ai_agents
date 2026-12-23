@@ -707,7 +707,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       type: "assistant",
       content: result.answer,
       model: result.model_used,
-      provider: offline ? "mock" : (this.backend.currentStatus.provider ?? "configured"),
+      provider: result.provider ?? (offline ? "mock" : "agent"),
       offline,
       responseSource: offline ? "local" : "backend",
       usage: result.usage,

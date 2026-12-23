@@ -438,11 +438,46 @@ class AgentService:
                 state["current_step"] = "Waiting for correction approval"
             progress.append("Waiting for approval")
         else:
-            state["status"] = "completed"
-            state["execution_status"] = "completed"
-            state["change_status"] = "not_applicable"
-            state["verification_status"] = "not_applicable"
-            progress.append("Completed (no file changes)")
+            if state.get("intent") == "small_edit":
+                command_result = state.get("command_result")
+                exit_code = getattr(command_result, "exit_code", None)
+                if isinstance(command_result, dict):
+                    exit_code = command_result.get("exit_code")
+                if command_result is not None and exit_code == 0:
+                    command = list(getattr(command_result, "command", []) or (command_result.get("command", []) if isinstance(command_result, dict) else []))
+                    state["status"] = "completed"
+                    state["execution_status"] = "completed"
+                    state["change_status"] = "not_applicable"
+                    state["verification_status"] = "verified"
+                    state["verification_evidence"] = [{
+                        "command": command,
+                        "exit_code": 0,
+                        "stdout": str(getattr(command_result, "stdout", "") or (command_result.get("stdout", "") if isinstance(command_result, dict) else ""))[:4_000],
+                        "stderr": str(getattr(command_result, "stderr", "") or (command_result.get("stderr", "") if isinstance(command_result, dict) else ""))[:4_000],
+                        "duration_ms": getattr(command_result, "duration_ms", 0) or (command_result.get("duration_ms", 0) if isinstance(command_result, dict) else 0),
+                        "source": "approved_command",
+                    }]
+                    state["error"] = None
+                    state["remaining_blockers"] = []
+                    if "no change" not in state["plan"].lower() and "already pass" not in state["plan"].lower():
+                        state["plan"] = f"No file changes were needed; verification passed: {' '.join(command)} (exit code 0)."
+                    progress.append("No file changes needed; verification passed")
+                else:
+                    error = "Agent produced no file changes for this edit request."
+                    state["status"] = "failed"
+                    state["execution_status"] = "failed"
+                    state["change_status"] = "not_applicable"
+                    state["verification_status"] = "not_applicable"
+                    state["error"] = error
+                    state["remaining_blockers"] = [error]
+                    state.setdefault("errors_encountered", []).append({"message": error, "error_category": "no_file_changes", "retryable": True})
+                    progress.append("Failed (no file changes)")
+            else:
+                state["status"] = "completed"
+                state["execution_status"] = "completed"
+                state["change_status"] = "not_applicable"
+                state["verification_status"] = "not_applicable"
+                progress.append("Completed (no file changes)")
         self._save(task_id)
 
     async def retry_debug(self, task_id: str) -> AgentTaskResponse:
