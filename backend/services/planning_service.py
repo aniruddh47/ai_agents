@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import asyncio
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +57,18 @@ class PlanningStore:
     """Small SQLite store with atomic plan replacement and no source content."""
 
     def __init__(self, path: str | Path | None = None):
-        self.path = str(path or (Path.home() / "AppData" / "Local" / "Mantis" / "plans.sqlite3"))
+        if path is None:
+            preferred = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "plans.sqlite3"
+            try:
+                preferred.parent.mkdir(parents=True, exist_ok=True)
+                probe = preferred.parent / ".plans-write-test"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink()
+            except (OSError, PermissionError):
+                preferred = Path(tempfile.gettempdir()) / "Mantis" / "plans.sqlite3"
+                preferred.parent.mkdir(parents=True, exist_ok=True)
+            path = preferred
+        self.path = str(path)
         self._memory = self.path == ":memory:"
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(self.path, check_same_thread=False) if self._memory else None

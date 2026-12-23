@@ -24,6 +24,7 @@ from backend.agents.development.schemas import (
     VerificationRequest,
     DevelopmentCapabilities,
     DevelopmentChatRequest,
+    IntentClassifyRequest,
     DevelopmentHealth,
     EditRequest,
     FileContentResponse,
@@ -202,7 +203,7 @@ async def capabilities(request: Request) -> DevelopmentCapabilities:
     model_id = _configured_model_id(request)
     return DevelopmentCapabilities(
         model_id=model_id,
-        modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "planning_only"},
+        modes={"auto": "automatic_routing", "ask": "available", "plan": "available", "edit": "approval_required", "agent": "approval_required"},
         provider_health=health,
     )
 
@@ -223,6 +224,26 @@ async def spending_status(request: Request) -> dict:
         "mock_usage_non_billable": not bool(getattr(request.app.state.gateway, "is_live_provider", False)),
         "spending_persistence": "persistent_provider_ledger",
     }
+
+
+@router.post("/intent")
+async def classify_intent(payload: IntentClassifyRequest, request: Request) -> dict:
+    """Classify a request without executing tools or making a provider call.
+
+    The desktop Auto mode uses this endpoint to choose the existing Ask, Agent,
+    or approval-based Edit workflow. Keeping the probe deterministic avoids a
+    hidden paid model request just to choose a UI route.
+    """
+    history = _conversation_history(
+        request,
+        payload.conversation_id,
+        payload.workspace_id,
+        payload.task,
+        [item.model_dump() for item in payload.prior_messages],
+        allow_missing=True,
+    )
+    decision = await request.app.state.intent_router.classify(payload.task, history[-6:], use_model=False, profile=payload.model_profile)
+    return decision.model_dump()
 
 
 @router.get("/optimization-metrics")

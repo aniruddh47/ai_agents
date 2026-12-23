@@ -446,7 +446,21 @@ export class BackendManager implements vscode.Disposable {
   }
 
   private mode(): "managed" | "existing" { return String(this.configuration<string>("mode", "managed")) === "existing" ? "existing" : "managed"; }
-  private offlineMode(): boolean { return this.configuration("offlineTestMode", false); }
+  private offlineMode(): boolean {
+    // Offline mode is a workspace safety choice. Do not let a global setting
+    // from a test window silently turn every other project into MockProvider.
+    // A workspace-level true/false value is respected; no workspace override
+    // means live provider mode.
+    const configuration = vscode.workspace.getConfiguration("mantis.backend");
+    const inspected = configuration.inspect<boolean>("offlineTestMode");
+    if (inspected && Object.prototype.hasOwnProperty.call(inspected, "workspaceFolderValue")) {
+      return inspected.workspaceFolderValue === true;
+    }
+    // The fallback keeps the isolated Extension Host harness deterministic;
+    // real VS Code exposes inspect() and therefore never uses globalValue.
+    if (typeof configuration.inspect !== "function") return configuration.get<boolean>("offlineTestMode", false);
+    return false;
+  }
   private automaticRestart(): boolean { return this.configuration("automaticRestart", true); }
   private maxRestartAttempts(): number { return this.configuration("maxAutomaticRestartAttempts", 3); }
   public startupDeadlineMs(): number { return Math.max(1_000, Number(this.configuration("startupTimeoutSeconds", 60)) * 1_000); }

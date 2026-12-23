@@ -31,6 +31,18 @@ export interface Capabilities {
   provider_health?: Record<string, unknown>;
 }
 
+export interface IntentDecision {
+  intent: "chat" | "question" | "small_edit" | "multi_step_task" | "ambiguous";
+  task_kind?: string;
+  reason?: string;
+  question?: string | null;
+  options?: string[];
+  control?: string;
+  confidence?: number;
+  read_only?: boolean;
+  requires_context?: boolean;
+}
+
 export interface ConnectivityProbe {
   transport: "fetch" | "node:http" | "mantis-client";
   path: string;
@@ -46,7 +58,7 @@ export interface ConnectivityProbe {
 export interface EditProposal {
   change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string | null; instruction: string;
   request_id?: string | null; summary: string; status: string; checkpoint_id?: string | null;
-  changes: Array<{ change_id: string; path: string; change_type: "create" | "modify"; original_hash?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
+  changes: Array<{ change_id: string; path: string; change_type: "create" | "modify" | "delete"; original_hash?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
 }
 
 export class MantisClient {
@@ -129,7 +141,7 @@ export class MantisClient {
   public async chat(payload: {
     task_id: string;
     task: string;
-    mode: "ask" | "plan";
+    mode: "auto" | "ask" | "plan";
     workspace_id?: string;
     conversation_id?: string;
     current_file?: string;
@@ -143,6 +155,20 @@ export class MantisClient {
       method: "POST",
       body: JSON.stringify(payload),
       signal
+    });
+  }
+
+  public async classifyIntent(payload: {
+    task: string;
+    workspace_id?: string;
+    conversation_id?: string;
+    prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
+    model_profile?: string;
+  }, signal?: AbortSignal): Promise<IntentDecision> {
+    return this.request<IntentDecision>("/api/v1/development/intent", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
     });
   }
 
@@ -233,7 +259,7 @@ export class MantisClient {
     return this.request<EditProposal>(`/api/v1/development/edit/${encodeURIComponent(taskId)}?workspace_id=${encodeURIComponent(workspaceId)}`, { signal });
   }
 
-  public async getEditPreview(taskId: string, path: string, proposal: EditProposal, signal?: AbortSignal): Promise<{ path: string; original_content: string; proposed_content: string; operation: "create" | "modify" }> {
+  public async getEditPreview(taskId: string, path: string, proposal: EditProposal, signal?: AbortSignal): Promise<{ path: string; original_content: string; proposed_content: string; operation: "create" | "modify" | "delete" }> {
     const params = new URLSearchParams({ workspace_id: proposal.workspace_id, conversation_id: proposal.conversation_id ?? "", proposal_id: proposal.change_set_id });
     return this.request(`/api/v1/development/edit/${encodeURIComponent(taskId)}/preview/${path.split("/").map(encodeURIComponent).join("/")}?${params.toString()}`, { signal });
   }
@@ -257,10 +283,11 @@ export class MantisClient {
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const method = (init.method ?? "GET").toUpperCase();
-    const canRefresh = method === "GET" || method === "HEAD";
     return this.requestOnce<T>(path, init).catch(async (error: unknown) => {
-      if (canRefresh && error instanceof AuthenticationError) {
+      // LocalSessionMiddleware rejects an invalid token before the endpoint
+      // handler runs, so retrying once is safe for POST chat/edit/plan calls
+      // after a managed backend restart as well as for GET requests.
+      if (error instanceof AuthenticationError) {
         this.session.reset();
         return this.requestOnce<T>(path, init);
       }

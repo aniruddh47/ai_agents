@@ -19,6 +19,7 @@ test("manifest exposes the Mantis activity bar and F5 entry point", () => {
   assert.equal(packageJson.contributes.views.mantis[0].id, "mantis.assistantView");
   assert.ok(packageJson.contributes.commands.some((item) => item.command === "mantis.openChat"));
   assert.ok(packageJson.contributes.configuration.properties["mantis.backend.offlineTestMode"]);
+  assert.equal(packageJson.contributes.configuration.properties["mantis.backend.offlineTestMode"].scope, "resource");
 });
 
 test("extension uses the real session and development chat contracts", () => {
@@ -88,4 +89,9 @@ test("offline simulation remains visibly labeled and accessible", () => {
   assert.match(appSource, /MockProvider · simulated/);
   assert.match(appSource, /Offline simulation\. Responses use MockProvider and are not billable/);
   assert.match(appSource, /Simulated \$\{tokens\(message\.usage\?\.total_tokens\)\} tokens/);
+});
+
+test("offline mode is workspace-scoped and ignores a global test setting", () => {
+  assert.match(managerSource, /workspaceFolderValue/);
+  assert.match(managerSource, /global setting/);
 });

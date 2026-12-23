@@ -7,7 +7,7 @@ import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecor
 
 type HostMessage =
   | { type: "ready" }
-  | { type: "send"; text: string; mode: "ask" | "plan" | "edit" | "agent"; model: string }
+  | { type: "send"; text: string; mode: "auto" | "ask" | "plan" | "edit" | "agent"; model: string }
   | { type: "editAction"; action: "preview" | "accept" | "reject" | "acceptAll" | "rejectAll" | "cancel" | "undo"; taskId: string; proposalId: string; path?: string }
   | { type: "planAction"; action: "approve" | "reject" | "cancel" | "modify"; planId: string; instruction?: string }
   | { type: "executionAction"; action: "start" | "pause" | "resume" | "cancel" | "retry"; executionId?: string; planId?: string; stepId?: string }
@@ -29,7 +29,7 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
   if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
-  if (message.type === "send") return typeof message.text === "string" && ["ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
+  if (message.type === "send") return typeof message.text === "string" && ["auto", "ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
   if (message.type === "editAction") return ["preview", "accept", "reject", "acceptAll", "rejectAll", "cancel", "undo"].includes(String(message.action)) && typeof message.taskId === "string" && typeof message.proposalId === "string";
   if (message.type === "planAction") return ["approve", "reject", "cancel", "modify"].includes(String(message.action)) && typeof message.planId === "string" && (message.instruction === undefined || typeof message.instruction === "string");
   if (message.type === "executionAction") return ["start", "pause", "resume", "cancel", "retry"].includes(String(message.action)) && (message.executionId === undefined || typeof message.executionId === "string") && (message.planId === undefined || typeof message.planId === "string") && (message.stepId === undefined || typeof message.stepId === "string");
@@ -104,7 +104,38 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.reveal();
   }
 
-  public newChat(): void { this.conversationId = undefined; this.capturedEditContext = undefined; this.selectionSuppressed = false; this.post({ type: "newChat" }); this.post({ type: "proposalsCleared" }); if (this.usageRequested) void this.showUsage(); }
+  /** Attach the active editor selection without copying its source into the prompt. */
+  public attachSelection(): void {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) {
+      void vscode.window.showInformationMessage("Select code before attaching it to Mantis.");
+      return;
+    }
+    const path = vscode.workspace.asRelativePath(editor.document.uri, false);
+    const selection = editor.document.getText(editor.selection);
+    const startLine = editor.selection.start.line;
+    const endLine = editor.selection.end.line;
+    this.composerContext = undefined;
+    this.selectionSuppressed = false;
+    this.capturedEditContext = {
+      path, selection, startLine, endLine,
+      version: editor.document.version,
+      language: editor.document.languageId,
+      content: editor.document.getText(),
+    };
+    this.post({ type: "composerContext", value: "", attachment: { path, selection, startLine, endLine, version: editor.document.version, language: editor.document.languageId } });
+    this.reveal();
+  }
+
+  public newChat(): void {
+    this.conversationId = undefined;
+    this.composerContext = undefined;
+    this.capturedEditContext = undefined;
+    this.selectionSuppressed = false;
+    this.post({ type: "newChat" });
+    this.post({ type: "proposalsCleared" });
+    if (this.usageRequested) void this.showUsage();
+  }
 
   public async refreshConnection(): Promise<void> {
     if (this.connectionPromise) return this.connectionPromise;
@@ -225,8 +256,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       } else if (message.type === "backend") {
         await this.runBackendCommand(message.action);
       } else if (message.type === "addSelection") {
-        const selection = vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection) ?? "";
-        if (selection) { this.selectionSuppressed = false; this.setComposerContext(selection); }
+        this.attachSelection();
       } else if (message.type === "removeAttachment") {
         this.composerContext = undefined; this.capturedEditContext = undefined; this.selectionSuppressed = true; this.post({ type: "attachmentRemoved" });
       }
@@ -304,11 +334,26 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const captured = this.capturedEditContext;
     const currentFile = captured?.path ?? (editor ? vscode.workspace.asRelativePath(editor.document.uri, false) : undefined);
     const selection = this.selectionSuppressed ? undefined : (captured?.selection ?? (editor && !editor.selection.isEmpty ? editor.document.getText(editor.selection) : this.composerContext));
-    if (message.mode === "edit" && (!this.workspaceId || !vscode.workspace.isTrusted)) throw new Error("Trust and register a workspace before using Edit Mode.");
+    let effectiveMode = message.mode;
+    if (message.mode === "auto") {
+      const decision = await this.client.classifyIntent({
+        task: text,
+        workspace_id: this.workspaceId,
+        conversation_id: this.conversationId,
+        model_profile: message.model,
+      });
+      effectiveMode = decision.task_kind === "planning" || decision.intent === "multi_step_task"
+        ? "agent"
+        : decision.intent === "small_edit"
+          ? "edit"
+          : "ask";
+      this.post({ type: "routing", requestedMode: "auto", selectedMode: effectiveMode, intent: decision.intent, taskKind: decision.task_kind, confidence: decision.confidence });
+    }
+    if (effectiveMode === "edit" && (!this.workspaceId || !vscode.workspace.isTrusted)) throw new Error("Trust and register a workspace before using Edit Mode.");
     this.composerContext = undefined;
     this.post({ type: "user", content: text });
     this.post({ type: "busy", value: true });
-    if (message.mode === "agent") {
+    if (effectiveMode === "agent") {
       if (this.workspaceId && !vscode.workspace.isTrusted) throw new Error("Trust the workspace before creating an Agent plan.");
       const plan = await this.client.createPlan({
         task_id: randomUUID(), request: text, model_profile: message.model, workspace_id: this.workspaceId,
@@ -317,11 +362,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       });
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });
+      this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
       return;
     }
-    if (message.mode === "edit") {
+    if (effectiveMode === "edit") {
       const proposal = await this.client.proposeEdit({
         task_id: randomUUID(), task: text, model_profile: message.model, workspace_id: this.workspaceId!, conversation_id: this.conversationId,
         current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(), selection,
@@ -330,12 +376,11 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         document_version: captured?.version ?? editor?.document.version, language_id: captured?.language ?? editor?.document.languageId,
         allow_broader_changes: Boolean(selection && /\b(outside the selection|whole file|entire file|other files as needed|broader changes)\b/i.test(text)),
       });
-      this.capturedEditContext = undefined;
-      this.selectionSuppressed = false;
       this.proposals.set(proposal.task_id, proposal);
       if (captured && currentFile && this.workspacePath) this.capturedVersions.set(proposal.task_id, { path: currentFile, version: captured.version, content: captured.content, workspacePath: this.workspacePath, workspaceId: proposal.workspace_id });
       else if (editor && currentFile && this.workspacePath) this.capturedVersions.set(proposal.task_id, { path: currentFile, version: editor.document.version, content: editor.document.getText(), workspacePath: this.workspacePath, workspaceId: proposal.workspace_id });
       this.post({ type: "proposal", proposal });
+      this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
       return;
@@ -343,12 +388,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const result = await this.client.chat({
       task_id: randomUUID(),
       task: text,
-      mode: message.mode,
+      mode: effectiveMode === "plan" ? "plan" : "ask",
       model_profile: message.model,
       workspace_id: this.workspaceId,
       conversation_id: this.conversationId,
       current_file: currentFile,
-      current_content: editor?.document.getText(),
+      current_content: captured?.content ?? editor?.document.getText(),
       selection,
       // The active editor is sent separately as current_file. ContextService
       // decides whether it is relevant to this request; treating every active
@@ -357,7 +402,15 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     });
     this.postResult(result);
     await this.showUsage();
+    this.clearComposerAttachment();
     this.post({ type: "busy", value: false });
+  }
+
+  private clearComposerAttachment(): void {
+    this.composerContext = undefined;
+    this.capturedEditContext = undefined;
+    this.selectionSuppressed = false;
+    this.post({ type: "attachmentRemoved" });
   }
 
   private async planAction(message: Extract<HostMessage, { type: "planAction" }>): Promise<void> {
@@ -478,12 +531,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
 
   private async showUsage(): Promise<void> {
     try {
-      const [snapshot, optimization] = await Promise.all([
-        this.client.spending(),
-        this.client.optimizationMetrics(this.workspaceId, this.conversationId),
-      ]);
+      const snapshot = await this.client.spending();
       this.post({ type: "usage", snapshot });
-      this.post({ type: "optimization", snapshot: optimization });
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] usage unavailable: ${error instanceof Error ? error.message : String(error)}`);
       this.post({ type: "usageError", message: "Usage data is unavailable while the backend is disconnected." });

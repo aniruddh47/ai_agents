@@ -32,6 +32,9 @@ class CheckpointFile:
     applied_content: str
     original_hash: str | None
     applied_hash: str
+    # A delete operation has no applied file.  Keep this explicit so an empty
+    # file and a missing file are never confused during rollback/undo.
+    applied_exists: bool = True
 
 
 @dataclass
@@ -124,6 +127,7 @@ class CheckpointService:
                     applied_content=change.proposed_content,
                     original_hash=content_hash(original) if original is not None else None,
                     applied_hash=content_hash(change.proposed_content),
+                    applied_exists=change.change_type != "delete",
                 )
             )
         checkpoint = Checkpoint(uuid.uuid4().hex, workspace_id, files, task_id, str(self.workspace_service.root_for(workspace_id)), "applied", datetime.now(timezone.utc).isoformat(), [])
@@ -165,6 +169,11 @@ class CheckpointService:
                 raise WorkspaceError(f"File changed since the proposal was generated: {change.path}", code="stale_change")
             if change.change_type == "create" and path.exists():
                 raise WorkspaceError(f"File already exists: {change.path}", code="stale_change")
+            if change.change_type == "delete" and (
+                current is None
+                or (content_hash(current) != change.original_hash and _normalized_content_hash(current) != change.original_hash)
+            ):
+                raise WorkspaceError(f"File changed since the proposal was generated: {change.path}", code="stale_change")
             snapshots.append(
                 CheckpointFile(
                     path=change.path,
@@ -172,6 +181,7 @@ class CheckpointService:
                     applied_content=change.proposed_content,
                     original_hash=content_hash(current) if current is not None else None,
                     applied_hash=content_hash(change.proposed_content),
+                    applied_exists=change.change_type != "delete",
                 )
             )
 
@@ -189,6 +199,8 @@ class CheckpointService:
             for change in changes:
                 if change.change_type == "create":
                     self.workspace_service.create_file(workspace_id, change.path, change.proposed_content)
+                elif change.change_type == "delete":
+                    self.workspace_service.delete(workspace_id, change.path)
                 else:
                     self.workspace_service.save_file(workspace_id, change.path, change.proposed_content)
         except Exception as exc:
@@ -224,6 +236,12 @@ class CheckpointService:
             current is not None and item.original_content is not None and content_hash(current) == item.original_hash
         )
 
+    @staticmethod
+    def _matches_applied(current: str | None, item: CheckpointFile) -> bool:
+        if not item.applied_exists:
+            return current is None
+        return current is not None and content_hash(current) == item.applied_hash
+
     def _rollback(self, workspace_id: str, snapshots: list[CheckpointFile]) -> list[str]:
         errors: list[str] = []
         for item in reversed(snapshots):
@@ -231,7 +249,7 @@ class CheckpointService:
                 current = self._read_current(workspace_id, item.path)
                 if self._matches_original(current, item):
                     continue
-                if current is None or content_hash(current) != item.applied_hash:
+                if not self._matches_applied(current, item):
                     errors.append(f"{item.path}: current content changed during rollback; preserved user content")
                     continue
                 path = self.workspace_service.safe_path(workspace_id, item.path)
@@ -257,7 +275,7 @@ class CheckpointService:
                         current = source.read()
                 else:
                     current = None
-                matches = current is not None and content_hash(current) == item.applied_hash
+                matches = self._matches_applied(current, item)
                 if current is not None and checkpoint.task_id == "git-discard":
                     matches = matches or _normalized_content_hash(current) == _normalized_content_hash(item.applied_content)
                 if not matches:
@@ -303,7 +321,7 @@ class CheckpointService:
                     current = source.read()
             else:
                 current = None
-            matches = current is not None and content_hash(current) == item.applied_hash
+            matches = self._matches_applied(current, item)
             if current is not None and checkpoint.task_id == "git-discard":
                 matches = matches or _normalized_content_hash(current) == _normalized_content_hash(item.applied_content)
             if not matches:
@@ -316,7 +334,7 @@ class CheckpointService:
         for item in checkpoint.files:
             try:
                 current = self._read_current(checkpoint.workspace_id, item.path)
-                matches_applied = current is not None and content_hash(current) == item.applied_hash
+                matches_applied = self._matches_applied(current, item)
                 if current is not None and checkpoint.task_id == "git-discard":
                     matches_applied = matches_applied or _normalized_content_hash(current) == _normalized_content_hash(item.applied_content)
                 if not matches_applied:
@@ -366,13 +384,13 @@ class CheckpointService:
                     if restoring:
                         if self._matches_original(current, item):
                             continue
-                        if current is None or content_hash(current) != item.applied_hash:
+                        if not self._matches_applied(current, item):
                             errors.append(f"{item.path}: unexpected content; preserved")
                             continue
                     else:
                         if self._matches_original(current, item):
                             continue
-                        if current is None or content_hash(current) != item.applied_hash:
+                        if not self._matches_applied(current, item):
                             errors.append(f"{item.path}: unexpected content; preserved")
                             continue
                     path = self.workspace_service.safe_path(workspace_id, item.path)

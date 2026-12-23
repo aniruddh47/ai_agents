@@ -2,7 +2,7 @@
   "name": "mantis",
   "displayName": "Mantis",
   "description": "AI-powered development assistant",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "mantis-local",
   "license": "UNLICENSED",
   "private": true,
@@ -241,8 +241,9 @@
         },
         "mantis.backend.offlineTestMode": {
           "type": "boolean",
+          "scope": "resource",
           "default": false,
-          "description": "Use MockProvider only when explicitly enabled for offline testing."
+          "description": "Use MockProvider for this workspace only; global user settings do not change other workspaces."
         }
       }
     }

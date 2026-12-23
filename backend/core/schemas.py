@@ -71,6 +71,7 @@ class ProviderResponse(BaseModel):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     raw: Any = None
+    provider_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ModelResponse(BaseModel):
@@ -80,6 +81,7 @@ class ModelResponse(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     usage: TokenUsage = Field(default_factory=TokenUsage)
     latency_ms: float = Field(ge=0)
+    provider_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ModelTestRequest(BaseModel):

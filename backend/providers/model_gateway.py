@@ -336,6 +336,12 @@ class ModelGateway:
                         metadata=request_limits,
                         provider=candidate_provider,
                     )
+                    if response.provider_metadata:
+                        self.spending_manager.record_provider_metadata(
+                            candidate_provider_name,
+                            response.model,
+                            response.provider_metadata,
+                        )
                     self._validate_tool_calls(response.tool_calls)
                     if not str(response.content or "").strip() and not response.tool_calls:
                         raise InvalidModelResponseError(
@@ -363,6 +369,7 @@ class ModelGateway:
                         tool_calls=response.tool_calls,
                         usage=response.usage,
                         latency_ms=(perf_counter() - started) * 1000,
+                        provider_metadata=response.provider_metadata,
                     )
                 except Exception as exc:
                     normalized = classify_provider_error(exc)

@@ -36,14 +36,14 @@ MAX_LIST_FILES = 300
 
 SYSTEM_PROMPT = SHARED_SYSTEM_PROMPT + """
 
-Tools: list_files, search_code, search_symbols, read_file, edit_file, create_file, run_command, finish.
+Tools: list_files, search_code, search_symbols, read_file, edit_file, create_file, delete_file, run_command, finish.
 
 Rules:
 1. Explore before editing. Use list_files / search_code / read_file. Never guess file contents.
 2. Make the smallest change that satisfies the request. Preserve unrelated code and the existing style.
 3. edit_file replaces old_str with new_str. old_str must match the file exactly once, so include enough
    surrounding lines. If edit_file fails, read_file again and retry with exact text.
-4. Use create_file for new files. Never delete files. Never touch secrets (.env, keys, credentials).
+4. Use create_file for new files and delete_file only when the user explicitly asks to remove a named file. Never touch secrets (.env, keys, credentials).
 5. Edits are only STAGED for the user to approve. run_command is also always paused for explicit user approval;
    never claim a command ran unless its tool result says so.
 6. When the work is complete, call finish(summary) with what you changed and why. If the request needs no
@@ -182,6 +182,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                 "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Stage deletion of an existing workspace file. Use only for an explicit user request; directories and protected files are rejected.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
             },
         },
     },
@@ -414,7 +426,7 @@ class AgentLoop:
                     repeated_calls[call_key] = repeated_calls.get(call_key, 0) + 1
                     if repeated_calls[call_key] > 2:
                         result = {"error": "repeated identical tool call; change approach or finish with a partial result"}
-                    elif not allow_edits and name in {"edit_file", "create_file", "run_command"}:
+                    elif not allow_edits and name in {"edit_file", "create_file", "delete_file", "run_command"}:
                         result = {"error": "This read-only question workflow cannot edit files or run commands."}
                     elif name == "finish":
                         summary = str(args.get("summary", "")).strip()
@@ -464,7 +476,7 @@ class AgentLoop:
                     error_key = str(result.get("error", "")) if "error" in result else ""
                     if error_key:
                         result.update(error_metadata(error_key, operation="command" if name == "run_command" else "tool"))
-                    if self.run_store is not None and name in {"list_files", "search_code", "read_file", "edit_file", "create_file"}:
+                    if self.run_store is not None and name in {"list_files", "search_code", "read_file", "edit_file", "create_file", "delete_file"}:
                         self.run_store.checkpoint(task_id, f"tool:{name}:staged", len(messages), staged)
                         self._worker_test_hook("before_action_result")
                         self.run_store.finish_action(f"{task_id}:{call_id}", "failed" if error_key else "done", result)
@@ -539,7 +551,7 @@ class AgentLoop:
         elif any(marker in text for marker in ("test", "pytest", "verify")):
             preferred = ["search_code", "read_file", "run_command", "git_diff", "finish"]
         else:
-            preferred = ["list_files", "search_code", "search_symbols", "read_file", "update_plan", "edit_file", "create_file", "run_command", "finish"]
+            preferred = ["list_files", "search_code", "search_symbols", "read_file", "update_plan", "edit_file", "create_file", "delete_file", "run_command", "finish"]
         if not allow_edits:
             preferred = [name for name in preferred if name in read_only]
         ordered = preferred + [name for name in names if name not in preferred and (allow_edits or name in read_only)]
@@ -674,6 +686,14 @@ class AgentLoop:
 
             if name == "create_file":
                 result = self._create(workspace_id, staged, path, args, progress)
+                if read_cache is not None:
+                    for key in list(read_cache):
+                        if key.startswith(f"{path}:"):
+                            read_cache.pop(key, None)
+                return result
+
+            if name == "delete_file":
+                result = self._delete(workspace_id, staged, path, progress)
                 if read_cache is not None:
                     for key in list(read_cache):
                         if key.startswith(f"{path}:"):
@@ -830,6 +850,25 @@ class AgentLoop:
         progress.append(f"Creating {path}")
         return {"ok": True, "path": path, "note": "new file staged for user approval"}
 
+    def _delete(
+        self, workspace_id: str, staged: dict[str, dict[str, str]], path: str, progress: list[str]
+    ) -> dict[str, Any]:
+        blocked = self._write_blocked(workspace_id, path)
+        if blocked:
+            return {"error": blocked}
+        target = self.workspace_service.safe_path(workspace_id, path)
+        if path in staged and staged[path]["type"] == "delete":
+            return {"error": "file deletion is already staged"}
+        if not target.exists():
+            return {"error": "file does not exist"}
+        if target.is_dir():
+            return {"error": "delete_file only supports files; directories require an explicit workspace operation"}
+        if path not in staged and len(staged) >= MAX_STAGED_FILES:
+            return {"error": f"too many files staged (limit {MAX_STAGED_FILES})"}
+        staged[path] = {"type": "delete", "content": ""}
+        progress.append(f"Deleting {path}")
+        return {"ok": True, "path": path, "note": "file deletion staged for user approval"}
+
     # ---------------------------------------------------------------- helpers
 
     @staticmethod
@@ -852,6 +891,8 @@ class AgentLoop:
 
     def _current(self, workspace_id: str, staged: dict[str, dict[str, str]], path: str) -> str | None:
         if path in staged:
+            if staged[path]["type"] == "delete":
+                return None
             return staged[path]["content"]
         if not self.workspace_service.safe_path(workspace_id, path).exists():
             return None

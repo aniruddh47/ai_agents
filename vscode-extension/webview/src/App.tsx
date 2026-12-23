@@ -12,9 +12,10 @@ type UsageSnapshot = {
   average_latency_ms?: number; model_usage?: UsageRecord[]; request_history?: UsageRecord[]; daily_usage?: UsageRecord[];
   session_usage?: UsageRecord; today_usage?: UsageRecord; month_usage?: UsageRecord;
   active_provider?: string; active_provider_live?: boolean; mock_usage_non_billable?: boolean; spending_persistence?: string;
+  provider_status?: Record<string, { provider?: string; model_id?: string; updated_at?: string; rate_limits?: Record<string, string> }>;
 };
 type OptimizationSnapshot = { metrics: Record<string, number>; scope: string; source: string; persistence: string; historical: boolean; billable: boolean; runtime_started_at?: string };
-type EditProposal = { change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string; instruction: string; summary: string; status: string; changes: Array<{ path: string; change_type: "create" | "modify"; proposed_content: string; additions: number; deletions: number; depends_on: string[]; status: string; validation_status: "valid" | "invalid"; validation_errors: string[] }> };
+type EditProposal = { change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string; instruction: string; summary: string; status: string; changes: Array<{ path: string; change_type: "create" | "modify" | "delete"; proposed_content: string; additions: number; deletions: number; depends_on: string[]; status: string; validation_status: "valid" | "invalid"; validation_errors: string[] }> };
 type PlanningStep = { step_id: string; order: number; title: string; description: string; expected_result: string; file_paths: string[]; proposed_operation: string; dependencies: string[]; risk: string; status: string };
 type AgentPlan = { plan_id: string; task_id: string; conversation_id?: string | null; original_request: string; objective: string; scope: string; constraints: string[]; assumptions: string[]; existing_files: string[]; proposed_files: string[]; steps: PlanningStep[]; status: string; revision: number; analysis_summary: string; clarification_question?: string | null; clarification_options: string[]; content_hash: string };
 type ExecutionStep = { step_id: string; title: string; status: string; output_summary: string; error?: string | null; proposal_id?: string | null; affected_files: string[] };
@@ -22,7 +23,7 @@ type CommandRecord = { command_id: string; execution_id: string; step_id: string
 type ExecutionRecord = { execution_id: string; plan_id: string; status: string; current_step_id?: string | null; steps: ExecutionStep[]; commands?: CommandRecord[]; error?: string | null; logs: string[]; retry_count: number };
 type Message = { role: "user" | "assistant"; content: string; proposal?: EditProposal; plan?: AgentPlan; execution?: ExecutionRecord; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number };
 type Attachment = { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string };
-type Mode = "ask" | "plan" | "edit" | "agent";
+type Mode = "auto" | "ask" | "plan" | "edit" | "agent";
 type ModelOption = { name: string; display_name?: string; alias?: string; provider?: string; model_id?: string; purpose?: string; approved?: boolean };
 type LocalUsage = { input: number; output: number; total: number; requests: number; latency: number };
 
@@ -136,7 +137,7 @@ function cost(value: unknown): string { return typeof value === "string" && valu
 function tokens(value: unknown): string { return Number(value ?? 0).toLocaleString(); }
 
 export function App(): JSX.Element {
-  const [messages, setMessages] = useState<Message[]>([]); const [input, setInput] = useState(""); const [mode, setMode] = useState<Mode>("ask"); const [model, setModel] = useState("auto");
+  const [messages, setMessages] = useState<Message[]>([]); const [input, setInput] = useState(""); const [mode, setMode] = useState<Mode>("auto"); const [model, setModel] = useState("auto");
   const [backend, setBackend] = useState<BackendState>({ state: "initializing", url: "", offlineTestMode: true }); const [workspace, setWorkspace] = useState("No workspace selected"); const [indexing, setIndexing] = useState<string>();
   const [busy, setBusy] = useState(false); const [error, setError] = useState<string>(); const [usageOpen, setUsageOpen] = useState(false); const [historyOpen, setHistoryOpen] = useState(false); const [settingsOpen, setSettingsOpen] = useState(false); const [modeOpen, setModeOpen] = useState(false); const [modelOpen, setModelOpen] = useState(false);
   const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot>(); const [optimizationSnapshot, setOptimizationSnapshot] = useState<OptimizationSnapshot>(); const [localUsage, setLocalUsage] = useState<LocalUsage>(initialLocalUsage); const [models, setModels] = useState<ModelOption[]>([]); const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -148,7 +149,12 @@ export function App(): JSX.Element {
     const listener = (event: MessageEvent): void => {
       const message = event.data as Record<string, unknown>;
       switch (message.type) {
-        case "backend": setBackend(message.status as BackendState); break;
+        case "backend": {
+          const status = message.status as BackendState;
+          setBackend(status);
+          if (status.state === "connected") setError(undefined);
+          break;
+        }
         case "models": setModels((message.models as ModelOption[]) ?? []); break;
         case "workspace": { setWorkspace(message.selected ? String(message.name ?? message.path ?? "Workspace") : String(message.message ?? "No workspace selected")); const job = message.indexing as { job_status?: string } | undefined; setIndexing(message.selected && job?.job_status && !["completed", "partial", "cancelled", "failed"].includes(job.job_status) ? job.job_status.replaceAll("-", " ") : undefined); break; }
         case "user": setMessages((current) => [...current, { role: "user", content: String(message.content ?? "") }]); break;
@@ -157,15 +163,15 @@ export function App(): JSX.Element {
         case "plan": { const plan = message.plan as AgentPlan; setMessages((current) => { const existing = current.findIndex((item) => item.plan?.plan_id === plan.plan_id); const card = { role: "assistant" as const, content: "", plan }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === plan.original_request) { userIndex = index; break; } const next = [...current]; next.splice(userIndex >= 0 ? userIndex + 1 : next.length, 0, card); return next; }); setBusy(false); break; }
         case "execution": { const execution = message.execution as ExecutionRecord; setMessages((current) => { const existing = current.findIndex((item) => item.execution?.execution_id === execution.execution_id); const card = { role: "assistant" as const, content: "", execution }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } const planIndex = current.findIndex((item) => item.plan?.plan_id === execution.plan_id); const next = [...current]; next.splice(planIndex >= 0 ? planIndex + 1 : next.length, 0, card); return next; }); break; }
         case "proposalStatus": { setMessages((current) => current.map((item) => item.proposal?.task_id === message.taskId ? { ...item, content: "", proposal: { ...item.proposal, status: "undone" } } : item)); break; }
-        case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); break;
+        case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); setError(undefined); break;
         case "optimization": setOptimizationSnapshot(message.snapshot as OptimizationSnapshot); break;
         case "usageError": setError(String(message.message ?? "Usage data is unavailable.")); break;
         case "busy": setBusy(Boolean(message.value)); break;
         case "error": setError(String(message.message ?? "Mantis request failed.")); setBusy(false); break;
-        case "newChat": setMessages([]); setError(undefined); setLocalUsage(initialLocalUsage); setOptimizationSnapshot(undefined); break;
+        case "newChat": setMessages([]); setError(undefined); setInput(""); setAttachment(undefined); setLocalUsage(initialLocalUsage); setOptimizationSnapshot(undefined); break;
         case "historyLoaded": followLatest.current = true; setMessages(((message.conversation as { messages?: Message[] }).messages ?? [])); break;
         case "proposalsCleared": setMessages((current) => current.filter((item) => !item.proposal)); break;
-        case "composerContext": setInput((current) => current || `${String(message.value ?? "")}\n`); if (message.mode === "edit") setMode("edit"); if (message.attachment) setAttachment(message.attachment as Attachment); inputRef.current?.focus(); break;
+        case "composerContext": { const value = String(message.value ?? ""); if (value) setInput((current) => current || `${value}\n`); if (message.mode === "edit") setMode("edit"); if (message.attachment) setAttachment(message.attachment as Attachment); inputRef.current?.focus(); break; }
         case "attachmentRemoved": setAttachment(undefined); break;
       }
     };
@@ -175,22 +181,23 @@ export function App(): JSX.Element {
   useEffect(() => { if (followLatest.current && chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight; }, [messages, busy, error]);
 
   const statusLabel = useMemo(() => { if (backend.offlineTestMode && ["connected", "waiting"].includes(backend.state)) return "Offline"; if (backend.state === "connected") return "Connected"; if (backend.state === "waiting") return "Waiting"; if (backend.state === "authentication-failed") return "Auth failed"; return backend.state.replaceAll("-", " "); }, [backend]);
-  const effectiveProvider = backend.offlineTestMode || backend.provider === "mock" ? "MockProvider" : (backend.provider ?? "Claude"); const workspaceLabel = workspace.split(/[\\/]/).pop() || workspace; const selectedModel = models.find((item) => item.name === model || item.alias === model); const modeLabel = mode === "ask" ? "Ask" : mode === "plan" ? "Plan" : mode === "edit" ? "Edit" : "Agent";
-  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected") return; setError(undefined); setInput(""); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
+  const effectiveProvider = backend.offlineTestMode || backend.provider === "mock" ? "MockProvider" : (backend.provider ?? "Claude"); const workspaceLabel = workspace.split(/[\\/]/).pop() || workspace; const selectedModel = models.find((item) => item.name === model || item.alias === model); const modeLabel = mode === "auto" ? "Auto" : mode === "ask" ? "Ask" : mode === "plan" ? "Plan" : mode === "edit" ? "Edit" : "Agent";
+  const send = (): void => { const text = input.trim(); if (!text || busy || backend.state !== "connected") return; setError(undefined); setInput(""); setAttachment(undefined); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
   const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "backend", action: "check" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
   const refreshUsage = (): void => { setUsageOpen(true); vscode.postMessage({ type: "usage" }); }; const session = usageSnapshot?.session_usage; const month = usageSnapshot?.month_usage; const sessionTokens = backend.offlineTestMode ? localUsage.total : numberOf(session, "total_tokens"); const budgetLimit = Number(usageSnapshot?.limits_usd?.total ?? 0); const budgetUsed = Number(usageSnapshot?.total_cost_usd ?? 0); const budgetPercent = budgetLimit > 0 ? Math.min(100, Math.round((budgetUsed / budgetLimit) * 100)) : 0;
+  const modeItems = [{ value: "auto", label: "Auto", description: "Choose Ask, Edit, or Agent automatically" }, { value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit - approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Plan, inspect, and request approval" }];
 
   return <main className="app">
     <header className="header"><div className="brand"><span className="brand-mark"><MantisMark size={22} /></span><strong>Mantis</strong></div><div className="header-actions"><button className="icon-button" title="New chat" aria-label="New chat" onClick={() => vscode.postMessage({ type: "newChat" })}><Icon name="plus" /></button><button className={`icon-button ${historyOpen ? "active" : ""}`} title="Conversation history" aria-label="Conversation history" onClick={() => { setHistoryOpen((value) => !value); setSettingsOpen(false); vscode.postMessage({ type: "history" }); }}><Icon name="history" /></button><button className={`icon-button ${usageOpen ? "active" : ""}`} title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`icon-button ${settingsOpen ? "active" : ""}`} title="Settings" aria-label="Settings" onClick={() => setSettingsOpen((value) => !value)}><Icon name="settings" /></button></div></header>
     <section className="status-strip" aria-label="Mantis status"><span className={`status-dot ${backend.state === "connected" ? "online" : ""}`} /><span className="status-primary">{statusLabel}</span><span className="status-divider">•</span><span className="workspace-name" title={workspace}>{workspaceLabel}</span>{indexing && <span className="status-indexing">{indexing}…</span>}<span className={`provider-label ${backend.offlineTestMode || backend.provider === "mock" ? "simulated-mode" : "live-mode"}`} role="status" aria-label={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. Responses use MockProvider and are not billable." : `Live provider: ${effectiveProvider}`} title={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. MockProvider responses are simulated and non-billable." : `Configured provider: ${effectiveProvider}`}>{backend.offlineTestMode || backend.provider === "mock" ? "MockProvider · simulated" : effectiveProvider}</span>{backend.state !== "connected" && !busy && <button className="status-action" onClick={() => vscode.postMessage({ type: "retryConnection" })}>Retry</button>}</section>
-    {usageOpen && <UsagePanel snapshot={usageSnapshot} optimization={optimizationSnapshot} localUsage={localUsage} sessionTokens={sessionTokens} budgetPercent={budgetPercent} offline={backend.offlineTestMode || backend.provider === "mock"} onClose={() => { setUsageOpen(false); vscode.postMessage({ type: "usageClosed" }); }} />}
+    {usageOpen && <UsagePanel snapshot={usageSnapshot} offline={backend.offlineTestMode || backend.provider === "mock"} onClose={() => { setUsageOpen(false); vscode.postMessage({ type: "usageClosed" }); }} />}
     {settingsOpen && <section className="popover settings-panel" role="dialog" aria-label="Mantis settings"><div className="panel-heading"><strong>Settings</strong><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><Icon name="close" /></button></div><div className="settings-row"><span>Provider</span><strong>{effectiveProvider}</strong></div><div className="settings-row"><span>Backend</span><strong>{statusLabel}</strong></div><div className="settings-row"><span>Mode</span><strong>{backend.offlineTestMode ? "Offline testing" : "Configured"}</strong></div><div className="panel-actions"><button onClick={() => vscode.postMessage({ type: "openSettings" })}>Open VS Code settings</button><button onClick={() => vscode.postMessage({ type: "showDiagnostics" })}>Show diagnostics</button></div></section>}
     <section ref={chatRef} className="chat" aria-live="polite" onScroll={(event) => { const element = event.currentTarget; followLatest.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64; }}>
       {messages.length === 0 && <div className="welcome"><div className="welcome-mark"><MantisMark size={42} /></div><h1>What shall we build?</h1><p>Ask questions, explore your code or plan a change.</p><div className="suggestions"><button onClick={() => setInput("Explain this project simply.")}>Explain this project</button><button onClick={() => setInput("Review the current file.")}>Review current file</button><button onClick={() => setInput("Find potential bugs.")}>Find potential bugs</button><button onClick={() => setInput("Plan a new feature.")}>Plan a feature</button></div>{!workspace.startsWith("No workspace") && backend.state === "connected" ? <span className="welcome-hint">{workspaceLabel} is ready</span> : <button className="open-workspace" onClick={() => vscode.postMessage({ type: "selectWorkspace" })}>Open a workspace</button>}</div>}
       {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div>{!message.proposal && !message.plan && !message.execution && message.content && <div className="message-body"><Markdown content={message.content} /></div>}{message.proposal && <ProposalCard proposal={message.proposal} />}{message.plan && <AgentPlanCard plan={message.plan} />}{message.execution && <ExecutionCard execution={message.execution} />}{message.role === "assistant" && message.model && <div className="message-meta">{message.offline ? `Simulated ${tokens(message.usage?.total_tokens)} tokens · $0.00` : `${message.provider || "Provider"} · ${message.model} · ${tokens(message.usage?.total_tokens)} tokens`}{message.latencyMs ? ` · ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}
       {busy && <div className="typing" role="status"><span /><span /><span /> Mantis is thinking</div>}{error && <div className="error" role="alert">{error}<button className="text-button" onClick={() => setError(undefined)}>Dismiss</button></div>}
     </section>
-    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={[{ value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit · approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Planning only · execution arrives in Phase 1.4B" }]} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
+    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : "Waiting for the backend…"} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={modeItems} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || backend.state !== "connected"} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
   </main>;
 }
 
@@ -279,7 +286,7 @@ export function ProposalCard({ proposal }: { proposal: EditProposal }): JSX.Elem
     <strong className="proposal-heading">{heading}</strong><small className="proposal-summary">{summary}</small>
     {proposal.summary && pending && <p className="proposal-description">{proposal.summary}</p>}
     {proposal.changes.map((change) => <div className="proposal-file" key={change.path}>
-      <div className="proposal-file-row"><span className={`proposal-operation ${change.change_type === "create" ? "create" : "modify"}`} aria-label={change.change_type === "create" ? "Added file" : "Modified file"}>{change.status === "applied" ? <Icon name="check" size={12} /> : change.change_type === "create" ? "A" : "M"}</span><button className="proposal-path" title={`Open diff for ${change.path}`} aria-label={`Open diff for ${change.path}`} onClick={() => send("preview", change.path)}>{change.path}</button><small className="proposal-line-count">+{change.additions} {minus}{change.deletions}</small>{proposal.status !== "conflict" && change.status === "pending" && change.validation_status === "valid" && <span className="proposal-row-actions"><button className="proposal-icon-action" title={`Accept ${change.path}`} aria-label={`Accept ${change.path}`} onClick={() => send("accept", change.path)}><Icon name="check" size={12} /></button><button className="proposal-icon-action reject" title={`Reject ${change.path}`} aria-label={`Reject ${change.path}`} onClick={() => send("reject", change.path)}><Icon name="close" size={12} /></button></span>}</div>
+      <div className="proposal-file-row"><span className={`proposal-operation ${change.change_type}`} aria-label={change.change_type === "create" ? "Added file" : change.change_type === "delete" ? "Deleted file" : "Modified file"}>{change.status === "applied" ? <Icon name="check" size={12} /> : change.change_type === "create" ? "A" : change.change_type === "delete" ? "D" : "M"}</span><button className="proposal-path" title={`Open diff for ${change.path}`} aria-label={`Open diff for ${change.path}`} onClick={() => send("preview", change.path)}>{change.path}</button><small className="proposal-line-count">+{change.additions} {minus}{change.deletions}</small>{proposal.status !== "conflict" && change.status === "pending" && change.validation_status === "valid" && <span className="proposal-row-actions"><button className="proposal-icon-action" title={`Accept ${change.path}`} aria-label={`Accept ${change.path}`} onClick={() => send("accept", change.path)}><Icon name="check" size={12} /></button><button className="proposal-icon-action reject" title={`Reject ${change.path}`} aria-label={`Reject ${change.path}`} onClick={() => send("reject", change.path)}><Icon name="close" size={12} /></button></span>}</div>
       {change.depends_on.length > 0 && <small className="proposal-dependencies">Requires {change.depends_on.join(", ")}</small>}
       {change.status !== "pending" && <small className={`proposal-state ${change.status}`}>{change.status === "applied" ? "Applied" : change.status === "undone" ? "Reverted" : change.status === "rejected" ? "Rejected" : change.status === "conflict" ? "Conflict - review required" : change.status}</small>}
       {proposal.status === "conflict" && change.status === "pending" && <small className="proposal-state conflict">Blocked until recovery is reviewed</small>}
@@ -295,67 +302,39 @@ export function ProposalCard({ proposal }: { proposal: EditProposal }): JSX.Elem
 
 function Selector({ open, setOpen, label, items, onSelect }: { open: boolean; setOpen: (value: boolean) => void; label: string; items: Array<{ value: string; label: string; description: string; disabled?: boolean }>; onSelect: (value: string) => void }): JSX.Element { return <div className="selector-wrap"><button className="selector-button" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{label}<Icon name="chevron" size={13} /></button>{open && <div className="selector-menu" role="menu">{items.map((item) => <button key={item.value} role="menuitem" disabled={item.disabled} onClick={() => { onSelect(item.value); setOpen(false); }}><span>{item.label}</span><small>{item.description}</small></button>)}</div>}</div>; }
 
-function UsagePanel({ snapshot, optimization, localUsage, sessionTokens, budgetPercent, offline, onClose }: { snapshot?: UsageSnapshot; optimization?: OptimizationSnapshot; localUsage: LocalUsage; sessionTokens: number; budgetPercent: number; offline: boolean; onClose: () => void }): JSX.Element {
-  const modelUsage = snapshot?.model_usage ?? [];
-  const daily = snapshot?.daily_usage ?? [];
-  const month = snapshot?.month_usage;
-  const values = optimization?.metrics ?? {};
-  const percent = Number(values.optimization_percentage ?? 0);
-  const utilization = Number(values.context_utilization_percentage ?? 0);
-  return <section className="usage-panel" role="dialog" aria-label="Usage and cost dashboard">
-    <div className="panel-heading"><div><strong>Usage & cost</strong><small>Runtime estimates and recorded provider ledger</small></div><button className="icon-button" aria-label="Close usage" onClick={onClose}><Icon name="close" /></button></div>
-    <div className="usage-notice">{offline ? `Offline MockProvider | ${tokens(localUsage.total)} simulated tokens | non-billable` : "Provider reported usage and runtime estimates are shown separately."}</div>
-    <section className="usage-section"><h2>Token optimization</h2>
-      <div className="metric-grid">
-        <Metric label="Estimated original input" value={tokens(values.estimated_input_before)} />
-        <Metric label="Estimated optimized input" value={tokens(values.estimated_input_after)} />
-        <Metric label="Net input saved (negative = added)" value={tokens(values.estimated_tokens_saved)} />
-        <Metric label="Optimization" value={`${percent.toFixed(2)}%`} />
-        <Metric label="Conversation compression" value={tokens(values.conversation_tokens_saved)} />
-        <Metric label="Tool-output net saved (negative = added)" value={tokens(values.tool_output_tokens_saved)} />
-        <Metric label="Workspace context added" value={tokens(values.context_tokens_added)} />
-        <Metric label="Net estimated input change" value={tokens(values.net_estimated_tokens_change)} detail="Positive means more tokens sent after fitting." />
-        <Metric label="Duplicate context removed" value={tokens(values.duplicate_context_tokens_removed)} />
-        <Metric label="Truncated content" value={`${tokens(values.truncated_tokens)} tokens`} />
-        <Metric label="Model requests / retries" value={`${tokens(values.model_requests)} / ${tokens(values.provider_retries)}`} />
-      </div>
-      <div className="budget-line"><span>Estimated input reduction</span><strong>{percent.toFixed(2)}%</strong></div>
-      <div className="progress-track"><span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} /></div>
-      {Number(values.context_capacity) > 0 && <>
-        <div className="budget-line"><span>Measured context utilization</span><strong>{utilization.toFixed(2)}%</strong></div>
-        <div className="progress-track"><span style={{ width: `${Math.max(0, Math.min(100, utilization))}%` }} /></div>
+function UsagePanel({ snapshot, offline, onClose }: { snapshot?: UsageSnapshot; optimization?: OptimizationSnapshot; localUsage: LocalUsage; sessionTokens: number; budgetPercent: number; offline: boolean; onClose: () => void }): JSX.Element {
+  const provider = String(snapshot?.active_provider ?? "unknown").toLowerCase();
+  const providerStatus = snapshot?.provider_status?.[provider];
+  const rateLimits = providerStatus?.rate_limits ?? {};
+  const value = (key: string): string => rateLimits[key] ? tokens(rateLimits[key]) : "Unavailable";
+  const reset = (key: string): string => rateLimits[key] ? String(rateLimits[key]) : "Unavailable";
+  const isGroq = provider === "groq";
+  const hasLimits = Object.keys(rateLimits).length > 0;
+  return <section className="usage-panel" role="dialog" aria-label="Provider limits dashboard">
+    <div className="panel-heading"><div><strong>API limits</strong><small>{provider === "unknown" ? "Connected provider" : provider === "anthropic" ? "Claude API" : provider === "groq" ? "Groq API" : `${provider} API`}</small></div><button className="icon-button" aria-label="Close usage" onClick={onClose}><Icon name="close" /></button></div>
+    <div className="usage-notice">{offline ? "Offline mode: no provider quota is being consumed." : "Latest provider-reported remaining limits"}</div>
+    <section className="usage-section"><h2>{isGroq ? "Groq remaining limits" : "Claude remaining limits"}</h2>
+      {!hasLimits && <p className="empty-note">No limit headers captured yet. Send one live request; {isGroq ? "Groq" : "Claude"} returns the current remaining quota with its response.</p>}
+      {hasLimits && <>
+        <div className="metric-grid">
+          {isGroq ? <>
+            <Metric label="Requests remaining (RPD)" value={value("x-ratelimit-remaining-requests")} />
+            <Metric label="Requests limit (RPD)" value={value("x-ratelimit-limit-requests")} />
+            <Metric label="Tokens remaining (TPM)" value={value("x-ratelimit-remaining-tokens")} />
+            <Metric label="Tokens limit (TPM)" value={value("x-ratelimit-limit-tokens")} />
+          </> : <>
+            <Metric label="Requests remaining" value={value("anthropic-ratelimit-requests-remaining")} />
+            <Metric label="Requests limit" value={value("anthropic-ratelimit-requests-limit")} />
+            <Metric label="Input tokens remaining" value={value("anthropic-ratelimit-input-tokens-remaining")} />
+            <Metric label="Output tokens remaining" value={value("anthropic-ratelimit-output-tokens-remaining")} />
+          </>}
+        </div>
+        <div className="budget-line muted"><span>Requests reset</span><span>{reset(isGroq ? "x-ratelimit-reset-requests" : "anthropic-ratelimit-requests-reset")}</span></div>
+        <div className="budget-line muted"><span>{isGroq ? "Tokens reset" : "Input tokens reset"}</span><span>{reset(isGroq ? "x-ratelimit-reset-tokens" : "anthropic-ratelimit-input-tokens-reset")}</span></div>
+        {!isGroq && <div className="budget-line muted"><span>Output tokens reset</span><span>{reset("anthropic-ratelimit-output-tokens-reset")}</span></div>}
       </>}
-      <small className="metric-source">{optimization ? `Estimated | ${optimization.persistence.replaceAll("_", " ")} | since ${optimization.runtime_started_at ?? "runtime start"}` : "Runtime estimates unavailable"}</small>
+      <small className="metric-source">{providerStatus?.model_id ? `Model: ${providerStatus.model_id} · ` : ""}{providerStatus?.updated_at ? `Updated: ${new Date(providerStatus.updated_at).toLocaleString()}` : "Waiting for the first provider response"}. Dollar balance is not exposed by a normal API key.</small>
     </section>
-    <section className="usage-section"><h2>API usage</h2><div className="metric-grid">
-      <Metric label="Input tokens" value={tokens(snapshot?.input_tokens)} />
-      <Metric label="Output tokens" value={tokens(snapshot?.output_tokens)} />
-      <Metric label="Total tokens" value={tokens(snapshot?.total_tokens)} />
-      <Metric label="Cache creation tokens" value={tokens(snapshot?.cache_creation_input_tokens)} />
-      <Metric label="Cache read tokens" value={tokens(snapshot?.cache_read_input_tokens)} />
-      <Metric label="Recorded requests" value={tokens(snapshot?.total_requests)} />
-      <Metric label="Recorded failures" value={tokens(snapshot?.failed_requests)} />
-      <Metric label="Current view tokens" value={tokens(sessionTokens)} detail={offline ? "MockProvider simulation" : "Provider ledger session"} />
-      <Metric label="Recorded cost" value={cost(snapshot?.total_cost_usd)} />
-      <Metric label="Last response latency" value={localUsage.latency ? `${Math.round(localUsage.latency)} ms` : "Unavailable"} />
-    </div>
-      {modelUsage.length > 0 ? <div className="usage-list">{modelUsage.map((item, index) => <div className="usage-list-row" key={`${String(item.model_id)}-${index}`}><span>{String(item.model_id ?? "Unknown model")}</span><span>{tokens(item.input_tokens)} in | {tokens(item.output_tokens)} out | {tokens(item.total_tokens)} total</span><span>{cost(item.cost_usd)}</span></div>)}</div> : <p className="empty-note">{offline ? "Offline usage above is simulated; no billable provider request was made." : "No provider-reported usage is recorded."}</p>}
-      <small className="metric-source">Persistent provider ledger totals are historical. MockProvider usage is simulated and non-billable.</small>
-    </section>
-    <section className="usage-section"><h2>Spending</h2>
-      <div className="metric-grid">
-        <Metric label="Ledger session spending" value={cost(snapshot?.session_cost_usd)} />
-        <Metric label="Daily spending" value={cost(snapshot?.daily_cost_usd)} />
-        <Metric label="Monthly spending" value={cost(String(month?.cost_usd ?? "0"))} />
-        <Metric label="Configured spending limit" value={snapshot?.limits_usd?.total ? cost(snapshot.limits_usd.total) : "Unavailable"} />
-      </div>
-      <div className="budget-line"><span>Authorized budget used</span><strong>{budgetPercent}%</strong></div>
-      <div className="progress-track"><span style={{ width: `${budgetPercent}%` }} /></div>
-      <div className="budget-line muted"><span>Remaining authorized budget</span><strong>{snapshot?.remaining_demo_budget_usd ? cost(snapshot.remaining_demo_budget_usd) : "Unavailable"}</strong></div>
-      <div className="budget-line muted"><span>Reserved / reconciled cost</span><span>{cost(snapshot?.reserved_cost_usd)} / {cost(snapshot?.reconciled_cost_usd)}</span></div>
-      <small className="metric-source">Spending values come from the persistent provider ledger, not optimization estimates.</small>
-    </section>
-    <section className="usage-section"><h2>Daily history</h2>{daily.length ? <div className="daily-bars">{daily.slice(0, 7).map((item, index) => <div className="daily-bar" key={`${String(item.day)}-${index}`}><span style={{ height: `${Math.max(8, Math.min(100, Number(item.total_tokens ?? 0) / Math.max(1, Number(daily[0].total_tokens ?? 1)) * 100))}%` }} /><small>{String(item.day ?? "")}</small></div>)}</div> : <p className="empty-note">No historical provider requests recorded.</p>}</section>
   </section>;
 }
 

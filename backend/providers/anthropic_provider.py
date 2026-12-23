@@ -134,7 +134,19 @@ class AnthropicProvider(BaseProvider):
         return None, None
 
     @staticmethod
-    def _normalize_response(payload: dict[str, Any], model_id: str) -> ProviderResponse:
+    def _rate_limit_metadata(headers: httpx.Headers) -> dict[str, Any]:
+        """Keep only safe provider telemetry; never persist auth headers."""
+        allowed_prefixes = ("anthropic-ratelimit-", "anthropic-priority-")
+        allowed_exact = {"retry-after", "anthropic-workspace-id"}
+        values = {
+            key.lower(): value
+            for key, value in headers.items()
+            if key.lower().startswith(allowed_prefixes) or key.lower() in allowed_exact
+        }
+        return {"rate_limits": values} if values else {}
+
+    @staticmethod
+    def _normalize_response(payload: dict[str, Any], model_id: str, provider_metadata: dict[str, Any] | None = None) -> ProviderResponse:
         content = payload.get("content") or []
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -155,7 +167,14 @@ class AnthropicProvider(BaseProvider):
             cache_read_input_tokens=int(raw_usage.get("cache_read_input_tokens", 0) or 0),
             cache_creation_input_tokens=int(raw_usage.get("cache_creation_input_tokens", 0) or 0),
         )
-        return ProviderResponse(content="\n".join(text_parts), model=str(payload.get("model") or model_id), usage=usage, tool_calls=tool_calls, raw=payload)
+        return ProviderResponse(
+            content="\n".join(text_parts),
+            model=str(payload.get("model") or model_id),
+            usage=usage,
+            tool_calls=tool_calls,
+            raw=payload,
+            provider_metadata=provider_metadata or {},
+        )
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
         system, messages = self._messages(request.messages, request.metadata)
@@ -185,7 +204,8 @@ class AnthropicProvider(BaseProvider):
             async with httpx.AsyncClient(timeout=request.timeout) as client:
                 response = await client.post(f"{self.base_url}/v1/messages", headers=self._headers(), json=body)
                 response.raise_for_status()
-                return self._normalize_response(response.json(), request.model_id)
+                response_headers = getattr(response, "headers", httpx.Headers())
+                return self._normalize_response(response.json(), request.model_id, self._rate_limit_metadata(response_headers))
         except asyncio.TimeoutError as exc:
             raise ModelTimeoutError("Anthropic request timed out", code="timeout", category="timeout") from exc
         except Exception as exc:

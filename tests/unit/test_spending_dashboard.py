@@ -15,6 +15,7 @@ def test_spending_snapshot_contains_persistent_usage_dashboard(tmp_path):
     )
     manager = SpendingManager(settings, tmp_path / "spending.sqlite3")
     profile = get_model_catalog().profile("sonnet")
+    manager.record_provider_metadata("anthropic", profile.model_id, {"rate_limits": {"anthropic-ratelimit-requests-remaining": "99"}})
 
     reservation = manager.reserve(profile, [{"role": "user", "content": "hello"}], None, attempt=1)
     manager.reconcile(
@@ -43,4 +44,5 @@ def test_spending_snapshot_contains_persistent_usage_dashboard(tmp_path):
     assert snapshot["session_usage"]["total_tokens"] == 150
     assert snapshot["today_usage"]["total_tokens"] == 150
     assert snapshot["month_usage"]["total_tokens"] == 150
+    assert snapshot["provider_status"]["anthropic"]["rate_limits"]["anthropic-ratelimit-requests-remaining"] == "99"
 
