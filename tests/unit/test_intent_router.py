@@ -41,7 +41,7 @@ async def test_router_identifies_question_and_edit_without_model_call():
 @pytest.mark.asyncio
 async def test_router_detects_hinglish_written_in_latin_script():
     router = IntentRouter()
-    decision = await router.classify("Is file ka kaam kya hai?")
+    decision = await router.classify("Terminal mein yeh error kyun aaya?")
     assert decision.language == "hinglish"
 
 

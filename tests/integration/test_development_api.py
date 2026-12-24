@@ -130,6 +130,25 @@ def test_ask_prompt_preserves_latin_script_for_hinglish_request(tmp_path):
     assert "Do not switch to Devanagari" in system
 
 
+def test_ask_does_not_invent_terminal_error_without_captured_output():
+    provider = MockProvider(response_text="invented error that must not be used")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-terminal-output-missing",
+        "task": "Terminal mein yeh error kyun aaya?",
+        "mode": "ask",
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "nahi dekh sakta" in body["answer"].lower()
+    assert "paste" in body["answer"].lower()
+    assert "invented error" not in body["answer"]
+    assert body["metadata"]["terminal_output_visible"] is False
+    assert body["metadata"]["terminal_output_required"] is True
+    assert provider.calls == []
+
+
 def test_chat_provider_label_is_canonicalized_from_groq_model(catalog, settings, tmp_path):
     class MislabelledProvider(MockProvider):
         name = "anthropic"

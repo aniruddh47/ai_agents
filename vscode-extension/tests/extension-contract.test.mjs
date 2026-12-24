@@ -124,3 +124,8 @@ test("provider and response language contracts are wired through Ask", () => {
   assert.match(viewSource, /model_used/);
   assert.match(appSource, /Live provider:/);
 });
+
+test("the VS Code composer does not pretend to capture the integrated terminal", () => {
+  assert.doesNotMatch(viewSource, /terminal_output\s*:/);
+  assert.doesNotMatch(clientSource, /terminal_output\?/);
+});

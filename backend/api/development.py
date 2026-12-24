@@ -118,6 +118,19 @@ def _chat_greeting(message: str) -> str:
     return "Hi! I’m ready to help with your project."
 
 
+def _asks_about_terminal_error(task: str) -> bool:
+    normalized = " ".join(task.strip().lower().split())
+    terminal = bool(re.search(r"\b(terminal|console|command prompt|powershell|cmd)\b", normalized))
+    error = bool(re.search(r"\b(error|exception|fail|failed|failure|problem|issue|kyu|kyun|why)\b", normalized))
+    return terminal and error
+
+
+def _terminal_output_required_answer(language: str) -> str:
+    if language == "hinglish":
+        return "Main aapke VS Code terminal ka output automatically nahi dekh sakta. Kripya poora error output yahan paste karein; bina output ke main reason guess nahi karunga."
+    return "I cannot see your VS Code terminal output automatically. Please paste the complete error output here; I will not guess the cause without it."
+
+
 def _ask_context_bundle(
     request: Request,
     payload: DevelopmentChatRequest,
@@ -1452,6 +1465,24 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     model_profile, routing_metadata = _resolve_model_profile(request, payload.model_profile, payload.task, intent=decision.intent, task_kind=decision.task_kind)
     requested_profile = (payload.model_profile or "auto").strip().lower()
     auto_model_requested = requested_profile == "auto"
+    if payload.mode == "ask" and not payload.terminal_output and _asks_about_terminal_error(payload.task):
+        return ChatResult(
+            task_id=payload.task_id,
+            mode=payload.mode,
+            answer=_terminal_output_required_answer(decision.language),
+            model_used=_configured_model_id(request),
+            provider=str(getattr(request.app.state.gateway, "provider_name", "agent")),
+            context_files=[],
+            usage={},
+            latency_ms=0,
+            metadata={
+                "intent": decision.intent,
+                "language": decision.language,
+                "terminal_output_visible": False,
+                "terminal_output_required": True,
+                "routing": routing_metadata,
+            },
+        )
     # Controls are handled before any context build or model call. This keeps
     # "stop", "status" and similar steering messages cheap and deterministic.
     if decision.control == "cancel":
