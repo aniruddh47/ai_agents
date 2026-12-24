@@ -8,6 +8,7 @@ const clientSource = await readFile(new URL("../src/client/mantisClient.ts", imp
 const sessionSource = await readFile(new URL("../src/auth/session.ts", import.meta.url), "utf8");
 const managerSource = await readFile(new URL("../src/backend/backendManager.ts", import.meta.url), "utf8");
 const viewSource = await readFile(new URL("../src/views/mantisViewProvider.ts", import.meta.url), "utf8");
+const terminalSource = await readFile(new URL("../src/terminal/terminalCapture.ts", import.meta.url), "utf8");
 const previewSource = await readFile(new URL("../src/edit/editPreviewManager.ts", import.meta.url), "utf8");
 const appSource = await readFile(new URL("../webview/src/App.tsx", import.meta.url), "utf8");
 const styleSource = await readFile(new URL("../webview/src/styles.css", import.meta.url), "utf8");
@@ -15,11 +16,20 @@ const styleSource = await readFile(new URL("../webview/src/styles.css", import.m
 test("manifest exposes the Mantis activity bar and F5 entry point", () => {
   assert.equal(packageJson.name, "mantis");
   assert.equal(packageJson.main, "./dist/extension.js");
+  assert.ok(packageJson.activationEvents.includes("onStartupFinished"));
   assert.equal(packageJson.contributes.viewsContainers.activitybar[0].id, "mantis");
   assert.equal(packageJson.contributes.views.mantis[0].id, "mantis.assistantView");
   assert.ok(packageJson.contributes.commands.some((item) => item.command === "mantis.openChat"));
   assert.ok(packageJson.contributes.configuration.properties["mantis.backend.offlineTestMode"]);
   assert.equal(packageJson.contributes.configuration.properties["mantis.backend.offlineTestMode"].scope, "resource");
+  assert.ok(packageJson.contributes.configuration.properties["mantis.terminalCapture.enabled"]);
+});
+
+test("shell integration is available on the declared VS Code engine", () => {
+  const engine = String(packageJson.engines.vscode);
+  const match = engine.match(/(?:\^|>=|~)?(\d+)\.(\d+)/);
+  assert.ok(match, `Could not parse VS Code engine: ${engine}`);
+  assert.ok(Number(match[1]) > 1 || Number(match[1]) === 1 && Number(match[2]) >= 93, `Shell integration requires VS Code >= 1.93: ${engine}`);
 });
 
 test("extension uses the real session and development chat contracts", () => {
@@ -125,7 +135,23 @@ test("provider and response language contracts are wired through Ask", () => {
   assert.match(appSource, /Live provider:/);
 });
 
-test("the VS Code composer does not pretend to capture the integrated terminal", () => {
-  assert.doesNotMatch(viewSource, /terminal_output\s*:/);
-  assert.doesNotMatch(clientSource, /terminal_output\?/);
+test("Ask captures only scoped, redacted integrated-terminal output", () => {
+  assert.match(extensionSource, /new TerminalCapture\(\)/);
+  assert.match(extensionSource, /terminalCapture/);
+  assert.match(terminalSource, /onDidStartTerminalShellExecution/);
+  assert.match(terminalSource, /execution\.read\(\)/);
+  assert.match(terminalSource, /onDidEndTerminalShellExecution/);
+  assert.match(terminalSource, /exitCode: event\.exitCode/);
+  assert.match(terminalSource, /stripAnsi/);
+  assert.match(terminalSource, /redactTerminalSecrets/);
+  assert.match(terminalSource, /MAX_COMMANDS/);
+  assert.match(terminalSource, /MAX_OUTPUT_CHARS/);
+  assert.match(terminalSource, /getConfiguration\("mantis"\)/);
+  assert.match(viewSource, /latestFor\(text, this\.workspacePath\)/);
+  assert.match(viewSource, /terminal_output: terminal\?\.output/);
+  assert.match(viewSource, /context_refs: terminal \? \["@terminal"\]/);
+  assert.match(viewSource, /terminalAttachment/);
+  assert.match(appSource, /Terminal attached:/);
+  assert.match(clientSource, /terminal_output\?/);
+  assert.doesNotMatch(terminalSource, /writeFile|appendFile|createWriteStream/);
 });

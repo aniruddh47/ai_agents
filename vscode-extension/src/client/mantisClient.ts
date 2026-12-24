@@ -148,6 +148,9 @@ export class MantisClient {
     current_content?: string;
     selection?: string;
     context_refs?: string[];
+    terminal_output?: string;
+    terminal_command?: string;
+    terminal_exit_code?: number;
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     model_profile?: string;
   }, signal?: AbortSignal): Promise<ChatResult> {

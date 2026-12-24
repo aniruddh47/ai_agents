@@ -131,6 +131,16 @@ def _terminal_output_required_answer(language: str) -> str:
     return "I cannot see your VS Code terminal output automatically. Please paste the complete error output here; I will not guess the cause without it."
 
 
+def _terminal_attachment_metadata(payload: DevelopmentChatRequest) -> dict[str, object]:
+    """Expose only safe attachment metadata; terminal content never goes here."""
+    if not payload.terminal_output or not payload.terminal_command:
+        return {}
+    attachment: dict[str, object] = {"command": redact_secrets(payload.terminal_command)}
+    if payload.terminal_exit_code is not None:
+        attachment["exit_code"] = payload.terminal_exit_code
+    return {"terminal_attachment": attachment}
+
+
 def _ask_context_bundle(
     request: Request,
     payload: DevelopmentChatRequest,
@@ -190,6 +200,14 @@ def _ask_context_bundle(
             source_reference="ContextService.build_context",
             retrieval_method="context_service",
             authorized=bool(payload.workspace_id),
+        ))
+    if payload.terminal_output and "@terminal" in payload.context_refs:
+        builder.add(ContextItemInput(
+            source="terminal_output",
+            content=payload.terminal_output,
+            source_reference=redact_secrets(payload.terminal_command or "VS Code integrated terminal"),
+            retrieval_method="integrated_terminal",
+            authorized=False,
         ))
     return builder.build(payload.task, selection=payload.selection)
 
@@ -1568,7 +1586,9 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             current_content=payload.current_content,
             selection=payload.selection,
             context_refs=payload.context_refs,
-            terminal_output=payload.terminal_output,
+            # Ask owns terminal rendering through ContextBundle. Avoid putting
+            # the same output into the legacy assembled context as a duplicate.
+            terminal_output=None if payload.mode == "ask" and "@terminal" in payload.context_refs else payload.terminal_output,
             query=payload.task,
             session_id=payload.conversation_id or payload.task_id,
         )
@@ -1635,7 +1655,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
-            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, readonly.model_used, readonly.provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle), **memory_metadata},
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, readonly.model_used, readonly.provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle), **_terminal_attachment_metadata(payload), **memory_metadata},
         )
     agent = request.app.state.development_agent
     bundle_messages = ask_bundle.render_messages(language_prompt) if ask_bundle is not None else None
@@ -1674,7 +1694,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
-            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, result.model_used or _configured_model_id(request), provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle) if active_bundle is not None else bundle_summary, **memory_metadata},
+            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, result.model_used or _configured_model_id(request), provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle) if active_bundle is not None else bundle_summary, **_terminal_attachment_metadata(payload), **memory_metadata},
     )
 
 

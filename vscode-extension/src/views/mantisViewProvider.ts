@@ -4,6 +4,7 @@ import { AuthenticationError, MantisClient, type EditProposal } from "../client/
 import { BackendManager } from "../backend/backendManager";
 import { EditPreviewManager } from "../edit/editPreviewManager";
 import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecord } from "../types";
+import { TerminalCapture } from "../terminal/terminalCapture";
 
 type HostMessage =
   | { type: "ready" }
@@ -63,7 +64,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     private readonly extensionUri: vscode.Uri,
     private readonly backend: BackendManager,
     private readonly client: MantisClient,
-    private readonly output: vscode.OutputChannel
+    private readonly output: vscode.OutputChannel,
+    private readonly terminalCapture: TerminalCapture,
   ) {
     this.preview = new EditPreviewManager();
     backend.onStatus((status) => {
@@ -338,6 +340,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const captured = this.capturedEditContext;
     const currentFile = captured?.path ?? (editor ? vscode.workspace.asRelativePath(editor.document.uri, false) : undefined);
     const selection = this.selectionSuppressed ? undefined : (captured?.selection ?? (editor && !editor.selection.isEmpty ? editor.document.getText(editor.selection) : this.composerContext));
+    const terminal = this.terminalCapture.latestFor(text, this.workspacePath);
     let effectiveMode = message.mode;
     if (message.mode === "auto") {
       const decision = await this.client.classifyIntent({
@@ -397,6 +400,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       current_file: currentFile,
       current_content: captured?.content ?? editor?.document.getText(),
       selection,
+      context_refs: terminal ? ["@terminal"] : undefined,
+      terminal_output: terminal?.output,
+      terminal_command: terminal?.command,
+      terminal_exit_code: terminal?.exitCode,
       // The active editor is sent separately as current_file. ContextService
       // decides whether it is relevant to this request; treating every active
       // editor as an explicit @file reference injected unrelated files into
@@ -723,7 +730,16 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       usage: result.usage,
       latencyMs: result.latency_ms,
       contextFiles: result.context_files,
+      terminalAttachment: this.terminalAttachment(result),
     });
+  }
+
+  private terminalAttachment(result: ChatResult): { command: string; exitCode?: number } | undefined {
+    const value = result.metadata?.terminal_attachment;
+    if (!value || typeof value !== "object") return undefined;
+    const attachment = value as { command?: unknown; exit_code?: unknown };
+    if (typeof attachment.command !== "string" || !attachment.command) return undefined;
+    return { command: attachment.command, ...(typeof attachment.exit_code === "number" ? { exitCode: attachment.exit_code } : {}) };
   }
 
   private post(message: Record<string, unknown>): void { void this.view?.webview.postMessage(message); }

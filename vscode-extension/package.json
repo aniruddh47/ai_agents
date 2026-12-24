@@ -16,6 +16,7 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "onView:mantis.assistantView",
     "onCommand:mantis.openChat",
     "onCommand:mantis.newChat",
@@ -244,6 +245,12 @@
           "scope": "resource",
           "default": false,
           "description": "Use MockProvider for this workspace only; global user settings do not change other workspaces."
+        },
+        "mantis.terminalCapture.enabled": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": true,
+          "description": "Capture recent output from commands run in this workspace's integrated terminal for terminal/error questions. Output is kept in memory only."
         }
       }
     }

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { BackendManager } from "./backend/backendManager";
 import { MantisClient } from "./client/mantisClient";
 import { MantisViewProvider } from "./views/mantisViewProvider";
+import { TerminalCapture } from "./terminal/terminalCapture";
 
 let activeBackend: BackendManager | undefined;
 let setupPromptShown = false;
@@ -12,10 +13,13 @@ const buildIdentity = typeof __MANTIS_BUILD_ID__ === "undefined" ? "dev-unbundle
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("Mantis");
   output.appendLine(`[Mantis ${new Date().toISOString()}] Extension activated. build=${buildIdentity} extensionPath=${context.extensionPath}`);
+  // Register shell integration before starting the backend or creating the view.
+  // This preserves commands executed before the user opens the Mantis panel.
+  const terminalCapture = new TerminalCapture();
   const backend = new BackendManager(context, output);
   activeBackend = backend;
   const client = new MantisClient(() => backend.url, output);
-  const provider = new MantisViewProvider(context.extensionUri, backend, client, output);
+  const provider = new MantisViewProvider(context.extensionUri, backend, client, output, terminalCapture);
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   status.command = "mantis.checkBackend";
   status.tooltip = "Mantis backend status";
@@ -30,6 +34,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     output,
+    terminalCapture,
     backend,
     provider,
     backend.onStatus(updateStatus),
