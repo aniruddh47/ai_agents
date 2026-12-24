@@ -41,7 +41,7 @@ class IntentRouter:
 
     _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)(\s+(bhai|bro|yaar))?[!. ]*$", re.I)
     _question = re.compile(r"^(what|why|how|where|when|which|who|can you|could you|explain|describe|is |are |does |tell me)", re.I)
-    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|refactor|implement|modify|create|write|generate|run|test|work on)\b", re.I)
+    _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|delete|hatao|refactor|implement|modify|create|write|generate|run|test)\b", re.I)
     _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|full feature|full[- ]stack|end[- ]to[- ]end|implement .*feature|architecture)\b", re.I)
     _cancel = re.compile(r"^(stop|cancel|abort|ruk jao|roko|band karo|बस करो|रोक दो)$", re.I)
     _pause = re.compile(r"^(wait|pause|hold on|ruk|ठहरो)$", re.I)
@@ -60,7 +60,7 @@ class IntentRouter:
     _test = re.compile(r"\b(test|tests|testing|pytest|unit test|coverage|verify|verification)\b", re.I)
     _docs = re.compile(r"\b(document|documentation|readme|comment|explain this api)\b", re.I)
     _plan = re.compile(r"\b(plan|planning|steps|approach|roadmap|how should we implement)\b", re.I)
-    _analysis = re.compile(r"\b(analy[sz]e|architecture|codebase|repository|project understanding|keep .* unchanged)\b", re.I)
+    _analysis = re.compile(r"\b(analy[sz]e|architecture|codebase|repository|project understanding|keep .* unchanged|check|inspect|look at|tell me about)\b", re.I)
     _hinglish_question = re.compile(r"\b(ye code kya karta|isme kya problem|isko kyu|tune kyu|pehle analysis|samjha|samjhao|batao|kaise kaam|kya kar raha)\b", re.I)
 
     def __init__(self, gateway: ModelGateway | None = None):

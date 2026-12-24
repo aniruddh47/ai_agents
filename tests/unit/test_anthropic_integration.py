@@ -9,6 +9,7 @@ from backend.core.exceptions import ProviderError
 from backend.core.schemas import ProviderRequest, TokenUsage
 from backend.providers.anthropic_provider import AnthropicProvider
 from backend.providers.mock_provider import MockProvider
+from backend.providers.groq_provider import GroqProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.model_router import TaskComplexityRouter
 from backend.services.spending_manager import SpendingBlocked, SpendingManager
@@ -40,6 +41,35 @@ def test_anthropic_response_normalization_preserves_tool_and_cache_usage():
     assert response.tool_calls[0]["function"]["name"] == "read_file"
     assert json.loads(response.tool_calls[0]["function"]["arguments"]) == {"path": "auth.py"}
     assert response.usage == TokenUsage(prompt_tokens=12, completion_tokens=7, total_tokens=19, cache_read_input_tokens=5)
+
+
+def test_anthropic_rate_limit_headers_are_normalized_without_auth_headers():
+    import httpx
+
+    metadata = AnthropicProvider._rate_limit_metadata(httpx.Headers({
+        "anthropic-ratelimit-requests-remaining": "12",
+        "anthropic-ratelimit-requests-reset": "2026-12-23T12:00:00Z",
+        "retry-after": "3",
+        "x-api-key": "must-not-be-recorded",
+    }))
+    assert metadata["rate_limits"]["anthropic-ratelimit-requests-remaining"] == "12"
+    assert metadata["rate_limits"]["retry-after"] == "3"
+    assert "x-api-key" not in metadata["rate_limits"]
+
+
+def test_groq_rate_limit_headers_are_normalized_without_auth_headers():
+    class Response:
+        headers = {
+            "x-ratelimit-remaining-requests": "99",
+            "x-ratelimit-limit-tokens": "18000",
+            "x-ratelimit-reset-tokens": "7.66s",
+            "Authorization": "Bearer secret",
+        }
+
+    metadata = GroqProvider._rate_limit_metadata(Response())
+    assert metadata["rate_limits"]["x-ratelimit-remaining-requests"] == "99"
+    assert metadata["rate_limits"]["x-ratelimit-reset-tokens"] == "7.66s"
+    assert "authorization" not in metadata["rate_limits"]
 
 
 def test_anthropic_live_gateway_is_blocked_before_provider_call(tmp_path):

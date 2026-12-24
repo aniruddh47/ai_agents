@@ -59,11 +59,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (selected?.[0]) await vscode.commands.executeCommand("vscode.openFolder", selected[0], false);
     }),
     vscode.commands.registerCommand("mantis.openSettings", () => vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis")),
-    vscode.commands.registerCommand("mantis.addSelection", () => {
-      const editor = vscode.window.activeTextEditor;
-      if (editor && !editor.selection.isEmpty) provider.setComposerContext(editor.document.getText(editor.selection));
-      else void vscode.window.showInformationMessage("Select code before adding it to Mantis.");
-    }),
+    vscode.commands.registerCommand("mantis.addSelection", () => provider.attachSelection()),
     vscode.commands.registerCommand("mantis.editSelection", () => provider.startEditSelection()),
     vscode.commands.registerCommand("mantis.editCurrentFile", () => provider.startEditCurrentFile()),
     vscode.commands.registerCommand("mantis.generateTestsForActiveFile", () => provider.generateTestsForActiveFile()),

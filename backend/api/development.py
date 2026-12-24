@@ -24,6 +24,7 @@ from backend.agents.development.schemas import (
     VerificationRequest,
     DevelopmentCapabilities,
     DevelopmentChatRequest,
+    IntentClassifyRequest,
     DevelopmentHealth,
     EditRequest,
     FileContentResponse,
@@ -202,7 +203,7 @@ async def capabilities(request: Request) -> DevelopmentCapabilities:
     model_id = _configured_model_id(request)
     return DevelopmentCapabilities(
         model_id=model_id,
-        modes={"ask": "available", "plan": "available", "edit": "approval_required", "agent": "planning_only"},
+        modes={"auto": "automatic_routing", "ask": "available", "plan": "available", "edit": "approval_required", "agent": "approval_required"},
         provider_health=health,
     )
 
@@ -223,6 +224,26 @@ async def spending_status(request: Request) -> dict:
         "mock_usage_non_billable": not bool(getattr(request.app.state.gateway, "is_live_provider", False)),
         "spending_persistence": "persistent_provider_ledger",
     }
+
+
+@router.post("/intent")
+async def classify_intent(payload: IntentClassifyRequest, request: Request) -> dict:
+    """Classify a request without executing tools or making a provider call.
+
+    The desktop Auto mode uses this endpoint to choose the existing Ask, Agent,
+    or approval-based Edit workflow. Keeping the probe deterministic avoids a
+    hidden paid model request just to choose a UI route.
+    """
+    history = _conversation_history(
+        request,
+        payload.conversation_id,
+        payload.workspace_id,
+        payload.task,
+        [item.model_dump() for item in payload.prior_messages],
+        allow_missing=True,
+    )
+    decision = await request.app.state.intent_router.classify(payload.task, history[-6:], use_model=False, profile=payload.model_profile)
+    return decision.model_dump()
 
 
 @router.get("/optimization-metrics")
@@ -1314,14 +1335,20 @@ async def get_conversation(conversation_id: str, request: Request) -> Conversati
 @router.patch("/conversations/{conversation_id}", response_model=Conversation)
 async def rename_conversation(conversation_id: str, payload: ConversationCreateRequest, request: Request) -> Conversation:
     try:
+        conversation = request.app.state.conversation_service.get(conversation_id)
+        if payload.workspace_id is not None and conversation.workspace_id != payload.workspace_id:
+            raise HTTPException(status_code=409, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace"})
         return request.app.state.conversation_service.rename(conversation_id, payload.title)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
 
 
 @router.delete("/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str, request: Request) -> dict[str, str]:
+async def delete_conversation(conversation_id: str, request: Request, workspace_id: str | None = None) -> dict[str, str]:
     try:
+        conversation = request.app.state.conversation_service.get(conversation_id)
+        if workspace_id is not None and conversation.workspace_id != workspace_id:
+            raise HTTPException(status_code=409, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace"})
         request.app.state.conversation_service.delete(conversation_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc

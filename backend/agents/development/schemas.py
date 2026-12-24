@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 
-DevelopmentMode = Literal["ask", "plan", "edit", "agent"]
+DevelopmentMode = Literal["auto", "ask", "plan", "edit", "agent"]
 
 
 class WorkspaceOpenRequest(BaseModel):
@@ -218,7 +218,7 @@ class RunCodeResult(BaseModel):
     duration_ms: float
 
 
-ChangeType = Literal["create", "modify"]
+ChangeType = Literal["create", "modify", "delete"]
 ChangeStatus = Literal["pending", "approved", "rejected", "applied", "conflict", "undone"]
 
 
@@ -707,6 +707,16 @@ class DevelopmentChatRequest(BaseModel):
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
+    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
+    model_profile: str = Field(default="auto", min_length=1, max_length=64)
+
+
+class IntentClassifyRequest(BaseModel):
+    """A cheap, side-effect-free intent probe used by the Auto composer mode."""
+
+    task: str = Field(min_length=1, max_length=20_000)
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
     model_profile: str = Field(default="auto", min_length=1, max_length=64)
 

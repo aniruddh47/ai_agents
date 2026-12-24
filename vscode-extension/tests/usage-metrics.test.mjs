@@ -7,13 +7,13 @@ import test from "node:test";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const source = (relative) => readFile(path.join(root, relative), "utf8");
 
-test("usage dashboard renders runtime optimization and provider ledger separately", async () => {
+test("usage dashboard renders a compact provider quota view", async () => {
   const app = await source("webview/src/App.tsx");
-  for (const label of ["Estimated original input", "Estimated optimized input", "Net input saved (negative = added)", "Net estimated input change", "Workspace context added", "Conversation compression", "Tool-output net saved (negative = added)", "Duplicate context removed", "Truncated content", "Cache creation tokens", "Cache read tokens", "Configured spending limit", "Remaining authorized budget"]) {
+  for (const label of ["API limits", "Claude remaining limits", "Groq remaining limits", "Requests remaining", "No limit headers captured yet", "Dollar balance is not exposed"]) {
     assert.ok(app.includes(label), `dashboard should show ${label}`);
   }
-  assert.match(app, /Persistent provider ledger totals are historical/);
-  assert.match(app, /MockProvider usage is simulated and non-billable/);
+  assert.doesNotMatch(app, /Token optimization/);
+  assert.doesNotMatch(app, /Daily history/);
 });
 
 test("usage metrics refresh on dashboard open, request completion/failure, workspace and conversation changes, and reconnect", async () => {
@@ -23,7 +23,7 @@ test("usage metrics refresh on dashboard open, request completion/failure, works
   assert.match(host, /this\.postResult\(result\);\s*await this\.showUsage\(\)/);
   assert.match(host, /status\.state === "connected" && this\.usageRequested/);
   assert.match(host, /if \(this\.usageRequested\) await this\.showUsage\(\)/);
-  assert.match(host, /optimizationMetrics\(this\.workspaceId, this\.conversationId\)/);
+  assert.doesNotMatch(host, /this\.client\.optimizationMetrics\(this\.workspaceId, this\.conversationId\)/);
 });
 
 test("runtime optimization endpoint is called with active workspace and session scope", async () => {

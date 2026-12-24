@@ -1,6 +1,7 @@
 """LiteLLM-backed Groq provider. No other provider is enabled in Phase 1."""
 
 import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 from backend.core.exceptions import ModelTimeoutError, ProviderError
@@ -17,6 +18,31 @@ class GroqProvider(BaseProvider):
 
     def __init__(self, api_key: str | None):
         self.api_key = api_key
+
+    @staticmethod
+    def _rate_limit_metadata(response: Any) -> dict[str, Any]:
+        """Extract Groq quota headers preserved by LiteLLM, without secrets."""
+        candidates = [response]
+        for name in ("_response", "response", "raw_response", "http_response"):
+            value = getattr(response, name, None)
+            if value is not None:
+                candidates.append(value)
+        headers: Any = None
+        for candidate in candidates:
+            value = getattr(candidate, "headers", None)
+            if value is not None:
+                headers = value
+                break
+        if headers is None and isinstance(response, Mapping):
+            headers = response.get("headers")
+        if headers is None or not hasattr(headers, "items"):
+            return {}
+        values = {
+            str(key).lower(): str(value)
+            for key, value in headers.items()
+            if str(key).lower().startswith("x-ratelimit-") or str(key).lower() == "retry-after"
+        }
+        return {"rate_limits": values} if values else {}
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
         if not self.api_key:
@@ -76,7 +102,14 @@ class GroqProvider(BaseProvider):
             completion_tokens=getattr(raw_usage, "completion_tokens", 0) or 0,
             total_tokens=getattr(raw_usage, "total_tokens", 0) or 0,
         )
-        return ProviderResponse(content=content, model=request.model_id, usage=usage, tool_calls=tool_calls, raw=response)
+        return ProviderResponse(
+            content=content,
+            model=request.model_id,
+            usage=usage,
+            tool_calls=tool_calls,
+            raw=response,
+            provider_metadata=self._rate_limit_metadata(response),
+        )
 
     async def list_models(self) -> list[str]:
         """Validate configured IDs through Groq's OpenAI-compatible models endpoint."""

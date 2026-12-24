@@ -30,6 +30,7 @@ async def test_router_identifies_question_and_edit_without_model_call():
     provider = MockProvider()
     router = IntentRouter(ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=get_model_catalog()))
     assert (await router.classify("What does main.py do?")).intent == "question"
+    assert (await router.classify("check and the project and tell me about it")).intent == "question"
     assert (await router.classify("Add validation to main.py")).intent == "small_edit"
     assert (await router.classify("Build a todo CLI app")).intent == "multi_step_task"
     assert (await router.classify("Work on UI/login.html and add client-side validation")).intent == "small_edit"

@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,7 +55,18 @@ class AgentExecutionStore:
     """
 
     def __init__(self, path: str | Path | None = None):
-        self.path = str(path or (Path.home() / "AppData" / "Local" / "Mantis" / "agent-executions.sqlite3"))
+        if path is None:
+            preferred = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "agent-executions.sqlite3"
+            try:
+                preferred.parent.mkdir(parents=True, exist_ok=True)
+                probe = preferred.parent / ".agent-executions-write-test"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink()
+            except (OSError, PermissionError):
+                preferred = Path(tempfile.gettempdir()) / "Mantis" / "agent-executions.sqlite3"
+                preferred.parent.mkdir(parents=True, exist_ok=True)
+            path = preferred
+        self.path = str(path)
         self._memory = self.path == ":memory:"
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(self.path, check_same_thread=False) if self._memory else None

@@ -50,7 +50,7 @@ export interface Conversation {
 
 export interface ChatResult {
   task_id: string;
-  mode: "ask" | "plan";
+  mode: "auto" | "ask" | "plan";
   answer: string;
   model_used: string;
   context_files: string[];
@@ -93,6 +93,12 @@ export interface UsageSnapshot {
   active_provider_live?: boolean;
   mock_usage_non_billable?: boolean;
   spending_persistence?: string;
+  provider_status?: Record<string, {
+    provider?: string;
+    model_id?: string;
+    updated_at?: string;
+    rate_limits?: Record<string, string>;
+  }>;
 }
 
 export interface OptimizationSnapshot {

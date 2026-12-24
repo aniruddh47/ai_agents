@@ -60,6 +60,13 @@ class SpendingManager:
         with self._connect() as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS spending_ledger (scope TEXT PRIMARY KEY, amount TEXT NOT NULL DEFAULT '0', requests INTEGER NOT NULL DEFAULT 0, failed_requests INTEGER NOT NULL DEFAULT 0)")
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS provider_status (
+                    provider TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            connection.execute(
                 """CREATE TABLE IF NOT EXISTS spending_requests (
                     request_id TEXT PRIMARY KEY,
                     session_key TEXT NOT NULL,
@@ -230,6 +237,24 @@ class SpendingManager:
             )
         return _money(actual)
 
+    def record_provider_metadata(self, provider: str, model_id: str, metadata: dict[str, Any]) -> None:
+        """Persist provider telemetry returned by the last successful request."""
+        if not metadata:
+            return
+        payload = {"provider": provider, "model_id": model_id, **metadata}
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """INSERT INTO provider_status(provider, payload, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(provider) DO UPDATE SET payload=?, updated_at=?""",
+                (
+                    provider,
+                    json.dumps(payload, ensure_ascii=False),
+                    datetime.now(timezone.utc).isoformat(),
+                    json.dumps(payload, ensure_ascii=False),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
     def snapshot(self, *, session_key: str = "default") -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         day_key = now.date().isoformat()
@@ -237,6 +262,7 @@ class SpendingManager:
         scopes = ["total", f"daily:{day_key}", f"session:{session_key}"]
         with self._connect() as connection:
             rows = {row["scope"]: row for row in connection.execute("SELECT * FROM spending_ledger WHERE scope IN (?, ?, ?)", scopes).fetchall()}
+            provider_status_rows = connection.execute("SELECT provider, payload, updated_at FROM provider_status").fetchall()
         limits = self._limits()
         with self._connect() as connection:
             total_row = connection.execute("SELECT requests, failed_requests FROM spending_ledger WHERE scope='total'").fetchone()
@@ -324,6 +350,15 @@ class SpendingManager:
         tracked_daily_cost = sum((Decimal(str(row["cost_usd"])) for row in daily_rows if row["day"] == day_key), Decimal("0"))
         daily_cost = Decimal(rows.get(scopes[1], {"amount": "0"})["amount"])
         legacy_daily_cost = max(Decimal("0"), daily_cost - tracked_daily_cost)
+        provider_status: dict[str, Any] = {}
+        for row in provider_status_rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            if isinstance(payload, dict):
+                payload["updated_at"] = row["updated_at"]
+                provider_status[str(row["provider"])] = payload
         if legacy_daily_cost > 0:
             daily_usage.append({"day": day_key, "requests": max(0, total_requests - len(history_rows)), "total_tokens": 0, "cost_usd": str(_money(legacy_daily_cost))})
         return {
@@ -377,4 +412,5 @@ class SpendingManager:
             "model_usage": model_usage,
             "request_history": [dict(row) for row in history_rows],
             "daily_usage": daily_usage,
+            "provider_status": provider_status,
         }
