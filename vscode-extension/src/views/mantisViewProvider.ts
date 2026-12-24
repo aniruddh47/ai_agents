@@ -324,6 +324,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private async send(message: Extract<HostMessage, { type: "send" }>): Promise<void> {
     const text = message.text.trim();
     if (!text) return;
+    // Render the request before connection/workspace preflight. If the
+    // handshake fails, the request and actionable error remain visible.
+    this.post({ type: "user", content: text });
+    this.post({ type: "busy", value: true });
     await this.refreshConnection();
     await this.syncWorkspace();
     if (!this.conversationId) {
@@ -351,8 +355,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     }
     if (effectiveMode === "edit" && (!this.workspaceId || !vscode.workspace.isTrusted)) throw new Error("Trust and register a workspace before using Edit Mode.");
     this.composerContext = undefined;
-    this.post({ type: "user", content: text });
-    this.post({ type: "busy", value: true });
     if (effectiveMode === "agent") {
       if (this.workspaceId && !vscode.workspace.isTrusted) throw new Error("Trust the workspace before creating an Agent plan.");
       const plan = await this.client.createPlan({
@@ -702,12 +704,20 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postResult(result: ChatResult): void {
-    const offline = this.backend.currentStatus.offlineTestMode || this.backend.currentStatus.provider === "mock";
+    const backendOffline = this.backend.currentStatus.offlineTestMode || this.backend.currentStatus.provider === "mock";
+    const resultProvider = String(result.provider ?? "").toLowerCase();
+    const resultModel = String(result.model_used ?? "").toLowerCase();
+    const isMockResult = resultProvider === "mock" || resultProvider === "mockprovider" || resultModel === "mock" || resultModel.startsWith("mock/");
+    if (isMockResult && !backendOffline) {
+      this.post({ type: "error", message: "Live provider returned a mock response; request was rejected." });
+      return;
+    }
+    const offline = backendOffline || isMockResult;
     this.post({
       type: "assistant",
       content: result.answer,
       model: result.model_used,
-      provider: result.provider ?? (offline ? "mock" : "agent"),
+      provider: isMockResult ? "mock" : (result.provider ?? (offline ? "mock" : "agent")),
       offline,
       responseSource: offline ? "local" : "backend",
       usage: result.usage,

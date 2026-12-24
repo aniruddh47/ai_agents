@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import random
 import time
 from time import perf_counter
@@ -61,13 +60,11 @@ class ModelGateway:
             raise ConfigurationError(f"Unsupported legacy provider configuration: {legacy_provider}")
         self.catalog = catalog or get_model_catalog()
         self.provider_catalog = provider_catalog or get_provider_catalog()
-        # A gateway created by the application owns the final MockProvider
-        # safety net. Injected providers remain deterministic test doubles and
-        # must keep their original failure semantics.
+        # MockProvider is an explicit offline/test provider only. A live
+        # application gateway must surface provider failures instead of
+        # returning a fabricated answer.
         self._managed_provider = provider is None
-        # Evaluation live runs must expose the real provider failure.  This is
-        # intentionally opt-in and does not alter normal application fallback.
-        self._allow_mock_fallback = self._managed_provider and os.environ.get("MANTIS_EVAL_DISABLE_MOCK_FALLBACK") != "1"
+        self._allow_mock_fallback = False
         self.provider = provider or self._build_configured_provider()
         self.checkpoint_callback = checkpoint_callback
         self.model_router = model_router or TaskComplexityRouter()

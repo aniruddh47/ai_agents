@@ -95,3 +95,18 @@ test("offline mode is workspace-scoped and ignores a global test setting", () =>
   assert.match(managerSource, /workspaceFolderValue/);
   assert.match(managerSource, /global setting/);
 });
+
+test("sending during the connection handshake is not silently disabled", () => {
+  assert.match(appSource, /const canAttemptSend = \["initializing", "starting", "waiting", "connecting", "authenticating", "registering-workspace", "connected", "degraded", "recovering", "reconnecting"\]/);
+  assert.match(appSource, /if \(!text \|\| busy \|\| !canAttemptSend\) return/);
+  assert.match(appSource, /disabled=\{\(!input\.trim\(\) && !busy\) \|\| !canAttemptSend\}/);
+  const userPost = viewSource.indexOf('this.post({ type: "user", content: text });');
+  const refresh = viewSource.indexOf("await this.refreshConnection();", userPost);
+  assert.ok(userPost >= 0 && refresh > userPost, "the request is rendered before connection preflight");
+});
+
+test("live responses cannot be shown as a real provider when their model is mock", () => {
+  assert.match(viewSource, /const isMockResult = resultProvider === "mock"/);
+  assert.match(viewSource, /Live provider returned a mock response; request was rejected/);
+  assert.match(viewSource, /provider: isMockResult \? "mock"/);
+});

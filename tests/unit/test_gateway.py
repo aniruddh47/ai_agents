@@ -1,7 +1,7 @@
 import pytest
 
 from backend.core.exceptions import ConfigurationError, ModelTimeoutError, ProviderError, RateLimitError, UnauthorizedModelError
-from backend.core.config import ModelCatalog, ModelProfile
+from backend.core.config import ModelCatalog, ModelProfile, get_model_catalog
 from backend.core.schemas import ProviderRequest, ProviderResponse
 from backend.providers.base_provider import BaseProvider
 from backend.providers.groq_provider import GroqProvider
@@ -75,6 +75,55 @@ async def test_gateway_runs_agent_contract_with_non_groq_mock_profile(settings, 
 async def test_mock_provider_does_not_need_credentials(mock_gateway):
     response = await mock_gateway.complete([{"role": "user", "content": "offline"}])
     assert response.content == "Mock response"
+
+
+@pytest.mark.asyncio
+async def test_managed_live_gateway_never_returns_mock_after_provider_failure(settings, monkeypatch):
+    live_settings = settings.model_copy(update={
+        "model_provider": "anthropic",
+        "development_agent_provider": "anthropic",
+        "anthropic_api_key": "configured-for-test",
+        "anthropic_live_calls_enabled": True,
+        "allow_paid_models": True,
+    })
+    gateway = ModelGateway(settings=live_settings, catalog=get_model_catalog())
+
+    async def fail_live_call(*args, **kwargs):
+        raise ProviderError("provider unavailable", code="network", category="network")
+
+    monkeypatch.setattr(gateway, "_invoke", fail_live_call)
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete(
+            [{"role": "user", "content": "live request"}],
+            profile="sonnet",
+            allow_fallback=False,
+        )
+
+    assert error.value.code == "all_approved_models_unavailable"
+    assert "Mock response" not in str(error.value)
+    assert gateway._allow_mock_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_missing_groq_key_is_a_clear_live_configuration_error(settings):
+    live_settings = settings.model_copy(update={
+        "model_provider": "groq",
+        "development_agent_provider": "groq",
+        "groq_api_key": None,
+        "anthropic_live_calls_enabled": True,
+        "allow_paid_models": True,
+    })
+    gateway = ModelGateway(settings=live_settings, catalog=get_model_catalog())
+
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete(
+            [{"role": "user", "content": "live request"}],
+            profile="groq",
+            allow_fallback=False,
+        )
+
+    assert "GROQ_API_KEY is not configured" in str(error.value)
+    assert "Mock response" not in str(error.value)
 
 
 class FailingThenMockProvider(BaseProvider):
