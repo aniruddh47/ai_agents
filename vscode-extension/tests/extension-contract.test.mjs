@@ -136,12 +136,16 @@ test("provider and response language contracts are wired through Ask", () => {
 });
 
 test("Ask captures only scoped, redacted integrated-terminal output", () => {
-  assert.match(extensionSource, /new TerminalCapture\(\)/);
+  assert.match(extensionSource, /new TerminalCapture\(/);
   assert.match(extensionSource, /terminalCapture/);
   assert.match(terminalSource, /onDidStartTerminalShellExecution/);
   assert.match(terminalSource, /execution\.read\(\)/);
   assert.match(terminalSource, /onDidEndTerminalShellExecution/);
   assert.match(terminalSource, /exitCode: event\.exitCode/);
+  assert.match(terminalSource, /startEvents/);
+  assert.match(terminalSource, /shellIntegrationAvailable/);
+  assert.match(terminalSource, /lastFilterReason/);
+  assert.match(terminalSource, /cwd=missing/);
   assert.match(terminalSource, /stripAnsi/);
   assert.match(terminalSource, /redactTerminalSecrets/);
   assert.match(terminalSource, /MAX_COMMANDS/);
@@ -151,7 +155,11 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(viewSource, /terminal_output: terminal\?\.output/);
   assert.match(viewSource, /context_refs: terminal \? \["@terminal"\]/);
   assert.match(viewSource, /terminalAttachment/);
+  assert.match(viewSource, /terminal chain:/);
+  assert.match(viewSource, /payload_output/);
   assert.match(appSource, /Terminal attached:/);
+  assert.match(appSource, /Mantis system message/);
+  assert.match(appSource, /terminalDiagnostics/);
   assert.match(clientSource, /terminal_output\?/);
   assert.doesNotMatch(terminalSource, /writeFile|appendFile|createWriteStream/);
 });

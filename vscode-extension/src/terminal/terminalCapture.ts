@@ -9,6 +9,19 @@ export interface CapturedTerminalOutput {
   cwd: string;
 }
 
+export interface TerminalCaptureDiagnostics {
+  build: string;
+  enabled: boolean;
+  startEvents: number;
+  endEvents: number;
+  shellIntegrationAvailable: boolean;
+  capturedCommands: number;
+  lastFilterReason: string;
+  lastCwd?: string;
+  lastWorkspace?: string;
+  lastExitCode?: number;
+}
+
 const MAX_COMMANDS = 5;
 const MAX_OUTPUT_CHARS = 12_000;
 
@@ -63,12 +76,30 @@ export class TerminalCapture implements vscode.Disposable {
   private readonly pending = new Map<vscode.TerminalShellExecution, PendingCapture>();
   private readonly records: CapturedTerminalOutput[] = [];
   private readonly disposables: vscode.Disposable[];
+  private readonly state: TerminalCaptureDiagnostics;
 
-  public constructor() {
+  public constructor(private readonly output: vscode.OutputChannel, build = "unknown") {
+    this.state = {
+      build,
+      enabled: this.enabled(),
+      startEvents: 0,
+      endEvents: 0,
+      shellIntegrationAvailable: vscode.window.terminals.some((terminal) => Boolean(terminal.shellIntegration)),
+      capturedCommands: 0,
+      lastFilterReason: "No terminal shell execution observed yet.",
+    };
     this.disposables = [
       vscode.window.onDidStartTerminalShellExecution((event) => this.started(event)),
       vscode.window.onDidEndTerminalShellExecution((event) => this.ended(event)),
+      vscode.window.onDidChangeTerminalShellIntegration(({ terminal, shellIntegration }) => {
+        this.state.shellIntegrationAvailable = Boolean(shellIntegration);
+        this.log(`shellIntegration changed terminal=${terminal.name} available=${this.state.shellIntegrationAvailable}`);
+      }),
     ];
+  }
+
+  public diagnostics(workspacePath?: string): TerminalCaptureDiagnostics & { currentWorkspace?: string } {
+    return { ...this.state, enabled: this.enabled(), currentWorkspace: workspacePath };
   }
 
   public dispose(): void {
@@ -88,12 +119,37 @@ export class TerminalCapture implements vscode.Disposable {
   }
 
   private started(event: vscode.TerminalShellExecutionStartEvent): void {
-    if (!this.enabled() || !event.execution.cwd?.fsPath) return;
+    this.state.startEvents += 1;
+    this.state.shellIntegrationAvailable = Boolean(event.shellIntegration);
+    this.state.enabled = this.enabled();
+    if (!this.enabled()) {
+      this.state.lastFilterReason = "Capture disabled by mantis.terminalCapture.enabled.";
+      this.log(`start event observed shellIntegration=true enabled=false`);
+      return;
+    }
+    if (!event.execution.cwd?.fsPath) {
+      this.state.lastFilterReason = "Dropped: shell integration did not report a working directory.";
+      this.log(`start event observed shellIntegration=${this.state.shellIntegrationAvailable} cwd=missing`);
+      return;
+    }
     const cwd = event.execution.cwd.fsPath;
     const workspace = vscode.workspace.getWorkspaceFolder(event.execution.cwd);
-    if (!workspace || !isInside(cwd, workspace.uri.fsPath)) return;
+    this.state.lastCwd = canonical(cwd);
+    this.state.lastWorkspace = workspace ? canonical(workspace.uri.fsPath) : undefined;
+    if (!workspace) {
+      this.state.lastFilterReason = `Dropped: cwd is not inside a VS Code workspace (${canonical(cwd)}).`;
+      this.log(`start event observed shellIntegration=${this.state.shellIntegrationAvailable} cwd=${canonical(cwd)} workspace=none`);
+      return;
+    }
+    if (!isInside(cwd, workspace.uri.fsPath)) {
+      this.state.lastFilterReason = `Dropped: cwd is outside workspace (${canonical(cwd)} vs ${canonical(workspace.uri.fsPath)}).`;
+      this.log(`start event observed shellIntegration=${this.state.shellIntegrationAvailable} cwd=${canonical(cwd)} workspace=${canonical(workspace.uri.fsPath)} inside=false`);
+      return;
+    }
     const pending: PendingCapture = { command: redactTerminalSecrets(event.execution.commandLine.value), cwd, chunks: [] };
     this.pending.set(event.execution, pending);
+    this.state.lastFilterReason = "Accepted: reading terminal output.";
+    this.log(`start event accepted shellIntegration=${this.state.shellIntegrationAvailable} cwd=${canonical(cwd)}`);
     pending.done = this.read(event.execution, pending);
   }
 
@@ -111,12 +167,22 @@ export class TerminalCapture implements vscode.Disposable {
   }
 
   private ended(event: vscode.TerminalShellExecutionEndEvent): void {
+    this.state.endEvents += 1;
     const pending = this.pending.get(event.execution);
-    if (!pending) return;
+    if (!pending) {
+      this.state.lastFilterReason = "End event observed, but no accepted start event was retained.";
+      this.log(`end event observed exitCode=${event.exitCode ?? "unknown"} pending=false`);
+      return;
+    }
     this.pending.delete(event.execution);
+    this.state.lastExitCode = event.exitCode;
+    this.log(`end event observed exitCode=${event.exitCode ?? "unknown"} pending=true`);
     void (pending.done ?? Promise.resolve()).then(() => {
       const output = tail(redactTerminalSecrets(stripAnsi(pending.chunks.join(""))).trim());
-      if (!output) return;
+      if (!output) {
+        this.state.lastFilterReason = "End event retained no output.";
+        return;
+      }
       this.records.unshift({
         command: pending.command || "(command not reported)",
         output,
@@ -124,6 +190,12 @@ export class TerminalCapture implements vscode.Disposable {
         cwd: pending.cwd,
       });
       if (this.records.length > MAX_COMMANDS) this.records.length = MAX_COMMANDS;
+      this.state.capturedCommands = this.records.length;
+      this.state.lastFilterReason = "Captured: redacted terminal output is available for terminal/error questions.";
     });
+  }
+
+  private log(message: string): void {
+    this.output.appendLine(`[terminal-capture ${new Date().toISOString()}] ${message}`);
   }
 }

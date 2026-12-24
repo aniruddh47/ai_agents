@@ -15,7 +15,7 @@ export function activate(context: vscode.ExtensionContext): void {
   output.appendLine(`[Mantis ${new Date().toISOString()}] Extension activated. build=${buildIdentity} extensionPath=${context.extensionPath}`);
   // Register shell integration before starting the backend or creating the view.
   // This preserves commands executed before the user opens the Mantis panel.
-  const terminalCapture = new TerminalCapture();
+  const terminalCapture = new TerminalCapture(output, buildIdentity);
   const backend = new BackendManager(context, output);
   activeBackend = backend;
   const client = new MantisClient(() => backend.url, output);

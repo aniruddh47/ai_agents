@@ -201,7 +201,7 @@ def _ask_context_bundle(
             retrieval_method="context_service",
             authorized=bool(payload.workspace_id),
         ))
-    if payload.terminal_output and "@terminal" in payload.context_refs:
+    if payload.terminal_output:
         builder.add(ContextItemInput(
             source="terminal_output",
             content=payload.terminal_output,
@@ -1488,8 +1488,8 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             task_id=payload.task_id,
             mode=payload.mode,
             answer=_terminal_output_required_answer(decision.language),
-            model_used=_configured_model_id(request),
-            provider=str(getattr(request.app.state.gateway, "provider_name", "agent")),
+            model_used="mantis-system",
+            provider="agent",
             context_files=[],
             usage={},
             latency_ms=0,
@@ -1498,6 +1498,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
                 "language": decision.language,
                 "terminal_output_visible": False,
                 "terminal_output_required": True,
+                "system_message": True,
                 "routing": routing_metadata,
             },
         )
@@ -1588,7 +1589,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_refs=payload.context_refs,
             # Ask owns terminal rendering through ContextBundle. Avoid putting
             # the same output into the legacy assembled context as a duplicate.
-            terminal_output=None if payload.mode == "ask" and "@terminal" in payload.context_refs else payload.terminal_output,
+            terminal_output=None if payload.mode == "ask" and payload.terminal_output else payload.terminal_output,
             query=payload.task,
             session_id=payload.conversation_id or payload.task_id,
         )

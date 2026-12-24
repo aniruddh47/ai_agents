@@ -155,7 +155,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
 
   public async showDiagnostics(): Promise<void> {
     const status = this.backend.currentStatus;
-    this.output.appendLine(`[Mantis ${new Date().toISOString()}] diagnostics: ${JSON.stringify({ status, workspaceId: this.workspaceId, workspacePath: this.workspacePath })}`);
+    const terminalDiagnostics = this.terminalCapture.diagnostics(this.workspacePath);
+    this.output.appendLine(`[Mantis ${new Date().toISOString()}] diagnostics: ${JSON.stringify({ status, workspaceId: this.workspaceId, workspacePath: this.workspacePath, terminal: terminalDiagnostics })}`);
+    this.post({ type: "terminalDiagnostics", diagnostics: terminalDiagnostics });
     this.output.show(true);
     try {
       const connection = await this.client.connect();
@@ -341,6 +343,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const currentFile = captured?.path ?? (editor ? vscode.workspace.asRelativePath(editor.document.uri, false) : undefined);
     const selection = this.selectionSuppressed ? undefined : (captured?.selection ?? (editor && !editor.selection.isEmpty ? editor.document.getText(editor.selection) : this.composerContext));
     const terminal = this.terminalCapture.latestFor(text, this.workspacePath);
+    const terminalDiagnostics = this.terminalCapture.diagnostics(this.workspacePath);
+    this.output.appendLine(`[Mantis ${new Date().toISOString()}] terminal chain: start=${terminalDiagnostics.startEvents} end=${terminalDiagnostics.endEvents} shellIntegration=${terminalDiagnostics.shellIntegrationAvailable} cwd=${terminalDiagnostics.lastCwd ?? "none"} workspace=${terminalDiagnostics.currentWorkspace ?? "none"} matched=${Boolean(terminal)} payload_output=${Boolean(terminal?.output)} payload_ref=${Boolean(terminal)}`);
+    this.post({ type: "terminalDiagnostics", diagnostics: { ...terminalDiagnostics, payload_output: Boolean(terminal?.output), payload_ref: Boolean(terminal), payload_command: Boolean(terminal?.command) } });
     let effectiveMode = message.mode;
     if (message.mode === "auto") {
       const decision = await this.client.classifyIntent({
@@ -711,6 +716,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postResult(result: ChatResult): void {
+    const systemMessage = result.metadata?.system_message === true;
     const backendOffline = this.backend.currentStatus.offlineTestMode || this.backend.currentStatus.provider === "mock";
     const resultProvider = String(result.provider ?? "").toLowerCase();
     const resultModel = String(result.model_used ?? "").toLowerCase();
@@ -723,14 +729,14 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.post({
       type: "assistant",
       content: result.answer,
-      model: result.model_used,
-      provider: isMockResult ? "mock" : (result.provider ?? (offline ? "mock" : "agent")),
-      offline,
-      responseSource: offline ? "local" : "backend",
+      ...(systemMessage ? {} : { model: result.model_used, provider: isMockResult ? "mock" : (result.provider ?? (offline ? "mock" : "agent")) }),
+      offline: systemMessage ? false : offline,
+      responseSource: systemMessage ? "system" : (offline ? "local" : "backend"),
       usage: result.usage,
       latencyMs: result.latency_ms,
       contextFiles: result.context_files,
       terminalAttachment: this.terminalAttachment(result),
+      systemMessage,
     });
   }
 
