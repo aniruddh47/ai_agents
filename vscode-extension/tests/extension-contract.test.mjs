@@ -140,6 +140,11 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(extensionSource, /terminalCapture/);
   assert.match(terminalSource, /onDidStartTerminalShellExecution/);
   assert.match(terminalSource, /execution\.read\(\)/);
+  assert.match(terminalSource, /copyLastCommandOutput/);
+  assert.match(terminalSource, /env\.clipboard\.readText/);
+  assert.match(terminalSource, /env\.clipboard\.writeText/);
+  assert.match(terminalSource, /terminalCwd/);
+  assert.match(terminalSource, /fallbackAttempts/);
   assert.match(terminalSource, /onDidEndTerminalShellExecution/);
   assert.match(terminalSource, /exitCode: event\.exitCode/);
   assert.match(terminalSource, /startEvents/);

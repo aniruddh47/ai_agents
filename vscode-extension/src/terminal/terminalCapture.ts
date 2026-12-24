@@ -20,6 +20,8 @@ export interface TerminalCaptureDiagnostics {
   lastCwd?: string;
   lastWorkspace?: string;
   lastExitCode?: number;
+  fallbackAttempts: number;
+  fallbackCaptured: number;
 }
 
 const MAX_COMMANDS = 5;
@@ -87,6 +89,8 @@ export class TerminalCapture implements vscode.Disposable {
       shellIntegrationAvailable: vscode.window.terminals.some((terminal) => Boolean(terminal.shellIntegration)),
       capturedCommands: 0,
       lastFilterReason: "No terminal shell execution observed yet.",
+      fallbackAttempts: 0,
+      fallbackCaptured: 0,
     };
     this.disposables = [
       vscode.window.onDidStartTerminalShellExecution((event) => this.started(event)),
@@ -108,10 +112,62 @@ export class TerminalCapture implements vscode.Disposable {
     this.records.length = 0;
   }
 
-  public latestFor(task: string, workspacePath: string | undefined): CapturedTerminalOutput | undefined {
+  public async latestFor(task: string, workspacePath: string | undefined): Promise<CapturedTerminalOutput | undefined> {
     if (!this.enabled() || !workspacePath || !asksAboutTerminalOrError(task)) return undefined;
     const workspace = canonical(workspacePath);
-    return this.records.find((record) => canonical(record.cwd) === workspace || isInside(record.cwd, workspace));
+    const record = this.records.find((item) => canonical(item.cwd) === workspace || isInside(item.cwd, workspace));
+    if (record) return record;
+    return this.captureLastCommandOutput(workspacePath);
+  }
+
+  private async captureLastCommandOutput(workspacePath: string): Promise<CapturedTerminalOutput | undefined> {
+    this.state.fallbackAttempts += 1;
+    const terminal = vscode.window.activeTerminal;
+    if (!terminal) {
+      this.state.lastFilterReason = "No accepted shell event and no active terminal for the output fallback.";
+      return undefined;
+    }
+    const cwd = this.terminalCwd(terminal);
+    if (!cwd || !isInside(cwd, workspacePath)) {
+      this.state.lastFilterReason = `Fallback dropped: active terminal cwd is outside workspace or unknown (${cwd ? canonical(cwd) : "unknown"}).`;
+      return undefined;
+    }
+    const previousClipboard = await vscode.env.clipboard.readText();
+    try {
+      // VS Code exposes the last command output as a workbench command even
+      // when the shell execution events were missed (for example, a Python
+      // extension terminal that used sendText). Never persist the clipboard.
+      await vscode.env.clipboard.writeText("");
+      // The workbench copy command operates on the active terminal. Reveal it
+      // for the duration of the fallback; no terminal content is persisted.
+      terminal.show();
+      await vscode.commands.executeCommand("workbench.action.terminal.copyLastCommandOutput");
+      const copied = await vscode.env.clipboard.readText();
+      const output = tail(redactTerminalSecrets(stripAnsi(copied)).trim());
+      if (!output) {
+        this.state.lastFilterReason = "Shell events were not emitted and the terminal output fallback returned no text.";
+        return undefined;
+      }
+      const record: CapturedTerminalOutput = { command: "last terminal command", output, cwd };
+      this.records.unshift(record);
+      if (this.records.length > MAX_COMMANDS) this.records.length = MAX_COMMANDS;
+      this.state.capturedCommands = this.records.length;
+      this.state.fallbackCaptured += 1;
+      this.state.lastFilterReason = "Captured via VS Code last-command-output fallback; output was redacted and kept in memory.";
+      return record;
+    } catch (error: unknown) {
+      this.state.lastFilterReason = `Terminal output fallback failed: ${error instanceof Error ? error.message : "VS Code command unavailable"}.`;
+      return undefined;
+    } finally {
+      try { await vscode.env.clipboard.writeText(previousClipboard); } catch { /* Clipboard restoration is best effort. */ }
+    }
+  }
+
+  private terminalCwd(terminal: vscode.Terminal): string | undefined {
+    const shellCwd = terminal.shellIntegration?.cwd?.fsPath;
+    if (shellCwd) return shellCwd;
+    const configured = terminal.creationOptions as { cwd?: string | vscode.Uri };
+    return typeof configured.cwd === "string" ? configured.cwd : configured.cwd?.fsPath;
   }
 
   private enabled(): boolean {

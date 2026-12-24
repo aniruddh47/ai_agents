@@ -342,7 +342,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const captured = this.capturedEditContext;
     const currentFile = captured?.path ?? (editor ? vscode.workspace.asRelativePath(editor.document.uri, false) : undefined);
     const selection = this.selectionSuppressed ? undefined : (captured?.selection ?? (editor && !editor.selection.isEmpty ? editor.document.getText(editor.selection) : this.composerContext));
-    const terminal = this.terminalCapture.latestFor(text, this.workspacePath);
+    const terminal = await this.terminalCapture.latestFor(text, this.workspacePath);
     const terminalDiagnostics = this.terminalCapture.diagnostics(this.workspacePath);
     this.output.appendLine(`[Mantis ${new Date().toISOString()}] terminal chain: start=${terminalDiagnostics.startEvents} end=${terminalDiagnostics.endEvents} shellIntegration=${terminalDiagnostics.shellIntegrationAvailable} cwd=${terminalDiagnostics.lastCwd ?? "none"} workspace=${terminalDiagnostics.currentWorkspace ?? "none"} matched=${Boolean(terminal)} payload_output=${Boolean(terminal?.output)} payload_ref=${Boolean(terminal)}`);
     this.post({ type: "terminalDiagnostics", diagnostics: { ...terminalDiagnostics, payload_output: Boolean(terminal?.output), payload_ref: Boolean(terminal), payload_command: Boolean(terminal?.command) } });
