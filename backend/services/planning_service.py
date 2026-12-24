@@ -360,7 +360,7 @@ class PlanningService:
             evidence.append({"type": "project", "detail": "bounded workspace discovery", "complete": bool(discovery.get("complete", True))})
         explicit = self._explicit_paths(payload.request)
         if payload.workspace_id:
-            loop_result = await self.loop.run(task_id=payload.task_id, session_id=payload.conversation_id or payload.task_id, workspace_id=payload.workspace_id, task=f"Planning only. Do not edit files, run commands, or create files. Analyse and explain an implementation plan for: {payload.request}", context=context, progress=["Analysing request", "Searching relevant files", "Preparing implementation plan"], is_cancelled=lambda: False, initial_messages=history, allow_edits=False, profile=payload.model_profile)
+            loop_result = await self.loop.run(task_id=payload.task_id, session_id=payload.conversation_id or payload.task_id, workspace_id=payload.workspace_id, task=f"Planning only. Do not edit files, run commands, or create files. Analyse and explain an implementation plan for: {payload.request}", context=context, progress=["Analysing request", "Searching relevant files", "Preparing implementation plan"], is_cancelled=lambda: False, initial_messages=history, allow_edits=False, profile=payload.model_profile, allow_fallback=payload.model_profile.strip().lower() == "auto")
         else:
             loop_result = type("PlanningResult", (), {"summary": "No workspace is registered; the plan is based on the request only.", "usage": {}})()
         now = _now()

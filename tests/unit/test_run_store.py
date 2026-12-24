@@ -1,6 +1,7 @@
 import sqlite3
 
 from backend.services.run_store import RunStore
+from backend.worker import _allow_model_fallback
 
 
 def _state(run_id: str = "run-1", status: str = "running") -> dict:
@@ -69,3 +70,9 @@ def test_set_status_updates_serialized_state_for_recovery_and_api_reads(tmp_path
     assert state["status"] == "queued"
     assert state["phase"] == "requeued after worker crash"
     assert store.status("run-1") == "queued"
+
+
+def test_worker_persists_explicit_model_without_fallback_policy():
+    assert _allow_model_fallback({"model_profile": "sonnet", "allow_model_fallback": False}) is False
+    assert _allow_model_fallback({"model_profile": "auto", "allow_model_fallback": True}) is True
+    assert _allow_model_fallback({"model_profile": "sonnet"}) is False

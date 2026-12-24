@@ -36,6 +36,14 @@ def _save(store: RunStore, task_store: AgentTaskStore, state: dict) -> None:
     store.save_state(state, phase=str(state.get("phase", "")))
 
 
+def _allow_model_fallback(state: dict) -> bool:
+    """Use the persisted Auto-vs-explicit decision across worker restarts."""
+    value = state.get("allow_model_fallback")
+    if isinstance(value, bool):
+        return value
+    return str(state.get("model_profile", "")).strip().lower() == "auto"
+
+
 def _gateway(settings):
     if os.environ.get("MANTIS_WORKER_PROVIDER") == "mock":
         script_path = os.environ.get("MANTIS_WORKER_MOCK_SCRIPT")
@@ -153,7 +161,7 @@ async def run_worker(run_id: str) -> int:
             budgets=state.get("budgets"),
             profile=str(state.get("model_profile", "auto")),
             allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-            allow_fallback=True,
+            allow_fallback=_allow_model_fallback(state),
         )
         if result.provider_error and result.next_retry_at:
             state["status"] = "waiting_for_provider"

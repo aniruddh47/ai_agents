@@ -71,7 +71,9 @@ def classify_provider_error(error: BaseException) -> ProviderError:
     """Convert arbitrary SDK/LiteLLM failures into the stable error contract."""
 
     if isinstance(error, ProviderError) and getattr(error, "category", None) in ERROR_CATEGORIES:
-        return error
+        existing_text = _text(error).lower()
+        if not any(marker in existing_text for marker in ("usage limit", "quota exceeded", "quota limit", "usage exhausted")):
+            return error
 
     message = _text(error)
     lowered = message.lower()

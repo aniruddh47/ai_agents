@@ -37,6 +37,7 @@ class EditState(TypedDict, total=False):
     change_set: ChangeSet
     started: float
     model_calls: int
+    model_profile: str
 
 
 class EditService:
@@ -91,6 +92,7 @@ class EditService:
             calls = 0
             feedback = ""
             fallback_used = False
+            allow_model_fallback = str(state.get("model_profile", "auto")).strip().lower() == "auto"
             for attempt in range(2):
                 messages = [
                     {"role": "system", "content": system},
@@ -102,7 +104,7 @@ class EditService:
                         messages,
                         profile="sonnet",
                         response_format={"type": "json_object"},
-                        allow_fallback=True,
+                        allow_fallback=allow_model_fallback,
                     )
                 except Exception as exc:
                     code = getattr(exc, "code", "")
@@ -113,7 +115,7 @@ class EditService:
                             response = await self.gateway.complete(
                                 messages,
                                 profile="sonnet",
-                                allow_fallback=True,
+                                allow_fallback=allow_model_fallback,
                             )
                             parsed = self._parse_json_text(response.content)
                             response = response.model_copy(update={"structured_data": parsed})
@@ -319,8 +321,8 @@ class EditService:
                 deletions += 1
         return additions, deletions
 
-    async def propose(self, task_id: str, workspace_id: str, task: str, context: str) -> ChangeSet:
-        state = await self.graph.ainvoke({"task_id": task_id, "workspace_id": workspace_id, "task": redact_secrets(task), "context": redact_secrets(context), "progress": [], "started": perf_counter()})
+    async def propose(self, task_id: str, workspace_id: str, task: str, context: str, model_profile: str = "auto") -> ChangeSet:
+        state = await self.graph.ainvoke({"task_id": task_id, "workspace_id": workspace_id, "task": redact_secrets(task), "context": redact_secrets(context), "progress": [], "started": perf_counter(), "model_profile": model_profile})
         if state.get("errors") or not state.get("change_set"):
             raise InvalidModelResponseError(state.get("errors", ["Unable to generate a valid change set"])[0])
         change_set = state["change_set"]

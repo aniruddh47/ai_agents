@@ -98,7 +98,7 @@ class AgentService:
             self.task_store.save(state)
             self.run_store.save_state(state, phase=str(state.get("phase", "")))
 
-    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, conversation_id: str | None = None, intake: dict[str, Any] | None = None, conversation_history: list[dict[str, str]] | None = None, context_metadata: dict[str, Any] | None = None) -> AgentTaskResponse:
+    async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, conversation_id: str | None = None, intake: dict[str, Any] | None = None, conversation_history: list[dict[str, str]] | None = None, context_metadata: dict[str, Any] | None = None, allow_model_fallback: bool | None = None) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)
         if existing and existing.get("status") == "running":
             return self._response(task_id)
@@ -144,6 +144,7 @@ class AgentService:
             "status": "running",
             "plan": "",
             "model_profile": model_profile,
+            "allow_model_fallback": (model_profile.strip().lower() == "auto") if allow_model_fallback is None else bool(allow_model_fallback),
             "routing_metadata": dict((context_metadata or {}).get("routing", {})),
             "budgets": {
                 "max_steps": 30,
@@ -256,7 +257,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=True,
+                allow_fallback=bool(state.get("allow_model_fallback", False)),
             )
         except Exception as exc:
             if task_id not in self.cancelled:
@@ -360,7 +361,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=True,
+                allow_fallback=bool(state.get("allow_model_fallback", False)),
             )
         except Exception as exc:
             state.update(status="failed", error=f"{getattr(exc, 'code', 'agent_failed')}: {exc}")
@@ -699,7 +700,7 @@ class AgentService:
                 budgets=state.get("budgets"),
                 profile=state.get("model_profile", MODEL_PROFILE),
                 allowed_scope=state.get("intake", {}).get("allowed_scope") if isinstance(state.get("intake"), dict) else None,
-                allow_fallback=True,
+                allow_fallback=bool(state.get("allow_model_fallback", False)),
             )
         except Exception as exc:
             state["status"] = "failed"

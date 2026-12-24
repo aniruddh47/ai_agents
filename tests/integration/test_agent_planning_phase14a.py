@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,6 +64,28 @@ def test_create_plan_is_project_aware_and_non_mutating(planning_env):
     assert plan["status"] == "AWAITING_APPROVAL"
     assert "src/app.ts" in plan["existing_files"]
     assert plan["steps"] and plan["analysis_summary"]
+
+
+def test_plan_explicit_model_disables_fallback(planning_env, monkeypatch):
+    client, _, workspace_id, _ = planning_env
+    captured: dict[str, object] = {}
+
+    async def fake_run(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(summary="Explicit model plan", usage={})
+
+    monkeypatch.setattr(client.app.state.planning_service.loop, "run", fake_run)
+    response = client.post(
+        "/api/v1/development/planning",
+        json={
+            "task_id": "planning-explicit-model",
+            "workspace_id": workspace_id,
+            "request": "Build a frontend login form and add tests",
+            "model_profile": "sonnet",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["allow_fallback"] is False
 
 
 @pytest.mark.parametrize("task_text,language", [

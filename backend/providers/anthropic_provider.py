@@ -235,6 +235,7 @@ class AnthropicProvider(BaseProvider):
             error_body = self._log_http_error(response)
             normalized = classify_provider_error(exc)
             detail = error_body or normalized.body or redact_secrets(str(normalized))
+            normalized = classify_provider_error(ProviderError(detail, code=normalized.code, category=normalized.category, status_code=normalized.status_code, body=detail))
             raise ProviderError(f"Anthropic {normalized.category}: {detail}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=error_body or normalized.body) from exc
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[dict[str, Any]]:
@@ -261,6 +262,7 @@ class AnthropicProvider(BaseProvider):
             error_body = self._log_http_error(response, stream=True)
             normalized = classify_provider_error(exc)
             detail = error_body or normalized.body or redact_secrets(str(normalized))
+            normalized = classify_provider_error(ProviderError(detail, code=normalized.code, category=normalized.category, status_code=normalized.status_code, body=detail))
             raise ProviderError(f"Anthropic stream {normalized.category}: {detail}", code=normalized.code, category=normalized.category, retry_after_seconds=normalized.retry_after_seconds, status_code=normalized.status_code, body=error_body or normalized.body) from exc
 
     async def list_models(self) -> list[str]:

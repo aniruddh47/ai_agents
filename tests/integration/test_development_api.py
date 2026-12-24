@@ -903,6 +903,21 @@ def test_mantis_edit_workflow_supports_reject_create_partial_apply_and_undo(tmp_
     assert repeated.status_code == 409
 
 
+def test_edit_explicit_model_disables_fallback_on_all_generation_paths(tmp_path):
+    (tmp_path / "main.py").write_text("print('original')\n", encoding="utf-8")
+    gateway = ConfiguredEditGateway([
+        {"path": "main.py", "change_type": "modify", "original_hash": None, "proposed_content": "print('changed')\n", "explanation": "Update output"},
+    ])
+    client = TestClient(create_app(settings=Settings(), gateway=gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    response = client.post(
+        "/api/v1/development/edit/propose",
+        json={"task_id": "explicit-edit-model", "workspace_id": workspace_id, "task": "Update output", "model_profile": "sonnet"},
+    )
+    assert response.status_code == 200, response.text
+    assert gateway.calls and all(call["allow_fallback"] is False for call in gateway.calls)
+
+
 def test_mantis_edit_rejects_conflicts_unsaved_buffers_and_unauthorized_paths(tmp_path):
     (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
     gateway = ConfiguredEditGateway([{"path": "main.py", "change_type": "modify", "original_hash": None, "proposed_content": "print('ai')", "explanation": "change"}])

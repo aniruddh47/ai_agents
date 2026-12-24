@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from backend.core.config import Settings, get_model_catalog
+from backend.core.config import ModelCatalog, ModelProfile, ProviderCatalog, ProviderConfig, Settings, get_model_catalog
 from backend.core.exceptions import ProviderError
-from backend.core.schemas import ProviderRequest, TokenUsage
+from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.providers.anthropic_provider import AnthropicProvider
+from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
 from backend.providers.groq_provider import GroqProvider
 from backend.providers.model_gateway import ModelGateway
@@ -90,6 +92,83 @@ async def test_anthropic_400_logs_complete_redacted_body(monkeypatch, caplog):
     assert "sk-test-secret-value" not in caplog.text
     assert "[redacted]" in caplog.text
     assert "max_tokens is too large" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_usage_limit_400_fixture_classifies_as_usage_limit(monkeypatch):
+    import httpx
+
+    fixture_body = (Path(__file__).parents[1] / "fixtures" / "anthropic_usage_limit_400.json").read_text(encoding="utf-8")
+    request = httpx.Request("POST", "http://mock.invalid/v1/messages")
+    response = httpx.Response(400, request=request, text=fixture_body)
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, *, headers, json):
+            raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
+
+    monkeypatch.setattr("backend.providers.anthropic_provider.httpx.AsyncClient", Client)
+
+    with pytest.raises(ProviderError) as error:
+        await AnthropicProvider("mock-key", base_url="http://mock.invalid").complete(
+            ProviderRequest(model_id="claude-sonnet-5-5", messages=[{"role": "user", "content": "question"}])
+        )
+
+    assert error.value.category == "usage_limit"
+    assert error.value.code == "usage_limit"
+    assert "specified workspace API usage limits" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_ask_auto_usage_limit_reaches_approved_groq(monkeypatch, tmp_path):
+    fixture_body = (Path(__file__).parents[1] / "fixtures" / "anthropic_usage_limit_400.json").read_text(encoding="utf-8")
+    anthropic_model = "claude-sonnet-5-5"
+    groq_model = "openai/gpt-oss-20b"
+    catalog = ModelCatalog(
+        approved_models=[anthropic_model, groq_model],
+        profiles={
+            "sonnet": ModelProfile(name="sonnet", model_id=anthropic_model, provider="anthropic", purpose="primary"),
+            "groq_fallback": ModelProfile(name="groq_fallback", model_id=groq_model, provider="groq", purpose="approved fallback"),
+        },
+    )
+    providers = ProviderCatalog(providers=[
+        ProviderConfig(name="anthropic", api_key_env="ANTHROPIC_API_KEY", models=[anthropic_model], supports_tools=True, approved_for_repo_code=True, priority=10),
+        ProviderConfig(name="groq", api_key_env="GROQ_API_KEY", models=[groq_model], supports_tools=True, approved_for_repo_code=True, priority=100),
+    ])
+
+    class FixtureProvider(BaseProvider):
+        def __init__(self, name: str):
+            self.name = name
+            self.is_live = False
+            self.calls: list[ProviderRequest] = []
+
+        async def complete(self, request: ProviderRequest) -> ProviderResponse:
+            self.calls.append(request)
+            if self.name == "anthropic":
+                raise ProviderError(fixture_body, code="bad_request", category="bad_request", status_code=400, body=fixture_body)
+            return ProviderResponse(content="Groq fallback answer", model=request.model_id, provider_metadata={"provider": "groq"})
+
+    anthropic = FixtureProvider("anthropic")
+    groq = FixtureProvider("groq")
+    gateway = ModelGateway(
+        anthropic,
+        settings=Settings(model_max_retries=0),
+        catalog=catalog,
+        provider_catalog=providers,
+    )
+    monkeypatch.setattr(gateway, "_provider_for_profile", lambda profile: groq if profile.provider == "groq" else anthropic)
+
+    response = await gateway.complete([{"role": "user", "content": "short question"}], profile="sonnet", allow_fallback=True)
+
+    assert [call.model_id for call in anthropic.calls] == [anthropic_model]
+    assert [call.model_id for call in groq.calls] == [groq_model]
+    assert response.model_used == groq_model
+    assert response.provider_metadata["fallback_reason"] == "usage_limit"
 
 
 def test_groq_rate_limit_headers_are_normalized_without_auth_headers():

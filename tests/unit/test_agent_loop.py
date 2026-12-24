@@ -4,7 +4,7 @@ import json
 import pytest
 
 from backend.core.config import Settings, get_model_catalog
-from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
+from backend.core.schemas import ModelResponse, ProviderRequest, ProviderResponse, TokenUsage
 from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
@@ -373,6 +373,30 @@ async def test_multi_step_task_waits_for_plan_approval(tmp_path):
     assert started.checklist
     approved = await service.approve_plan("plan-task")
     assert approved.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_agent_explicit_model_disables_fallback(tmp_path, monkeypatch):
+    gateway, _ = gateway_for([{"content": "done"}])
+    calls: list[bool] = []
+
+    async def captured_complete(messages, **kwargs):
+        calls.append(bool(kwargs["allow_fallback"]))
+        return ModelResponse(
+            model_used="openai/gpt-oss-20b",
+            content="done",
+            usage=TokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            latency_ms=1,
+        )
+
+    monkeypatch.setattr(gateway, "complete", captured_complete)
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = agent_service_for(tmp_path, gateway, workspace)
+
+    await service.start("explicit-agent-model", workspace_id, "Explain the current code", "", model_profile="sonnet")
+    await wait_for_status(service, "explicit-agent-model", "completed")
+    assert calls == [False]
 
 
 @pytest.mark.asyncio

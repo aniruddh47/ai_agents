@@ -1670,11 +1670,12 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             is_cancelled=lambda: False,
             allow_edits=True,
             profile=payload.model_profile,
+            allow_fallback=payload.model_profile.strip().lower() == "auto",
         )
         if staged.change_set:
             proposal = staged.change_set
         else:
-            proposal = await request.app.state.edit_service.propose(payload.task_id, payload.workspace_id, payload.task, context)
+            proposal = await request.app.state.edit_service.propose(payload.task_id, payload.workspace_id, payload.task, context, payload.model_profile)
         # A selection-scoped request may change only the selected lines. Requiring
         # byte-identical surrounding lines prevents a model from broadening scope.
         if payload.selection is not None and payload.current_file and not payload.allow_broader_changes:
@@ -2067,6 +2068,7 @@ async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTask
             payload.intake.model_dump(mode="json") if payload.intake else None,
             history,
             {**request.app.state.context_service.diagnostics(payload.workspace_id), "routing": routing_metadata},
+            allow_model_fallback=payload.model_profile.strip().lower() == "auto",
         )
     except WorkspaceError as exc:
         _raise_http(exc)
