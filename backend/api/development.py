@@ -74,7 +74,7 @@ from backend.agents.development.schemas import (
     CommandApprovalRequest,
 )
 from backend.core.exceptions import FrameworkError
-from backend.core.config import get_model_catalog
+from backend.core.config import ModelProfile, get_model_catalog
 from backend.core.schemas import TaskRequest
 from backend.core.security import redact_secrets
 from backend.agents.development.prompts import SYSTEM_PROMPT
@@ -121,13 +121,13 @@ def _chat_greeting(message: str) -> str:
 def _ask_context_bundle(
     request: Request,
     payload: DevelopmentChatRequest,
-    model_profile: str,
+    model_profile: str | ModelProfile,
     context: str,
     history: list[dict[str, str]],
     tools: list[dict[str, object]],
 ):
     """Build the complete initial Ask prompt from one scoped bundle."""
-    profile = request.app.state.gateway.catalog.profile(model_profile)
+    profile = model_profile if isinstance(model_profile, ModelProfile) else request.app.state.gateway.catalog.profile(model_profile)
     capacity = max(1, int(profile.context_capacity))
     output_reserve = max(1, int(profile.max_output_tokens))
     hard_limit = max(1, capacity - output_reserve - max(512, capacity // 100))
@@ -178,6 +178,51 @@ def _ask_context_bundle(
             authorized=bool(payload.workspace_id),
         ))
     return builder.build(payload.task, selection=payload.selection)
+
+
+def _ask_bundle_summary(bundle) -> dict[str, object]:
+    return {
+        "schema_version": bundle.schema_version,
+        "mode": bundle.mode,
+        "workspace_id": bundle.workspace_id,
+        "conversation_id": bundle.conversation_id,
+        "sources": [item.source for item in bundle.included_items],
+        "included_items": len(bundle.included_items),
+        "total_items": len(bundle.items),
+        "estimated_input_tokens": bundle.token_budget.estimated_input_tokens,
+        "allocated_input_tokens": bundle.token_budget.allocated_input_tokens,
+        "hard_input_limit": bundle.token_budget.hard_input_limit,
+        "items": [
+            {
+                "item_id": item.item_id,
+                "source": item.source,
+                "path": item.path,
+                "included": item.included,
+                "truncated": item.truncated,
+                "token_estimate": item.token_estimate,
+            }
+            for item in bundle.items
+        ],
+        "excluded_items": [
+            {"source": item.source, "reason": item.exclusion_reason}
+            for item in bundle.items if not item.included
+        ],
+    }
+
+
+def _model_selection_metadata(requested_profile: str, selected_profile: str, model_used: str, provider_metadata: dict | None) -> dict[str, object]:
+    provider_metadata = provider_metadata or {}
+    metadata: dict[str, object] = {
+        "requested_profile": requested_profile,
+        "selected_profile": selected_profile,
+        "used_model": model_used,
+        "fallback_used": bool(provider_metadata.get("fallback_used", False)),
+    }
+    if provider_metadata.get("fallback_used"):
+        metadata["fallback_from"] = provider_metadata.get("fallback_from")
+        metadata["fallback_reason"] = provider_metadata.get("fallback_reason")
+        metadata["fallback_chain"] = provider_metadata.get("fallback_chain", [])
+    return metadata
 
 
 def _raise_http(exc: FrameworkError) -> None:
@@ -1382,6 +1427,8 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     )
     decision = await request.app.state.intent_router.classify(payload.task, history[-6:], profile=payload.model_profile)
     model_profile, routing_metadata = _resolve_model_profile(request, payload.model_profile, payload.task, intent=decision.intent, task_kind=decision.task_kind)
+    requested_profile = (payload.model_profile or "auto").strip().lower()
+    auto_model_requested = requested_profile == "auto"
     # Controls are handled before any context build or model call. This keeps
     # "stop", "status" and similar steering messages cheap and deterministic.
     if decision.control == "cancel":
@@ -1475,61 +1522,55 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         _raise_http(exc)
         raise AssertionError("unreachable")
     ask_bundle = None
+    ask_bundle_holder: dict[str, object] = {}
     if payload.mode == "ask":
         try:
             ask_tools = request.app.state.agent_service.loop._select_tools(payload.task, False)
             ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history, ask_tools)
+            ask_bundle_holder["bundle"] = ask_bundle
         except RequiredContextTooLarge as exc:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail={"code": exc.code, "message": str(exc)},
             ) from exc
-    bundle_summary = {
-        "schema_version": ask_bundle.schema_version,
-        "mode": ask_bundle.mode,
-        "workspace_id": ask_bundle.workspace_id,
-        "conversation_id": ask_bundle.conversation_id,
-        "sources": [item.source for item in ask_bundle.included_items],
-        "included_items": len(ask_bundle.included_items),
-        "total_items": len(ask_bundle.items),
-        "estimated_input_tokens": ask_bundle.token_budget.estimated_input_tokens,
-        "allocated_input_tokens": ask_bundle.token_budget.allocated_input_tokens,
-        "hard_input_limit": ask_bundle.token_budget.hard_input_limit,
-        "items": [
-            {
-                "item_id": item.item_id,
-                "source": item.source,
-                "path": item.path,
-                "included": item.included,
-                "truncated": item.truncated,
-                "token_estimate": item.token_estimate,
-            }
-            for item in ask_bundle.items
-        ],
-        "excluded_items": [
-            {"source": item.source, "reason": item.exclusion_reason}
-            for item in ask_bundle.items if not item.included
-        ],
-    } if ask_bundle is not None else {}
+    bundle_summary = _ask_bundle_summary(ask_bundle) if ask_bundle is not None else {}
+
+    initial_bundle_message_count = len(ask_bundle.render_messages(SYSTEM_PROMPT)) if ask_bundle is not None else 0
+
+    def rebuild_ask_bundle(profile: str | ModelProfile, current_messages: list[dict[str, object]]) -> list[dict[str, object]]:
+        rebuilt = _ask_context_bundle(request, payload, profile, context, history, ask_tools)
+        ask_bundle_holder["bundle"] = rebuilt
+        rebuilt_messages = rebuilt.render_messages(SYSTEM_PROMPT)
+        return [*rebuilt_messages, *current_messages[initial_bundle_message_count:]]
+
+    context_bundle_factory = rebuild_ask_bundle if ask_bundle is not None else None
     if decision.intent == "question" and payload.workspace_id:
         if ask_bundle is None:
             raise HTTPException(status_code=500, detail={"code": "ask_context_bundle_missing", "message": "Ask context bundle was not built."})
-        readonly = await request.app.state.agent_service.loop.run(
-            task_id=payload.task_id,
-            session_id=payload.conversation_id or payload.task_id,
-            workspace_id=payload.workspace_id,
-            task=payload.task,
-            context="",
-            initial_messages=ask_bundle.render_messages(SYSTEM_PROMPT),
-            initial_messages_complete=True,
-            progress=["Understanding request", "Reading relevant files"],
-            is_cancelled=lambda: False,
-            allow_edits=False,
-            profile=model_profile,
-            allow_fallback=model_profile == "auto",
-            context_bundle_owned=True,
-        )
+        try:
+            readonly = await request.app.state.agent_service.loop.run(
+                task_id=payload.task_id,
+                session_id=payload.conversation_id or payload.task_id,
+                workspace_id=payload.workspace_id,
+                task=payload.task,
+                context="",
+                initial_messages=ask_bundle.render_messages(SYSTEM_PROMPT),
+                initial_messages_complete=True,
+                progress=["Understanding request", "Reading relevant files"],
+                is_cancelled=lambda: False,
+                allow_edits=False,
+                profile=model_profile,
+                allow_fallback=auto_model_requested,
+                context_bundle_owned=True,
+                context_bundle_factory=context_bundle_factory,
+            )
+        except RequiredContextTooLarge as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={"code": exc.code, "message": str(exc)},
+            ) from exc
         memory_metadata = await _memory_metadata(request, payload.workspace_id, payload, readonly.summary, context)
+        active_bundle = ask_bundle_holder.get("bundle") or ask_bundle
         return ChatResult(
             task_id=payload.task_id,
             mode=payload.mode,
@@ -1539,7 +1580,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
-            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": bundle_summary, **memory_metadata},
+            metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, readonly.model_used, readonly.provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle), **memory_metadata},
         )
     agent = request.app.state.development_agent
     bundle_messages = ask_bundle.render_messages(SYSTEM_PROMPT) if ask_bundle is not None else None
@@ -1555,6 +1596,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
                     "context": context,
                     "prior_messages": history,
                 }),
+                **({"allow_model_fallback": auto_model_requested, "context_bundle_factory": context_bundle_factory} if bundle_messages is not None else {}),
             },
             context={"application": "Mantis"},
             priority="normal",
@@ -1565,6 +1607,8 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         raise HTTPException(status_code=503, detail=result.model_dump())
     data = result.result
     memory_metadata = await _memory_metadata(request, payload.workspace_id, payload, data["answer"], context)
+    provider_metadata = data.get("provider_metadata", {})
+    active_bundle = ask_bundle_holder.get("bundle") or ask_bundle
     return ChatResult(
         task_id=payload.task_id,
         mode=payload.mode,
@@ -1574,7 +1618,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],
-            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": bundle_summary, **memory_metadata},
+            metadata={"intent": decision.intent, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, result.model_used or _configured_model_id(request), provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle) if active_bundle is not None else bundle_summary, **memory_metadata},
     )
 
 

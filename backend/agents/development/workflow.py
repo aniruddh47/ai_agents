@@ -21,16 +21,15 @@ def build_development_graph(gateway: Any, model_profile: str = MODEL_PROFILE) ->
         response = await gateway.complete(
             state["messages"],
             profile=model_profile,
-            # The API resolves Auto to a concrete provider profile. Keep that
-            # policy strict so a Groq general request cannot silently become a
-            # Claude request, and coding stays on the selected Claude tier.
-            allow_fallback=model_profile == "auto",
+            allow_fallback=bool(state.get("allow_model_fallback", False)),
+            context_bundle_factory=state.get("context_bundle_factory"),
             limits={"context_bundle_owned": bool(state.get("context_bundle_owned"))},
         )
         return {
             "answer": response.content,
             "model_used": response.model_used,
             "provider": str(response.provider_metadata.get("provider") or getattr(gateway, "provider_name", "agent")),
+            "provider_metadata": response.provider_metadata,
             "usage": response.usage.model_dump(),
             "latency_ms": response.latency_ms,
         }

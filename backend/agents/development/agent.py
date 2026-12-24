@@ -25,6 +25,7 @@ class DevelopmentAgent(BaseAgent):
         task = redact_secrets(request.task)
         context_files = list(input_data.get("context_files", []))
         bundle_messages = input_data.get("context_bundle_messages")
+        context_bundle_factory = input_data.get("context_bundle_factory")
         history: list[dict[str, str]] = []
         raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
         if len(raw_history) > 20:
@@ -77,6 +78,8 @@ class DevelopmentAgent(BaseAgent):
                 "context_files": context_files,
                 "messages": rendered_messages,
                 "context_bundle_owned": mode == "ask" and bool(bundle_messages),
+                "allow_model_fallback": mode == "ask" and bool(input_data.get("allow_model_fallback", False)),
+                "context_bundle_factory": context_bundle_factory,
             }
         )
         if state.get("errors"):
@@ -96,6 +99,7 @@ class DevelopmentAgent(BaseAgent):
                 "answer": state["answer"],
                 "mode": mode,
                 "provider": state.get("provider", "agent"),
+                "provider_metadata": state.get("provider_metadata", {}),
                 "context_files": context_files,
                 "usage": state["usage"],
                 "latency_ms": state["latency_ms"],

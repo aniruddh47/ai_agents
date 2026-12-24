@@ -98,6 +98,38 @@ async def test_gateway_falls_back_to_second_approved_model(settings, catalog):
     response = await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")
     assert response.model_used == "openai/gpt-oss-20b"
     assert [call.model_id for call in provider.calls] == ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    assert response.provider_metadata["fallback_used"] is True
+    assert response.provider_metadata["fallback_reason"] == "rate_limited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (ProviderError("network unavailable", code="network", category="network"), "network"),
+        (ProviderError("usage quota exhausted", code="usage_limit", category="usage_limit"), "usage_limit"),
+    ],
+)
+async def test_gateway_falls_back_only_for_transient_or_usage_limit_errors(settings, catalog, failure, reason):
+    provider = FailingThenMockProvider(1, failure)
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+
+    response = await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")
+
+    assert len(provider.calls) == 2
+    assert response.provider_metadata["fallback_reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_gateway_does_not_fallback_for_bad_request(settings, catalog):
+    provider = FailingThenMockProvider(1, ProviderError("invalid request", code="bad_request", category="bad_request"))
+    gateway = ModelGateway(provider, settings=settings, catalog=catalog)
+
+    with pytest.raises(ProviderError) as error:
+        await gateway.complete([{"role": "user", "content": "no fallback"}], profile="coding")
+
+    assert error.value.code == "all_approved_models_unavailable"
+    assert len(provider.calls) == 1
 
 
 @pytest.mark.asyncio

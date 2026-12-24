@@ -219,7 +219,7 @@ def test_ask_fails_clearly_when_request_and_selection_exceed_hard_limit(tmp_path
     assert "shorten the request or selection" in response.json()["detail"]["message"]
 
 
-def test_ask_fallback_to_smaller_limit_model_current_behavior(tmp_path):
+def test_ask_auto_fallback_rebuilds_bundle_for_smaller_model_and_reports_reason(tmp_path):
     primary = ModelProfile(
         name="sonnet", alias="sonnet", model_id="claude-sonnet-5-5", provider="anthropic",
         purpose="primary", context_capacity=5_000, max_output_tokens=200,
@@ -236,19 +236,77 @@ def test_ask_fallback_to_smaller_limit_model_current_behavior(tmp_path):
     gateway = ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=catalog)
     client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
     response = client.post("/api/v1/development/chat", json={
-        "task_id": "ask-fallback-limit-current",
-        "task": "Explain the selected text",
+        "task_id": "ask-fallback-limit-auto",
+        "task": "Explain the architecture failure in the selected text",
         "mode": "ask",
-        "selection": "selected evidence " * 350,
+        "selection": "selected evidence " * 120,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["model_used"] == fallback.model_id
+    assert [call.model_id for call in provider.calls] == [primary.model_id, fallback.model_id]
+    from backend.services.conversation_context import estimate_tokens
+
+    assert estimate_tokens(provider.calls[1].messages, provider.calls[1].tools) <= provider.fallback_limit
+    selection = response.json()["metadata"]["model_selection"]
+    assert selection["fallback_used"] is True
+    assert selection["fallback_from"] == primary.model_id
+    assert selection["fallback_reason"] == "network"
+    assert response.json()["metadata"]["context_bundle"]["hard_input_limit"] == 2_088
+
+
+def test_ask_explicit_model_does_not_fallback(tmp_path):
+    primary = ModelProfile(
+        name="sonnet", alias="sonnet", model_id="claude-sonnet-5-5", provider="anthropic",
+        purpose="primary", context_capacity=5_000, max_output_tokens=200,
+    )
+    fallback = ModelProfile(
+        name="general", alias="general", model_id="claude-haiku-5-5", provider="anthropic",
+        purpose="smaller fallback", context_capacity=2_800, max_output_tokens=200,
+    )
+    catalog = ModelCatalog(
+        approved_models=[primary.model_id, fallback.model_id],
+        profiles={"sonnet": primary, "general": fallback},
+    )
+    provider = PrimaryThenSmallLimitProvider(fallback_limit=2_088)
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=catalog)
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-fallback-limit-explicit",
+        "task": "Explain the architecture failure in the selected text",
+        "mode": "ask",
+        "selection": "selected evidence " * 120,
         "model_profile": "sonnet",
     })
     assert response.status_code == 503
     assert "all_approved_models_unavailable" in response.text
-    # Current Ask behavior resolves Auto/profile before the gateway call and
-    # passes allow_fallback=False for the resolved profile, so no smaller
-    # fallback request is attempted.
-    assert len(provider.calls) == 1
-    assert provider.calls[0].model_id == primary.model_id
+    assert [call.model_id for call in provider.calls] == [primary.model_id]
+
+
+def test_ask_auto_fallback_fails_clearly_when_required_context_does_not_fit(tmp_path):
+    primary = ModelProfile(
+        name="sonnet", alias="sonnet", model_id="claude-sonnet-5-5", provider="anthropic",
+        purpose="primary", context_capacity=5_000, max_output_tokens=200,
+    )
+    fallback = ModelProfile(
+        name="general", alias="general", model_id="claude-haiku-5-5", provider="anthropic",
+        purpose="smaller fallback", context_capacity=2_800, max_output_tokens=200,
+    )
+    catalog = ModelCatalog(
+        approved_models=[primary.model_id, fallback.model_id],
+        profiles={"sonnet": primary, "general": fallback},
+    )
+    provider = PrimaryThenSmallLimitProvider(fallback_limit=2_088)
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=catalog)
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-fallback-limit-too-large",
+        "task": "Explain the architecture failure in the selected text",
+        "mode": "ask",
+        "selection": "selected evidence " * 140,
+    })
+    assert response.status_code == 503
+    assert "Required context exceeds the hard input limit" in response.text
+    assert [call.model_id for call in provider.calls] == [primary.model_id]
 
 
 def test_mantis_blocks_unavailable_modes(mock_gateway):

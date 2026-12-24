@@ -18,6 +18,7 @@ from backend.core.security import redact_secrets
 from backend.services.model_router import TaskComplexityRouter
 from backend.services.spending_manager import SpendingManager
 from backend.services.conversation_context import compact_conversation, compact_conversation_with_tokens, estimate_tokens, preferred_input_budget
+from backend.services.context_bundle import RequiredContextTooLarge
 
 from .adapters import LLMAdapter, NormalizedResponse
 from .anthropic_provider import AnthropicProvider
@@ -27,6 +28,9 @@ from .groq_provider import GroqProvider
 from .mock_provider import MockProvider
 
 logger = logging.getLogger(__name__)
+
+
+FALLBACK_ERROR_CATEGORIES = frozenset({"network", "rate_limited", "budget", "usage_limit"})
 
 
 def _safe_reason(error: BaseException) -> str:
@@ -247,6 +251,7 @@ class ModelGateway:
         allow_fallback: bool = True,
         limits: dict[str, Any] | None = None,
         checkpoint_callback: Callable[[str, str], None] | None = None,
+        context_bundle_factory: Callable[[Any, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> ModelResponse:
         request_limits = dict(limits or {})
         selected_profile = self.resolve_profile(profile, request_limits)
@@ -256,10 +261,13 @@ class ModelGateway:
             raise ConfigurationError(f"Provider is not approved for repository code: {primary_config.name}")
         if self.is_live_provider and primary_config is not None and tools and not primary_config.supports_tools:
             raise ConfigurationError(f"Provider does not support tool calls: {primary_config.name}")
-        if profile_metadata.provider.lower() == "anthropic" and not self.settings.anthropic_cross_provider_fallback:
-            allow_fallback = False
+        # ``allow_fallback`` is the caller's Auto-vs-explicit policy. The
+        # cross-provider setting only controls adding a different provider in
+        # ``_candidates``; it must not disable approved same-provider tiers.
         candidates = self._candidates(selected_profile, allow_fallback, require_tools=bool(tools))
         errors: list[ProviderError] = []
+        bundle_errors: list[RequiredContextTooLarge] = []
+        fallback_history: list[dict[str, str]] = []
         request_messages = list(messages)
         uncompacted_request_messages = request_messages
         context_bundle_owned = bool(request_limits.get("context_bundle_owned"))
@@ -314,6 +322,18 @@ class ModelGateway:
                 context_budget_category=budget_category,
             )
         for candidate_index, candidate in enumerate(candidates):
+            candidate_messages = request_messages
+            if candidate_index > 0 and context_bundle_factory is not None and context_bundle_owned:
+                try:
+                    candidate_messages = context_bundle_factory(candidate, request_messages)
+                except RequiredContextTooLarge as exc:
+                    bundle_errors.append(exc)
+                    logger.warning(
+                        "Ask context bundle does not fit fallback model_id=%s: %s",
+                        candidate.model_id,
+                        _safe_reason(exc),
+                    )
+                    continue
             candidate_format = response_format
             candidate_tools = tools
             bad_request_fix_used = False
@@ -337,7 +357,7 @@ class ModelGateway:
                             attempt=attempt + 1,
                         )
                     response = await self._invoke(
-                        request_messages,
+                        candidate_messages,
                         model_id=candidate.model_id,
                         response_format=candidate_format,
                         tools=candidate_tools,
@@ -347,6 +367,17 @@ class ModelGateway:
                         provider=candidate_provider,
                     )
                     response_metadata = {**response.provider_metadata, "provider": candidate_provider_name}
+                    if fallback_history:
+                        response_metadata.update(
+                            {
+                                "fallback_used": True,
+                                "fallback_from": fallback_history[0]["from"],
+                                "fallback_reason": fallback_history[0]["reason"],
+                                "fallback_chain": fallback_history,
+                            }
+                        )
+                    else:
+                        response_metadata["fallback_used"] = False
                     if response_metadata:
                         self.spending_manager.record_provider_metadata(
                             candidate_provider_name,
@@ -402,7 +433,7 @@ class ModelGateway:
                         _safe_reason(normalized),
                     )
                     if normalized.category == "context_too_long" and not compacted and not context_bundle_owned:
-                        request_messages = _compact_messages(request_messages)
+                        candidate_messages = _compact_messages(candidate_messages)
                         compacted = True
                         if metrics is not None:
                             metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
@@ -429,13 +460,15 @@ class ModelGateway:
                             if metrics is not None:
                                 metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
-                    if normalized.category in {"budget", "auth", "configuration_error"}:
-                        # These errors are not retryable on the same provider,
-                        # but an approved alternate provider may still recover.
+                    if normalized.category in {"budget", "usage_limit", "auth", "configuration_error"}:
+                        # Usage-limit failures may recover on an approved model;
+                        # auth/configuration failures must not silently switch.
                         if getattr(normalized, "code", "") == "live_calls_disabled":
                             raise normalized
                         break
                     if normalized.category == "rate_limited" and (normalized.retry_after_seconds or 0) > 60:
+                        if candidate_index + 1 < len(candidates):
+                            break
                         next_retry_at = time.time() + float(normalized.retry_after_seconds or 0)
                         raise ProviderError(
                             f"waiting_for_provider (retry in {normalized.retry_after_seconds:g}s)",
@@ -454,12 +487,25 @@ class ModelGateway:
                                 metrics.record_retry(workspace_id=workspace_id, session_id=session_id)
                             continue
                     break
-            if candidate_index + 1 < len(candidates):
+            candidate_error = errors[-1] if errors else None
+            if candidate_index + 1 < len(candidates) and candidate_error is not None and candidate_error.category in FALLBACK_ERROR_CATEGORIES:
                 next_candidate = candidates[candidate_index + 1]
+                fallback_history.append(
+                    {
+                        "from": candidate.model_id,
+                        "to": next_candidate.model_id,
+                        "reason": candidate_error.category,
+                    }
+                )
                 callback = checkpoint_callback or self.checkpoint_callback
                 if callback:
-                    callback(next_candidate.model_id, "provider fallback")
+                    callback(next_candidate.model_id, f"provider fallback: {candidate_error.category}")
                 logger.warning("Switching approved model from %s to %s", candidate.model_id, next_candidate.model_id)
+            elif candidate_index + 1 < len(candidates):
+                break
+
+        if bundle_errors:
+            raise bundle_errors[-1]
 
         if self._allow_mock_fallback and self.provider_name != "mock":
             logger.warning("All live model candidates failed; using MockProvider safety fallback")

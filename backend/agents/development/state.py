@@ -14,9 +14,12 @@ class DevelopmentState(TypedDict, total=False):
     errors: list[str]
     messages: list[dict[str, str]]
     context_bundle_owned: bool
+    allow_model_fallback: bool
+    context_bundle_factory: object
     answer: str
     model_used: str
     provider: str
+    provider_metadata: dict[str, object]
     usage: dict[str, int]
     latency_ms: float
 

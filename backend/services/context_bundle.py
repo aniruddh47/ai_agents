@@ -1,8 +1,8 @@
 """Mode-neutral context contract for the planned context migration.
 
-Phase 0 deliberately keeps this builder disconnected from Ask, Plan, Edit and
-Agent. It provides a validated, redacted, token-budgeted shape that later mode
-adapters can consume without changing their current behavior yet.
+Ask consumes this builder as its single rendered-context source. Plan, Edit and
+Agent remain on their existing context paths until their own migrations are
+approved.
 """
 
 from __future__ import annotations

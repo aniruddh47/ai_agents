@@ -246,6 +246,7 @@ class LoopResult:
     provider_error: str | None = None
     next_retry_at: float | None = None
     read_hashes: dict[str, str] | None = None
+    provider_metadata: dict[str, Any] | None = None
 
 
 class AgentLoop:
@@ -288,6 +289,7 @@ class AgentLoop:
         allow_fallback: bool = True,
         session_id: str | None = None,
         context_bundle_owned: bool = False,
+        context_bundle_factory: Callable[[Any, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> LoopResult:
         started = perf_counter()
         metrics_session_id = session_id or task_id
@@ -317,6 +319,7 @@ class AgentLoop:
                 self.run_store.record_message(task_id, "user", continuation_message)
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         model_used = ""
+        provider_metadata: dict[str, Any] = {}
         calls = 0
         tool_call_count = 0
         summary = ""
@@ -354,6 +357,7 @@ class AgentLoop:
                     tools=tools,
                     tool_choice="auto",
                     allow_fallback=allow_fallback,
+                    context_bundle_factory=context_bundle_factory,
                     limits={
                         "workspace_id": workspace_id, "session_id": metrics_session_id, "task": task,
                         "context_budgets": limits.get("context_budgets"),
@@ -389,10 +393,12 @@ class AgentLoop:
                         tool_calls=tool_call_count,
                         checklist=checklist,
                         read_hashes=read_hashes,
+                        provider_metadata=provider_metadata,
                     )
                 raise
             calls += 1
             model_used = response.model_used
+            provider_metadata = dict(response.provider_metadata)
             for key, value in response.usage.model_dump().items():
                 usage[key] = usage.get(key, 0) + int(value or 0)
             if max_tokens and usage["total_tokens"] > max_tokens:
@@ -453,6 +459,7 @@ class AgentLoop:
                                 pending_question=question,
                                 pending_options=options,
                                 checklist=checklist,
+                                provider_metadata=provider_metadata,
                             )
                     elif name == "update_plan":
                         result = self._update_plan(args, checklist)
@@ -477,6 +484,7 @@ class AgentLoop:
                                 model_used,
                                 pending_command=command,
                                 checklist=checklist,
+                                provider_metadata=provider_metadata,
                             )
                     else:
                         result = self._dispatch(workspace_id, staged, name, args, progress, checklist, task_id=task_id, action_id=f"{task_id}:{call_id}", allowed_scope=allowed_scope, read_hashes=read_hashes, read_cache=read_cache)
@@ -536,6 +544,7 @@ class AgentLoop:
             model_calls=calls, tool_calls=tool_call_count, checklist=checklist,
             budget_reason=budget_reason,
             read_hashes=read_hashes,
+            provider_metadata=provider_metadata,
         )
 
     # ------------------------------------------------------------------ tools

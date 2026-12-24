@@ -23,6 +23,7 @@ ERROR_CATEGORIES = {
     "empty_response",
     "stream_interrupted",
     "budget",
+    "usage_limit",
     "configuration_error",
     "unknown",
 }
@@ -80,6 +81,8 @@ def classify_provider_error(error: BaseException) -> ProviderError:
 
     if explicit in {"rate_limit", "rate_limited", "429"} or status == 429 or "rate limit" in lowered or "too many requests" in lowered:
         category = "rate_limited"
+    elif explicit in {"usage_limit", "usage_limited", "quota_exceeded", "budget_exhausted"} or any(marker in lowered for marker in ("usage limit", "quota exceeded", "quota limit", "usage exhausted")):
+        category = "usage_limit"
     elif explicit in {"capacity", "overloaded"} or status == 498 or status is not None and 500 <= status <= 599 or "capacity" in lowered or "overloaded" in lowered:
         category = "capacity"
     elif explicit in {"model_timeout", "timeout"} or isinstance(error, TimeoutError) or "timed out" in lowered or "timeout" in lowered:
