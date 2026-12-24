@@ -127,7 +127,7 @@ test("production BackendManager starts, authenticates, registers, retries and cl
     assert.equal(status.owned, true);
     assert.ok(elapsed < 60_000, `startup exceeded global deadline: ${elapsed}ms`);
     assert.match(output.lines.join("\n"), /Begin readiness polling/);
-    assert.match(output.lines.join("\n"), /Health response received: HTTP 200/);
+    assert.match(output.lines.join("\n"), /Health check \/health response received: HTTP 200/);
 
     const connection = await client.connect();
     assert.equal(connection.health.provider, "mock");

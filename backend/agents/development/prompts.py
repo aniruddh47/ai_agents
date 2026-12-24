@@ -35,3 +35,17 @@ assumptions and blockers."""
 # Backwards-compatible import used by the read-only LangGraph workflow.
 SYSTEM_PROMPT = SHARED_SYSTEM_PROMPT
 
+
+def system_prompt_for_language(language: str) -> str:
+    """Add an explicit output-script constraint without changing code identifiers."""
+    normalized = str(language or "english").strip().lower()
+    if normalized == "hinglish":
+        instruction = "Reply in Hinglish using Latin/Roman script, matching the user's Hindi-English mix. Do not switch to Devanagari unless the user writes in Devanagari."
+    elif normalized == "hindi":
+        instruction = "Reply in Hindi using Devanagari script, matching the user's script. Keep code identifiers and filenames unchanged."
+    elif normalized == "english":
+        instruction = "Reply in English using Latin script, matching the user's language and script unless the user explicitly asks for another language."
+    else:
+        instruction = "Match the user's language and writing script; do not change scripts without the user's request."
+    return f"{SYSTEM_PROMPT}\n\nOUTPUT LANGUAGE AND SCRIPT:\n{instruction}"
+

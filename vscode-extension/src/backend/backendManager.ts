@@ -346,7 +346,7 @@ export class BackendManager implements vscode.Disposable {
     }
     this.consecutiveHealthFailures += 1;
     if (this.consecutiveHealthFailures < 3) {
-      this.setStatus({ ...this.status, state: "degraded", lastHealthyAt: this.lastHealthyAt, message: `Backend health degraded (${this.consecutiveHealthFailures}/3 failed checks).` });
+      this.setStatus({ ...this.status, state: "degraded", lastHealthyAt: this.lastHealthyAt, message: `Backend /health check failed (${this.consecutiveHealthFailures}/3). Reason: ${this.lastHealthFailure ?? "unknown health-check failure"}` });
       return;
     }
     if (this.restartCount >= this.maxRestartAttempts()) {
@@ -416,13 +416,13 @@ export class BackendManager implements vscode.Disposable {
     try {
       const response = await fetchWithTimeout(`${url}/health`, { signal: controller.signal }, timeoutMs);
       await response.arrayBuffer().catch(() => undefined);
-      this.log(`Health response received: HTTP ${response.status}.`);
-      this.lastHealthFailure = response.ok ? undefined : `HTTP ${response.status}`;
+      this.log(`Health check /health response received: HTTP ${response.status}.`);
+      this.lastHealthFailure = response.ok ? undefined : `HTTP ${response.status} from /health`;
       return response.ok;
     } catch (error: unknown) {
       const message = safeLog(error instanceof Error ? error.message : String(error));
-      this.lastHealthFailure = message;
-      this.log(`Health request failed: ${message}`);
+      this.lastHealthFailure = `${message} from /health`;
+      this.log(`Health check /health failed: ${message}`);
       return false;
     } finally { controller.abort(); }
   }

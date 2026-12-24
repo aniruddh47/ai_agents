@@ -110,3 +110,17 @@ test("live responses cannot be shown as a real provider when their model is mock
   assert.match(viewSource, /Live provider returned a mock response; request was rejected/);
   assert.match(viewSource, /provider: isMockResult \? "mock"/);
 });
+
+test("degraded health exposes the failing endpoint and reason in the UI", () => {
+  assert.match(managerSource, /Backend \/health check failed/);
+  assert.match(managerSource, /Reason: \$\{this\.lastHealthFailure/);
+  assert.match(managerSource, /Health check \/health failed/);
+  assert.match(appSource, /className="backend-notice" role="status"/);
+  assert.match(appSource, /backend\.message \?\? "Waiting for the backend/);
+});
+
+test("provider and response language contracts are wired through Ask", () => {
+  assert.match(viewSource, /result\.provider/);
+  assert.match(viewSource, /model_used/);
+  assert.match(appSource, /Live provider:/);
+});

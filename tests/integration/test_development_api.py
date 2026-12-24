@@ -114,6 +114,45 @@ def test_ask_model_prompt_is_rendered_once_from_context_bundle(tmp_path):
     assert {item["source"] for item in bundle_items if item["included"]} >= {"user_request", "conversation", "assembled_context"}
 
 
+def test_ask_prompt_preserves_latin_script_for_hinglish_request(tmp_path):
+    provider = MockProvider(response_text="Roman script answer")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-hinglish-script",
+        "task": "Is file ka kaam kya hai?",
+        "mode": "ask",
+    })
+    assert response.status_code == 200, response.text
+    system = "\n".join(str(message.get("content", "")) for message in provider.calls[-1].messages if message.get("role") == "system")
+    assert "Hinglish" in system
+    assert "Latin/Roman script" in system
+    assert "Do not switch to Devanagari" in system
+
+
+def test_chat_provider_label_is_canonicalized_from_groq_model(catalog, settings, tmp_path):
+    class MislabelledProvider(MockProvider):
+        name = "anthropic"
+        is_live = False
+
+        async def complete(self, request):
+            response = await super().complete(request)
+            response.provider_metadata = {"provider": "anthropic"}
+            return response
+
+    gateway = ModelGateway(MislabelledProvider(response_text="Groq-backed answer"), settings=settings, catalog=catalog)
+    client = TestClient(create_app(settings=settings, gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "provider-label-groq",
+        "task": "What is this?",
+        "mode": "ask",
+        "model_profile": "general",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["model_used"] == "qwen/qwen3.8-27b"
+    assert response.json()["provider"] == "groq"
+
+
 def test_ask_context_bundle_scopes_memory_to_the_active_workspace(tmp_path):
     provider = MockProvider(response_text="scoped answer")
     gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))

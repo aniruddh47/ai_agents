@@ -7,7 +7,7 @@ from backend.core.schemas import AgentResponse, TaskRequest
 from backend.core.security import redact_secrets
 
 from .config import AGENT_ID, MODEL_PROFILE, SUPPORTED_MODES
-from .prompts import SYSTEM_PROMPT
+from .prompts import system_prompt_for_language
 from .workflow import build_development_graph
 
 
@@ -26,6 +26,7 @@ class DevelopmentAgent(BaseAgent):
         context_files = list(input_data.get("context_files", []))
         bundle_messages = input_data.get("context_bundle_messages")
         context_bundle_factory = input_data.get("context_bundle_factory")
+        response_language = str(input_data.get("response_language", "english"))
         history: list[dict[str, str]] = []
         raw_history = [message for message in input_data.get("prior_messages", []) if message.get("role") in {"user", "assistant"} and message.get("content")]
         if len(raw_history) > 20:
@@ -64,7 +65,7 @@ class DevelopmentAgent(BaseAgent):
             [dict(message) for message in bundle_messages]
             if mode == "ask" and isinstance(bundle_messages, list) and bundle_messages
             else [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt_for_language(response_language)},
                 *prior_messages,
                 {"role": "user", "content": user_content},
             ]

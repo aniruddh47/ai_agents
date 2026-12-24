@@ -77,7 +77,7 @@ from backend.core.exceptions import FrameworkError
 from backend.core.config import ModelProfile, get_model_catalog
 from backend.core.schemas import TaskRequest
 from backend.core.security import redact_secrets
-from backend.agents.development.prompts import SYSTEM_PROMPT
+from backend.agents.development.prompts import system_prompt_for_language
 from backend.services.code_runner import CodeRunnerError
 from backend.services.execution_service import ExecutionError
 from backend.services.task_service import TaskService
@@ -125,6 +125,7 @@ def _ask_context_bundle(
     context: str,
     history: list[dict[str, str]],
     tools: list[dict[str, object]],
+    response_language: str = "english",
 ):
     """Build the complete initial Ask prompt from one scoped bundle."""
     profile = model_profile if isinstance(model_profile, ModelProfile) else request.app.state.gateway.catalog.profile(model_profile)
@@ -147,7 +148,7 @@ def _ask_context_bundle(
         output_reserve=output_reserve,
         hard_input_limit=hard_limit,
         preferred_input_limit=hard_limit,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt_for_language(response_language),
         tools=tools,
     )
     for index, message in enumerate(history):
@@ -178,6 +179,24 @@ def _ask_context_bundle(
             authorized=bool(payload.workspace_id),
         ))
     return builder.build(payload.task, selection=payload.selection)
+
+
+def _canonical_provider(request: Request, model_id: str, reported_provider: object | None = None) -> str:
+    """Resolve the displayed provider from the model that actually answered."""
+    gateway = request.app.state.gateway
+    reported = str(reported_provider or "").strip().lower()
+    if reported in {"mock", "mockprovider"}:
+        return "mock"
+    provider_catalog = getattr(gateway, "provider_catalog", None)
+    if provider_catalog is not None:
+        config = provider_catalog.config_for(model_id)
+        if config is not None:
+            return str(config.name).lower()
+    catalog = getattr(gateway, "catalog", None)
+    for profile in getattr(catalog, "profiles", {}).values():
+        if getattr(profile, "model_id", None) == model_id:
+            return str(getattr(profile, "provider", reported_provider or "agent")).lower()
+    return reported or str(getattr(gateway, "provider_name", "agent")).lower()
 
 
 def _ask_bundle_summary(bundle) -> dict[str, object]:
@@ -244,6 +263,10 @@ def _resolve_model_profile(request: Request, requested: str | None, task: str, *
     if router is not None:
         decision = router.route(requested or "auto", task, intent=intent, context_metadata=context_metadata)
         requested_value = (requested or "auto").strip().lower()
+        if requested_value != "auto":
+            resolver = getattr(gateway, "resolve_profile", None)
+            selected = resolver(requested_value, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else requested_value
+            return selected, {**decision.metadata(), "selected_model": selected, "routing_reason": f"Explicit model selection: {selected}."}
         if requested_value == "auto" and intent == "question" and task_kind in {None, "question"} and "groq" in getattr(getattr(gateway, "catalog", None), "profiles", {}):
             # General questions are cheap Groq work. Project/code questions
             # have a more specific task kind and remain on Claude.
@@ -1526,7 +1549,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     if payload.mode == "ask":
         try:
             ask_tools = request.app.state.agent_service.loop._select_tools(payload.task, False)
-            ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history, ask_tools)
+            ask_bundle = _ask_context_bundle(request, payload, model_profile, context, history, ask_tools, decision.language)
             ask_bundle_holder["bundle"] = ask_bundle
         except RequiredContextTooLarge as exc:
             raise HTTPException(
@@ -1535,12 +1558,13 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             ) from exc
     bundle_summary = _ask_bundle_summary(ask_bundle) if ask_bundle is not None else {}
 
-    initial_bundle_message_count = len(ask_bundle.render_messages(SYSTEM_PROMPT)) if ask_bundle is not None else 0
+    language_prompt = system_prompt_for_language(decision.language)
+    initial_bundle_message_count = len(ask_bundle.render_messages(language_prompt)) if ask_bundle is not None else 0
 
     def rebuild_ask_bundle(profile: str | ModelProfile, current_messages: list[dict[str, object]]) -> list[dict[str, object]]:
-        rebuilt = _ask_context_bundle(request, payload, profile, context, history, ask_tools)
+        rebuilt = _ask_context_bundle(request, payload, profile, context, history, ask_tools, decision.language)
         ask_bundle_holder["bundle"] = rebuilt
-        rebuilt_messages = rebuilt.render_messages(SYSTEM_PROMPT)
+        rebuilt_messages = rebuilt.render_messages(language_prompt)
         return [*rebuilt_messages, *current_messages[initial_bundle_message_count:]]
 
     context_bundle_factory = rebuild_ask_bundle if ask_bundle is not None else None
@@ -1554,7 +1578,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
                 workspace_id=payload.workspace_id,
                 task=payload.task,
                 context="",
-                initial_messages=ask_bundle.render_messages(SYSTEM_PROMPT),
+                initial_messages=ask_bundle.render_messages(language_prompt),
                 initial_messages_complete=True,
                 progress=["Understanding request", "Reading relevant files"],
                 is_cancelled=lambda: False,
@@ -1576,14 +1600,14 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             mode=payload.mode,
             answer=readonly.summary,
             model_used=readonly.model_used or _configured_model_id(request),
-            provider=getattr(readonly, "provider", None) or str(getattr(request.app.state.gateway, "provider_name", "agent")),
+            provider=_canonical_provider(request, readonly.model_used or _configured_model_id(request), getattr(readonly, "provider", None)),
             context_files=context_files,
             usage=readonly.usage or {},
             latency_ms=readonly.latency_ms,
             metadata={"intent": decision.intent, "tool_calls": readonly.tool_calls, "model_calls": readonly.model_calls, "model_profile": model_profile, "routing": routing_metadata, "model_selection": _model_selection_metadata(requested_profile, model_profile, readonly.model_used, readonly.provider_metadata), "context": request.app.state.context_service.diagnostics(payload.workspace_id), "context_bundle": _ask_bundle_summary(active_bundle), **memory_metadata},
         )
     agent = request.app.state.development_agent
-    bundle_messages = ask_bundle.render_messages(SYSTEM_PROMPT) if ask_bundle is not None else None
+    bundle_messages = ask_bundle.render_messages(language_prompt) if ask_bundle is not None else None
     result = await agent.execute(
         TaskRequest(
             task_id=payload.task_id,
@@ -1591,6 +1615,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             task=payload.task,
             input_data={
                 "mode": payload.mode,
+                "response_language": decision.language,
                 "context_files": context_files,
                 **({"context_bundle_messages": bundle_messages} if bundle_messages is not None else {
                     "context": context,
@@ -1614,7 +1639,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
         mode=payload.mode,
         answer=data["answer"],
         model_used=result.model_used or _configured_model_id(request),
-        provider=str(data.get("provider") or "agent"),
+        provider=_canonical_provider(request, result.model_used or _configured_model_id(request), data.get("provider")),
         context_files=context_files,
         usage=data["usage"],
         latency_ms=data["latency_ms"],

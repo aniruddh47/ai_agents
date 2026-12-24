@@ -39,6 +39,13 @@ async def test_router_identifies_question_and_edit_without_model_call():
 
 
 @pytest.mark.asyncio
+async def test_router_detects_hinglish_written_in_latin_script():
+    router = IntentRouter()
+    decision = await router.classify("Is file ka kaam kya hai?")
+    assert decision.language == "hinglish"
+
+
+@pytest.mark.asyncio
 async def test_router_uses_structured_model_for_unclassified_request():
     provider = MockProvider(scripted_responses=[{"content": '{"intent":"question","reason":"needs explanation"}'}])
     router = IntentRouter(ModelGateway(provider, settings=Settings(model_max_retries=0), catalog=get_model_catalog()))
