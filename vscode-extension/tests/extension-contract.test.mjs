@@ -135,6 +135,29 @@ test("provider and response language contracts are wired through Ask", () => {
   assert.match(appSource, /Live provider:/);
 });
 
+test("conversation history is listable, scoped, resumable, renameable and deletable", () => {
+  assert.match(clientSource, /listConversations/);
+  assert.match(clientSource, /getConversation\(conversationId: string, workspaceId\?/);
+  assert.match(clientSource, /appendConversationMessage/);
+  assert.match(clientSource, /renameConversation/);
+  assert.match(clientSource, /deleteConversation/);
+  assert.match(viewSource, /historyList/);
+  assert.match(viewSource, /openConversation/);
+  assert.match(viewSource, /Conversation belongs to a different workspace/);
+  assert.match(viewSource, /appendConversationMessage\(this\.conversationId/);
+  assert.match(appSource, /history-drawer/);
+  assert.match(appSource, /Search chats/);
+  assert.match(appSource, /Rename chat/);
+  assert.match(appSource, /Delete chat/);
+});
+
+test("malformed proposal payloads are normalized without crashing the webview", () => {
+  assert.match(appSource, /function normalizeProposal/);
+  assert.match(appSource, /if \(!proposal\) \{ setError\("Mantis received an invalid edit proposal/);
+  assert.match(appSource, /Array\.isArray\(proposal\.changes\)/);
+  assert.match(appSource, /Array\.isArray\(change\.depends_on\)/);
+});
+
 test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(extensionSource, /new TerminalCapture\(/);
   assert.match(extensionSource, /terminalCapture/);

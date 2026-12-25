@@ -1057,6 +1057,25 @@ def test_mantis_conversation_history_persists_and_redacts_keys(tmp_path):
     assert cleared.json()["messages"] == []
 
 
+def test_conversation_history_is_workspace_scoped_for_open_rename_and_delete(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    client = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway(), conversation_db_path=tmp_path / "conversations.sqlite3"))
+    first_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(first)}).json()["workspace_id"]
+    second_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(second)}).json()["workspace_id"]
+    conversation = client.post("/api/v1/development/conversations", json={"title": "Second workspace", "workspace_id": second_id}).json()
+    conversation_id = conversation["conversation_id"]
+
+    assert client.get(f"/api/v1/development/conversations/{conversation_id}?workspace_id={first_id}").status_code == 409
+    renamed = client.patch(f"/api/v1/development/conversations/{conversation_id}", json={"title": "Blocked", "workspace_id": first_id})
+    assert renamed.status_code == 409
+    deleted = client.delete(f"/api/v1/development/conversations/{conversation_id}?workspace_id={first_id}")
+    assert deleted.status_code == 409
+    assert client.get(f"/api/v1/development/conversations/{conversation_id}?workspace_id={second_id}").status_code == 200
+
+
 def test_mantis_chat_passes_bounded_prior_messages_to_model(tmp_path):
     gateway = HistoryGateway()
     client = TestClient(create_app(settings=Settings(), gateway=gateway))

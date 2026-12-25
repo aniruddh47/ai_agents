@@ -15,6 +15,9 @@ type HostMessage =
   | { type: "commandAction"; action: "approve" | "reject" | "cancel" | "retry"; commandId: string; payloadHash: string; confirmHighRisk?: boolean }
   | { type: "newChat" }
   | { type: "history" }
+  | { type: "openConversation"; conversationId: string }
+  | { type: "renameConversation"; conversationId: string; title: string }
+  | { type: "deleteConversation"; conversationId: string }
   | { type: "usage" }
   | { type: "usageClosed" }
   | { type: "openSettings" }
@@ -30,6 +33,8 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
   if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
+  if (message.type === "openConversation" || message.type === "deleteConversation") return typeof message.conversationId === "string";
+  if (message.type === "renameConversation") return typeof message.conversationId === "string" && typeof message.title === "string";
   if (message.type === "send") return typeof message.text === "string" && ["auto", "ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
   if (message.type === "editAction") return ["preview", "accept", "reject", "acceptAll", "rejectAll", "cancel", "undo"].includes(String(message.action)) && typeof message.taskId === "string" && typeof message.proposalId === "string";
   if (message.type === "planAction") return ["approve", "reject", "cancel", "modify"].includes(String(message.action)) && typeof message.planId === "string" && (message.instruction === undefined || typeof message.instruction === "string");
@@ -246,6 +251,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.usageRequested = false;
       } else if (message.type === "history") {
         await this.showHistory();
+      } else if (message.type === "openConversation") {
+        await this.openConversation(message.conversationId);
+      } else if (message.type === "renameConversation") {
+        await this.renameConversation(message.conversationId, message.title);
+      } else if (message.type === "deleteConversation") {
+        await this.deleteConversation(message.conversationId);
       } else if (message.type === "usage") {
         this.usageRequested = true;
         await this.showUsage();
@@ -337,6 +348,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     if (!this.conversationId) {
       const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId);
       this.conversationId = conversation.conversation_id;
+      this.post({ type: "activeConversation", conversationId: this.conversationId });
     }
     const editor = vscode.window.activeTextEditor;
     const captured = this.capturedEditContext;
@@ -372,6 +384,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       });
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });
+      if (this.conversationId) {
+        await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
+        await this.client.appendConversationMessage(this.conversationId, { role: "assistant", content: `Agent plan created: ${plan.objective}\n${plan.steps.map((step) => `${step.order}. ${step.title}`).join("\n")}` });
+      }
       this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
@@ -416,6 +432,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     });
     this.postResult(result);
     await this.showUsage();
+    if (this.conversationId) {
+      await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
+      await this.client.appendConversationMessage(this.conversationId, { role: "assistant", content: result.answer, model: result.model_used, usage: result.usage, latency_ms: result.latency_ms });
+    }
     this.clearComposerAttachment();
     this.post({ type: "busy", value: false });
   }
@@ -532,15 +552,32 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
 
   private async showHistory(): Promise<void> {
     const conversations = await this.client.listConversations(this.workspaceId);
-    if (!conversations.length) { vscode.window.showInformationMessage("No Mantis conversations found."); return; }
-    const picked = await vscode.window.showQuickPick(conversations.map((item) => ({ label: item.title, description: item.updated_at, item })));
-    if (!picked) return;
-    this.conversationId = picked.item.conversation_id;
-    const conversation = await this.client.getConversation(this.conversationId);
+    this.post({ type: "historyList", conversations });
+  }
+
+  private async openConversation(conversationId: string): Promise<void> {
+    const conversation = await this.client.getConversation(conversationId, this.workspaceId);
+    if (this.workspaceId && conversation.workspace_id !== this.workspaceId) throw new Error("Conversation belongs to a different workspace.");
+    this.conversationId = conversation.conversation_id;
     this.post({ type: "historyLoaded", conversation });
     await this.restoreProposalCards();
     if (this.usageRequested) await this.showUsage();
     this.reveal();
+  }
+
+  private async renameConversation(conversationId: string, title: string): Promise<void> {
+    if (!title.trim()) throw new Error("Conversation title cannot be empty.");
+    await this.client.renameConversation(conversationId, title.trim(), this.workspaceId);
+    await this.showHistory();
+  }
+
+  private async deleteConversation(conversationId: string): Promise<void> {
+    const conversation = await this.client.getConversation(conversationId, this.workspaceId);
+    const choice = await vscode.window.showWarningMessage(`Delete "${conversation.title}"?`, { modal: true }, "Delete", "Cancel");
+    if (choice !== "Delete") return;
+    await this.client.deleteConversation(conversationId, this.workspaceId);
+    if (this.conversationId === conversationId) this.newChat();
+    await this.showHistory();
   }
 
   private async showUsage(): Promise<void> {

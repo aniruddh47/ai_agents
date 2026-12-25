@@ -134,6 +134,21 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 .plan-step { border-radius: 5px; }
 .plan-step:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .composer .usage-mini { display: none; }
+.history-drawer { position: absolute; z-index: 30; top: 44px; bottom: 0; left: 0; width: min(320px, 88%); display: flex; flex-direction: column; padding: 10px; border-right: 1px solid var(--mantis-border); background: var(--vscode-sideBar-background); box-shadow: 8px 0 24px color-mix(in srgb, #000 28%, transparent); }
+.history-heading { display: flex; align-items: center; justify-content: space-between; min-height: 28px; }
+.history-new, .history-search { width: 100%; margin: 6px 0; padding: 7px 8px; border: 1px solid var(--mantis-border); border-radius: 6px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); font-size: 12px; }
+.history-new { text-align: left; }
+.history-list { flex: 1; min-height: 0; overflow-y: auto; }
+.history-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px; margin-bottom: 3px; border-radius: 6px; }
+.history-item:hover, .history-item.active { background: var(--vscode-list-hoverBackground); }
+.history-open { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px; background: transparent; text-align: left; }
+.history-open strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.history-open small, .history-empty { color: var(--vscode-descriptionForeground); font-size: 10px; }
+.history-actions { display: none; padding-right: 3px; }
+.history-item:hover .history-actions, .history-item.active .history-actions, .history-item:focus-within .history-actions { display: flex; flex-direction: column; }
+.history-actions button, .history-rename button { padding: 3px 5px; background: transparent; color: var(--vscode-textLink-foreground); font-size: 9px; }
+.history-rename { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; padding: 6px; }
+.history-rename input { min-width: 0; padding: 5px 6px; border: 1px solid var(--vscode-input-border); background: var(--vscode-input-background); color: var(--vscode-input-foreground); }
 @media (max-width: 360px) {
   .welcome { margin-top: 6%; padding-inline: 6px; }
   .message-body { font-size: 12px; }

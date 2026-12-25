@@ -1419,9 +1419,12 @@ async def create_conversation(payload: ConversationCreateRequest, request: Reque
 
 
 @router.get("/conversations/{conversation_id}", response_model=Conversation)
-async def get_conversation(conversation_id: str, request: Request) -> Conversation:
+async def get_conversation(conversation_id: str, request: Request, workspace_id: str | None = None) -> Conversation:
     try:
-        return request.app.state.conversation_service.get(conversation_id)
+        conversation = request.app.state.conversation_service.get(conversation_id)
+        if workspace_id is not None and conversation.workspace_id != workspace_id:
+            raise HTTPException(status_code=409, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace"})
+        return conversation
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
 
@@ -1429,14 +1432,20 @@ async def get_conversation(conversation_id: str, request: Request) -> Conversati
 @router.patch("/conversations/{conversation_id}", response_model=Conversation)
 async def rename_conversation(conversation_id: str, payload: ConversationCreateRequest, request: Request) -> Conversation:
     try:
+        conversation = request.app.state.conversation_service.get(conversation_id)
+        if payload.workspace_id is not None and conversation.workspace_id != payload.workspace_id:
+            raise HTTPException(status_code=409, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace"})
         return request.app.state.conversation_service.rename(conversation_id, payload.title)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc
 
 
 @router.delete("/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str, request: Request) -> dict[str, str]:
+async def delete_conversation(conversation_id: str, request: Request, workspace_id: str | None = None) -> dict[str, str]:
     try:
+        conversation = request.app.state.conversation_service.get(conversation_id)
+        if workspace_id is not None and conversation.workspace_id != workspace_id:
+            raise HTTPException(status_code=409, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace"})
         request.app.state.conversation_service.delete(conversation_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail={"code": "unknown_conversation", "message": "Conversation was not found"}) from exc

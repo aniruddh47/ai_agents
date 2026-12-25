@@ -134,8 +134,30 @@ export class MantisClient {
     return this.request<Conversation[]>(`/api/v1/development/conversations${suffix}`, { signal });
   }
 
-  public async getConversation(conversationId: string, signal?: AbortSignal): Promise<Conversation> {
-    return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}`, { signal });
+  public async getConversation(conversationId: string, workspaceId?: string, signal?: AbortSignal): Promise<Conversation> {
+    const suffix = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+    return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}${suffix}`, { signal });
+  }
+
+  public async appendConversationMessage(conversationId: string, message: { role: "user" | "assistant"; content: string; model?: string; usage?: Record<string, number>; latency_ms?: number }, signal?: AbortSignal): Promise<Conversation> {
+    return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(message),
+      signal,
+    });
+  }
+
+  public async renameConversation(conversationId: string, title: string, workspaceId?: string, signal?: AbortSignal): Promise<Conversation> {
+    return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title, workspace_id: workspaceId ?? null }),
+      signal,
+    });
+  }
+
+  public async deleteConversation(conversationId: string, workspaceId?: string, signal?: AbortSignal): Promise<{ status: string; conversation_id: string }> {
+    const suffix = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+    return this.request(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}${suffix}`, { method: "DELETE", signal });
   }
 
   public async chat(payload: {
