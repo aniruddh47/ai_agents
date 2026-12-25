@@ -1,0 +1,89 @@
+approved_models:
+  - claude-haiku-5-5
+  - claude-sonnet-5-5
+  - claude-opus-5-5
+  - openai/gpt-oss-20b
+profiles:
+  haiku:
+    name: haiku
+    alias: haiku
+    display_name: Claude Haiku 5.5
+    family: haiku
+    model_id: claude-haiku-5-5
+    provider: anthropic
+    purpose: High-volume, latency-sensitive explanations, summaries and routing
+    approved: true
+    supports_json: true
+    supports_tools: true
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 0.10
+    output_price_per_mtok: 0.50
+    cache_creation_price_per_mtok: 0.125
+    cache_read_price_per_mtok: 0.01
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  sonnet:
+    name: sonnet
+    alias: sonnet
+    display_name: Claude Sonnet 5.5
+    family: sonnet
+    model_id: claude-sonnet-5-5
+    provider: anthropic
+    purpose: Default software development, debugging and multi-file implementation
+    approved: true
+    supports_json: true
+    supports_tools: true
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 2.00
+    output_price_per_mtok: 10.00
+    cache_creation_price_per_mtok: 2.50
+    cache_read_price_per_mtok: 0.10
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  opus:
+    name: opus
+    alias: opus
+    display_name: Claude Opus 5.5
+    family: opus
+    model_id: claude-opus-5-5
+    provider: anthropic
+    purpose: Complex architecture, migrations and difficult cross-module analysis
+    approved: true
+    supports_json: true
+    supports_tools: true
+    context_capacity: 1000000
+    max_output_tokens: 128000
+    input_price_per_mtok: 4.00
+    output_price_per_mtok: 20.00
+    cache_creation_price_per_mtok: 5.00
+    cache_read_price_per_mtok: 0.20
+    supports_streaming: true
+    supports_vision: true
+    supports_reasoning: true
+    enabled: true
+  groq:
+    name: groq
+    alias: groq
+    display_name: Groq General
+    family: groq
+    model_id: openai/gpt-oss-20b
+    provider: groq
+    purpose: General conversation and non-coding questions
+    approved: true
+    supports_json: true
+    supports_tools: true
+    context_capacity: 131072
+    max_output_tokens: 32768
+    input_price_per_mtok: 0
+    output_price_per_mtok: 0
+    supports_streaming: true
+    supports_vision: false
+    supports_reasoning: true
+    enabled: true
+
