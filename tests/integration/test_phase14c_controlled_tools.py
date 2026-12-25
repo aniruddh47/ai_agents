@@ -76,6 +76,7 @@ def test_policy_blocks_shell_install_and_secret_access(tmp_path):
 
 @pytest.mark.asyncio
 async def test_execution_waits_for_exact_command_approval_then_completes(tmp_path):
+    (tmp_path / "agent-output-marker.txt").write_text("listed by Mantis", encoding="utf-8")
     workspace, workspace_id, tools = tool_service(tmp_path)
     plan = plan_for(workspace_id)
     store = AgentExecutionStore(tmp_path / "executions.sqlite3")
@@ -92,6 +93,8 @@ async def test_execution_waits_for_exact_command_approval_then_completes(tmp_pat
     completed = await wait_until(service, record.execution_id, lambda item: item.status == "COMPLETED")
     assert completed.commands[0].execution_state == "COMPLETED"
     assert "workspace-file-list" in completed.commands[0].command
+    assert "agent-output-marker.txt" in completed.commands[0].stdout
+    assert "agent-output-marker.txt" in completed.steps[0].output_summary
     with pytest.raises(AgentExecutionError, match="already been decided"):
         await service.approve_command(command.command_id, CommandApprovalRequest(workspace_id=workspace_id, conversation_id="conversation-1", payload_hash=command.payload_hash))
     service.close()
@@ -123,12 +126,13 @@ def test_tool_payload_hash_binds_context(tmp_path):
 @pytest.mark.asyncio
 async def test_timeout_and_cancellation_cleanup_test_owned_process(tmp_path):
     script = tmp_path / "sleep.py"
-    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    script.write_text("import time\nprint('output-before-stop', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
     workspace, workspace_id, _ = tool_service(tmp_path)
     commands = AgentCommandService(workspace)
     approved = commands.validate(workspace_id, ["python", "sleep.py"], timeout_seconds=1)
     timed_out = await commands.run(workspace_id, approved, request_id="timeout-test")
     assert timed_out.timed_out is True
+    assert "output-before-stop" in timed_out.stdout
     cancel_event = asyncio.Event()
     approved = commands.validate(workspace_id, ["python", "sleep.py"], timeout_seconds=30)
     task = asyncio.create_task(commands.run(workspace_id, approved, request_id="cancel-test", cancel_event=cancel_event))
@@ -136,6 +140,7 @@ async def test_timeout_and_cancellation_cleanup_test_owned_process(tmp_path):
     cancel_event.set()
     cancelled = await task
     assert cancelled.cancelled is True
+    assert "output-before-stop" in cancelled.stdout
     assert "cancel-test" not in commands._running
 
 

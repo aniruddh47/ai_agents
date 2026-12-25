@@ -21,6 +21,7 @@ from backend.providers.model_gateway import ModelGateway
 from backend.providers.mock_provider import MockProvider
 from backend.services.context_service import ContextService
 from backend.services.code_index_service import CodeIndexService
+from backend.services.code_quality_service import CodeQualityService
 from backend.services.workspace_index_coordinator import WorkspaceIndexCoordinator
 from backend.agents.development.router import IntentRouter
 from backend.services.conversation_service import ConversationService
@@ -204,6 +205,7 @@ def create_app(
     app.state.test_explorer = TestExplorerService(workspace_service)
     app.state.debugger_service = DebuggerService(workspace_service)
     app.state.code_index = code_index
+    app.state.code_quality_service = CodeQualityService(workspace_service)
     app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)
     app.state.memory_service = memory_service
     app.state.context_service = ContextService(workspace_service, app.state.code_index, optimization_metrics)

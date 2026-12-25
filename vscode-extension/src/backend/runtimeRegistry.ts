@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 export type RuntimeLifecycle = "starting" | "healthy" | "degraded" | "reconnecting" | "stopping";
 

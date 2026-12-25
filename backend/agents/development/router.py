@@ -18,7 +18,7 @@ TaskKind = Literal[
     "general_conversation", "question", "project_analysis", "planning",
     "feature_implementation", "bug_investigation", "bug_fixing", "refactoring",
     "code_review", "testing", "documentation", "follow_up", "user_correction",
-    "status_request", "cancellation", "undo_request", "ambiguous",
+    "status_request", "git_inspection", "cancellation", "undo_request", "ambiguous",
 ]
 
 
@@ -46,7 +46,30 @@ class IntentRouter:
     _cancel = re.compile(r"^(stop|cancel|abort|ruk jao|roko|band karo|बस करो|रोक दो)$", re.I)
     _pause = re.compile(r"^(wait|pause|hold on|ruk|ठहरो)$", re.I)
     _continue = re.compile(r"^(continue|resume|carry on|aage karo|जारी रखो)$", re.I)
-    _status = re.compile(r"\b(ho gaya kya|status|did you test|tested everything|kya hua|progress|kitna hua|what remains|remaining work)\b", re.I)
+    _git_inspection = re.compile(
+        r"\b(?:git\s+(?:status|diff|log|show|changes|compare)|(?:list|show)\s+(?:git\s+)?(?:local\s+|all\s+)?branches|current\s+(?:git\s+)?branch|what\s+branch|"
+        r"(?:repository|repo|working tree)\s+status|(?:staged|unstaged)(?:\s+and\s+(?:staged|unstaged))?\s+(?:diff|changes)|"
+        r"diff\s+(?:stat|statistics)|recent\s+commits?|commit\s+history|"
+        r"(?:show|list|retrieve|get)\s+(?:the\s+)?(?:latest|last|recent)\s+\d*\s*(?:git\s+)?commits?|"
+        r"changed\s+files|files\s+changed|"
+        r"(?:changed|modified)\s+file\s+summar(?:y|ies)|branch\s+comparison|compare\s+branches|"
+        r"compare\s+[A-Za-z0-9._/-]+\s+(?:with|against|to|and)\s+[A-Za-z0-9._/-]+)\b",
+        re.I,
+    )
+    _git_mutation = re.compile(
+        r"\b(?:stage|unstage|commit|create|switch|checkout|delete|merge|rebase|fetch|pull|push|stash|reset|discard)\b.*\b(?:git|branch|changes?|files?|repository|remote)\b|"
+        r"\b(?:git\s+)?(?:stage|unstage|commit(?!\s+history\b)|push|pull|fetch|merge|rebase|reset|discard)\b|"
+        r"\b(?:create|switch|checkout|delete)\s+(?:a\s+)?(?:git\s+)?branch\b",
+        re.I,
+    )
+    _status = re.compile(
+        r"\b(ho gaya kya|did you test|tested everything|kya hua|kitna hua|what remains|remaining work|"
+        r"status of (?:my|the|this|that|your|our)\s+(?:running\s+)?(?:task|agent)|"
+        r"(?:my|the|this|that|your|our)\s+(?:running\s+)?(?:task|agent)\s+(?:status|progress)|"
+        r"(?:task|agent)\s+(?:status|progress)|"
+        r"how is (?:my|the|this|that|your|our)\s+(?:running\s+)?(?:task|agent) progressing)\b",
+        re.I,
+    )
     _undo = re.compile(r"\b(undo|revert|roll back|wapas|pichla change hata|previous change remove)\b", re.I)
     _follow_up = re.compile(r"\b(continue|try again|fix the remaining|remaining errors|same changes|previous design|baaki|phir se|aage karo|implement karo|ab implement)\b", re.I)
     _ui_only = re.compile(r"\b(only ui|ui only|frontend only|sirf ui|sirf frontend|ui change|केवल यूआई)\b", re.I)
@@ -82,6 +105,8 @@ class IntentRouter:
             return IntentDecision(intent="small_edit", task_kind="follow_up", reason="explicit continuation control", control="continue", language=language, requires_context=True)
         if self._status.search(text):
             return IntentDecision(intent="question", task_kind="status_request", reason="explicit status request", control="status", language=language, read_only=True)
+        if self._git_inspection.search(text) and not self._git_mutation.search(text):
+            return IntentDecision(intent="question", task_kind="git_inspection", reason="read-only repository inspection", language=language, read_only=True, requires_context=True)
         if self._undo.search(text):
             return IntentDecision(intent="small_edit", task_kind="undo_request", reason="explicit undo request", control="undo", language=language, requires_context=True)
         if text.casefold() in {"wait", "prepare changes", "escape"}:

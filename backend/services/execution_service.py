@@ -240,7 +240,9 @@ class ExecutionService:
                     await websocket.send_json({"type": "timeout", "duration_ms": round((perf_counter() - session.started) * 1000, 1)})
                     stopped = True
                     await session.stop()
-                    break
+                    # The process is gone, but its pipes can still contain
+                    # output written before the timeout. Continue until both
+                    # readers reach EOF.
                 if control in done:
                     try:
                         message = json.loads(control.result())
@@ -252,14 +254,18 @@ class ExecutionService:
                             stopped = True
                             await websocket.send_json({"type": "stopping"})
                             await session.stop()
-                            break
+                            # Let the stream readers drain output produced
+                            # before the process was interrupted.
                     except (json.JSONDecodeError, ValueError) as exc:
                         await websocket.send_json({"type": "error", "code": "invalid_message", "message": str(exc)})
                     except WebSocketDisconnect:
                         stopped = True
                         break
                     control = asyncio.create_task(websocket.receive_text())
-                if wait_task in done or (stream_done >= 2 and session.process.returncode is not None):
+                # Process.wait() can finish before either pipe reader has
+                # delivered its final buffered bytes. Keep draining both
+                # streams before sending the exit event or cancelling readers.
+                if stream_done >= 2 and (wait_task in done or session.process.returncode is not None):
                     break
 
             if session.process.returncode is None and stopped:

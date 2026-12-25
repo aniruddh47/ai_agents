@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, CodeQualityPanel } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -39,6 +39,31 @@ test("isolated Webview rendering produces one compact proposal heading and actio
   assert.match(html, /Accept index\.html and styles\.css before accepting script\.js/);
   assert.match(html, /aria-label="Accept script\.js"/);
   assert.match(html, /aria-label="Reject script\.js"/);
+  assert.match(html, /aria-label="Edit draft for script\.js"/);
+});
+
+test("code quality dashboard displays duplicate locations, similar functions, and safe import recommendations", () => {
+  const scan = {
+    workspace_id: "workspace", scanned_at: "2026-12-24T00:00:00Z", complete: true, files_scanned: 3,
+    source_bytes_scanned: 2048, skipped_files: 0, duration_ms: 42,
+    duplicate_blocks: [{ line_count: 8, token_count: 52, occurrences: [
+      { path: "src/a.py", start_line: 10, end_line: 17 }, { path: "src/b.py", start_line: 22, end_line: 29 },
+    ] }],
+    similar_functions: [{ similarity: 0.91, functions: [
+      { path: "src/a.ts", start_line: 5, end_line: 13, name: "normalizeA" },
+      { path: "src/b.ts", start_line: 8, end_line: 16, name: "normalizeB" },
+    ] }],
+    unused_imports: [{ path: "src/main.js", line: 2, language: "javascript", module: "./helper.js", imported_name: "unused", local_name: "unused", recommendation: "Consider removing 'unused' from this import if the module has no required side effects." }],
+    warnings: [],
+  };
+  const html = renderToStaticMarkup(React.createElement(CodeQualityPanel, { scan, loading: false, onScan() {}, onClose() {} }));
+  assert.match(html, /Exact duplicate blocks/);
+  assert.match(html, /src\/a\.py:10/);
+  assert.match(html, /src\/b\.py:22/);
+  assert.match(html, /normalizeA/);
+  assert.match(html, /normalizeB/);
+  assert.match(html, /unused/);
+  assert.match(html, /Consider removing/);
 });
 
 test("applied Webview card separates dependency and status and reports accurate restore text", () => {
@@ -98,7 +123,7 @@ test("Agent plan modification uses an inline accessible editor instead of a brow
 test("Agent execution card renders persisted step state and controlled actions", () => {
   const execution = {
     execution_id: "execution-ui-123456", plan_id: "plan-ui", status: "WAITING_FOR_APPROVAL", current_step_id: "step-2", retry_count: 0, logs: [],
-    commands: [{ command_id: "command-ui", execution_id: "execution-ui-123456", step_id: "step-2", tool_id: "project_tests", command: ["npm", "test"], cwd: "D:/fixture", expected_effects: "May create test caches inside the workspace.", risk: "PROJECT_MUTATION", can_modify_files: true, timeout_seconds: 120, payload_hash: "a".repeat(64), approval_state: "PENDING", execution_state: "NOT_STARTED", stdout: "", stderr: "", output_truncated: false }],
+    commands: [{ command_id: "command-ui", execution_id: "execution-ui-123456", step_id: "step-2", tool_id: "project_tests", command: ["npm", "test"], cwd: "D:/fixture", expected_effects: "May create test caches inside the workspace.", risk: "PROJECT_MUTATION", can_modify_files: true, timeout_seconds: 120, payload_hash: "a".repeat(64), approval_state: "PENDING", execution_state: "NOT_STARTED", stdout: "stdout-marker", stderr: "stderr-marker", output_truncated: false }],
     steps: [
       { step_id: "step-1", title: "Inspect", status: "COMPLETED", output_summary: "Reviewed authorized context.", affected_files: [] },
       { step_id: "step-2", title: "Prepare code", status: "WAITING_FOR_APPROVAL", output_summary: "", proposal_id: "proposal-1", affected_files: ["src/app.py"] },
@@ -114,4 +139,8 @@ test("Agent execution card renders persisted step state and controlled actions",
   assert.match(html, /Tool approval/);
   assert.match(html, /npm test/);
   assert.match(html, /Approve/);
+  assert.match(html, /stdout/);
+  assert.match(html, /stdout-marker/);
+  assert.match(html, /stderr/);
+  assert.match(html, /stderr-marker/);
 });

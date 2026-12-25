@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
-import { fetchWithTimeout, transportFor } from "./http";
+import { fetchWithTimeout, HttpTimeoutError, transportFor, type MantisHttpResponse } from "./http";
 import { request as nodeRequest } from "node:http";
 import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecord, OptimizationSnapshot, UsageSnapshot, WorkspaceResponse } from "../types";
 
@@ -55,10 +55,29 @@ export interface ConnectivityProbe {
   error?: string;
 }
 
+export interface CodeQualityLocation { path: string; start_line: number; end_line: number; name?: string | null; }
+export interface CodeQualityScanResult {
+  workspace_id: string; scanned_at: string; complete: boolean; files_scanned: number;
+  source_bytes_scanned: number; skipped_files: number; duration_ms: number;
+  duplicate_blocks: Array<{ line_count: number; token_count: number; occurrences: CodeQualityLocation[] }>;
+  similar_functions: Array<{ similarity: number; functions: CodeQualityLocation[] }>;
+  unused_imports: Array<{ path: string; line: number; language: string; module: string; imported_name: string; local_name: string; recommendation: string }>;
+  warnings: string[];
+}
+
+export class BackendUnavailableError extends Error {
+  public override readonly name = "BackendUnavailableError";
+}
+
+export class BackendResponseError extends Error {
+  public override readonly name = "BackendResponseError";
+  public constructor(public readonly status: number, message: string) { super(message); }
+}
+
 export interface EditProposal {
   change_set_id: string; task_id: string; workspace_id: string; conversation_id?: string | null; instruction: string;
   request_id?: string | null; summary: string; status: string; checkpoint_id?: string | null;
-  changes: Array<{ change_id: string; path: string; change_type: "create" | "modify" | "delete"; original_hash?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
+  changes: Array<{ change_id: string; path: string; change_type: "create" | "modify" | "delete"; original_hash?: string | null; original_content?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
 }
 
 export class MantisClient {
@@ -100,6 +119,10 @@ export class MantisClient {
 
   public async indexStatus(workspaceId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/index`, { signal });
+  }
+
+  public async scanCodeQuality(workspaceId: string, signal?: AbortSignal): Promise<CodeQualityScanResult> {
+    return this.request<CodeQualityScanResult>(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/code-quality/scan`, { method: "POST", signal });
   }
 
   public async testBackendConnectivity(): Promise<ConnectivityProbe[]> {
@@ -274,9 +297,18 @@ export class MantisClient {
     return this.request<EditProposal>("/api/v1/development/edit/propose", { method: "POST", body: JSON.stringify(payload), signal });
   }
 
-  public async decideEdit(taskId: string, action: "apply" | "reject" | "cancel" | "undo", proposal: EditProposal, paths?: string[], unsavedPaths?: string[]): Promise<EditProposal | { status: string; task_id: string }> {
-    return this.request(`/api/v1/development/edit/${encodeURIComponent(taskId)}/${action}`, {
+  public async decideEdit(taskId: string, action: "apply" | "reject" | "cancel" | "undo", proposal: EditProposal, paths?: string[], unsavedPaths?: string[]): Promise<EditProposal> {
+    return this.request<EditProposal>(`/api/v1/development/edit/${encodeURIComponent(taskId)}/${action}`, {
       method: "POST", body: JSON.stringify({ paths: paths ?? [], unsaved_paths: unsavedPaths ?? [], proposal_id: proposal.change_set_id, workspace_id: proposal.workspace_id, conversation_id: proposal.conversation_id })
+    });
+  }
+
+  public async updateEditDraft(taskId: string, path: string, proposal: EditProposal, proposedContent: string, signal?: AbortSignal): Promise<EditProposal> {
+    const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+    return this.request<EditProposal>(`/api/v1/development/edit/${encodeURIComponent(taskId)}/draft/${encodedPath}`, {
+      method: "PUT",
+      body: JSON.stringify({ proposed_content: proposedContent, proposal_id: proposal.change_set_id, workspace_id: proposal.workspace_id, conversation_id: proposal.conversation_id }),
+      signal,
     });
   }
 
@@ -324,17 +356,46 @@ export class MantisClient {
     try {
       const target = `${this.getBaseUrl()}${path}`;
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP request started: ${(init.method ?? "GET").toUpperCase()} ${path} transport=${transportFor(target)}`);
-      const token = await this.session.getToken(init.signal ?? undefined);
-      const response = await fetchWithTimeout(target, {
-        ...init,
-        headers: { Accept: "application/json", "Content-Type": "application/json", "X-Development-Token": token, ...(init.headers ?? {}) }
-      }, 30_000);
+      let token: string;
+      try {
+        token = await this.session.getToken(init.signal ?? undefined);
+      } catch (error: unknown) {
+        if (isBackendTransportFailure(error)) throw new BackendUnavailableError(`Mantis backend is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        throw error;
+      }
+      let response: MantisHttpResponse;
+      try {
+        response = await fetchWithTimeout(target, {
+          ...init,
+          headers: { Accept: "application/json", "Content-Type": "application/json", "X-Development-Token": token, ...(init.headers ?? {}) }
+        }, 30_000);
+      } catch (error: unknown) {
+        if (isBackendTransportFailure(error)) throw new BackendUnavailableError(`Mantis backend is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        throw error;
+      }
       if (response.status === 401) throw new AuthenticationError("Mantis session expired.");
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP response received: ${response.status} ${path}`);
       if (!response.ok) {
-        const payload = await response.json().catch(() => ({ detail: "Mantis request failed." })) as { detail?: unknown };
-        const detail = typeof payload.detail === "string" ? payload.detail : typeof payload.detail === "object" && payload.detail && "message" in payload.detail ? String((payload.detail as { message: unknown }).message) : `Mantis request failed (${response.status}).`;
-        throw new Error(detail);
+        const responseBody = await response.text();
+        let payload: { detail?: unknown } = {};
+        try { payload = JSON.parse(responseBody) as { detail?: unknown }; } catch { /* Preserve plain-text and malformed error bodies below. */ }
+        const detail = payload.detail;
+        let message: string | undefined;
+        if (typeof detail === "string") message = detail;
+        else if (detail && typeof detail === "object") {
+          const record = detail as Record<string, unknown>;
+          if (typeof record.message === "string") message = record.message;
+          else if (typeof record.error === "string") message = record.error;
+          else if (Array.isArray(record.errors)) {
+            const first = record.errors.find((item) => item && typeof item === "object") as Record<string, unknown> | undefined;
+            if (typeof first?.message === "string") message = first.message;
+            else if (typeof first?.code === "string") message = first.code;
+          }
+        }
+        const bodyFallback = responseBody.trim().slice(0, 2_000);
+        const failureMessage = message || bodyFallback || `Mantis request failed (${response.status}).`;
+        this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP request failed: ${response.status} ${path}; body=${bodyFallback || "<empty>"}`);
+        throw new BackendResponseError(response.status, failureMessage);
       }
       return await response.json() as T;
     } catch (error: unknown) {
@@ -379,6 +440,15 @@ export class MantisClient {
     result.duration_ms = Date.now() - started;
     return result;
   }
+}
+
+function isBackendTransportFailure(error: unknown): boolean {
+  if (error instanceof HttpTimeoutError || error instanceof TypeError) return true;
+  if (error instanceof DOMException) return error.name !== "AbortError";
+  if (error && typeof error === "object" && "code" in error) {
+    return ["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EPIPE", "ETIMEDOUT"].includes(String((error as { code?: unknown }).code));
+  }
+  return false;
 }
 
 export class AuthenticationError extends Error {

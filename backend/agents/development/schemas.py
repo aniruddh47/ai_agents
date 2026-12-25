@@ -226,6 +226,7 @@ class ProposedChange(BaseModel):
     change_type: ChangeType
     original_hash: str | None = None
     proposed_hash: str | None = None
+    original_content: str | None = Field(default=None, max_length=2_000_000)
     proposed_content: str = Field(max_length=2_000_000)
     explanation: str = Field(default="", max_length=4_000)
     depends_on: list[str] = Field(default_factory=list, max_length=100)
@@ -332,6 +333,13 @@ class ChangeDecisionRequest(BaseModel):
     content_by_path: dict[str, str] = Field(default_factory=dict)
     proposal_id: str | None = Field(default=None, max_length=128)
     workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+
+
+class EditDraftRequest(BaseModel):
+    proposed_content: str = Field(max_length=2_000_000)
+    proposal_id: str = Field(min_length=1, max_length=128)
+    workspace_id: str = Field(min_length=1, max_length=128)
     conversation_id: str | None = Field(default=None, max_length=128)
 
 

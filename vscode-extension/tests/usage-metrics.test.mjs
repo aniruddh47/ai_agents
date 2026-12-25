@@ -26,6 +26,15 @@ test("usage metrics refresh on dashboard open, request completion/failure, works
   assert.doesNotMatch(host, /this\.client\.optimizationMetrics\(this\.workspaceId, this\.conversationId\)/);
 });
 
+test("backend runtime replacement re-registers the workspace and clears recovered usage errors", async () => {
+  const host = await source("src/views/mantisViewProvider.ts");
+  const app = await source("webview/src/App.tsx");
+  assert.match(host, /connection\.health\.runtime_instance_id/);
+  assert.match(host, /Backend runtime changed[\s\S]*?this\.workspaceId = undefined/);
+  assert.match(host, /await this\.syncWorkspace\(controller\.signal\)/);
+  assert.match(app, /case "usage": setUsageSnapshot[\s\S]*?Usage data is unavailable right now\./);
+});
+
 test("runtime optimization endpoint is called with active workspace and session scope", async () => {
   const client = await source("src/client/mantisClient.ts");
   assert.match(client, /optimizationMetrics\(workspaceId\?: string, sessionId\?: string/);

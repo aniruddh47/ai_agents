@@ -3,7 +3,7 @@ import { ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_proc
 import { createServer } from "node:net";
 import { existsSync } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
-import type { BackendState, BackendStatus } from "../types";
+import type { BackendStatus } from "../types";
 import { fetchWithTimeout, transportFor } from "../client/http";
 import { BackendRuntimeRegistry, type RuntimeClaim, type RuntimeRecord } from "./runtimeRegistry";
 
@@ -342,6 +342,14 @@ export class BackendManager implements vscode.Disposable {
       this.consecutiveHealthFailures = 0;
       this.lastHealthyAt = new Date().toISOString();
       if (this.runtimeClaim) await this.registry.update(this.runtimeClaim.record.runtimeId, { lifecycleState: "healthy" });
+      if (this.status.state === "degraded") {
+        this.setStatus({
+          ...this.status,
+          state: "waiting",
+          lastHealthyAt: this.lastHealthyAt,
+          message: "Backend health restored; authenticating the Mantis session."
+        });
+      }
       return;
     }
     this.consecutiveHealthFailures += 1;

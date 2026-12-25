@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 
 import pytest
@@ -36,6 +37,49 @@ async def test_execution_service_stop_terminates_process(tmp_path):
     await asyncio.sleep(0.1)
     await session.stop()
     assert session.process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_waits_for_both_output_readers_after_process_exit(tmp_path):
+    (tmp_path / "main.py").write_text("print('first-line')\nprint('last-line')\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+
+    class DelayedReaderExecutionService(ExecutionService):
+        @staticmethod
+        async def _read_stream(reader, channel, queue):
+            # Model output still buffered in a pipe after process.wait() fires.
+            await asyncio.sleep(0.05)
+            await ExecutionService._read_stream(reader, channel, queue)
+
+    class FakeWebSocket:
+        scope = {}
+
+        def __init__(self):
+            self.messages = []
+            self.first_message = True
+
+        async def accept(self, **kwargs):
+            pass
+
+        async def receive_text(self):
+            if self.first_message:
+                self.first_message = False
+                return json.dumps({"path": "main.py", "content": "print('first-line')\nprint('last-line')\n"})
+            await asyncio.Future()
+
+        async def send_json(self, message):
+            self.messages.append(message)
+
+    websocket = FakeWebSocket()
+    await DelayedReaderExecutionService(workspace).stream(websocket, workspace_id)
+
+    output = "".join(message["data"] for message in websocket.messages if message["type"] == "output")
+    exit_message = next(message for message in websocket.messages if message["type"] == "exit")
+    assert "first-line" in output
+    assert "last-line" in output
+    assert exit_message["status"] == "success"
+    assert exit_message["exit_code"] == 0
 
 
 def test_execution_service_uses_current_python_runtime():

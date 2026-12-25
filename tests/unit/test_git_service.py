@@ -88,3 +88,32 @@ async def test_git_service_rejects_flags_and_unsafe_refs(tmp_path):
         await service.stage(workspace_id, ["--output=/tmp/leak"])
     with pytest.raises(Exception):
         await service.checkout(workspace_id, "../outside")
+
+
+@pytest.mark.asyncio
+async def test_git_service_reports_diff_statistics_and_branch_comparison(tmp_path):
+    def git(*args: str) -> str:
+        result = subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+        return result.stdout
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Mantis Test")
+    (tmp_path / "main.py").write_text("BASE = 1\n", encoding="utf-8")
+    git("add", "main.py")
+    git("commit", "-m", "base")
+    git("switch", "-c", "feature/extra")
+    (tmp_path / "feature.py").write_text("FEATURE = True\n", encoding="utf-8")
+    git("add", "feature.py")
+    git("commit", "-m", "add feature")
+
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = GitService(workspace)
+    comparison = await service.compare_branches(workspace_id, "main", "feature/extra")
+    assert "feature.py" in comparison
+
+    (tmp_path / "main.py").write_text("BASE = 2\n", encoding="utf-8")
+    stats = await service.diff_stat(workspace_id, "working")
+    assert "main.py" in stats
+    assert "1 file changed" in stats

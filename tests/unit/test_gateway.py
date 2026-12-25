@@ -55,6 +55,47 @@ def test_gateway_rejects_non_groq_provider(settings, catalog):
         ModelGateway(MockProvider(), settings=settings, catalog=catalog).select_profile("general")
 
 
+def test_groq_does_not_fall_back_to_anthropic_by_default(settings):
+    live_settings = settings.model_copy(update={
+        "model_provider": "groq",
+        "development_agent_provider": "groq",
+        "groq_api_key": "configured-for-test",
+        "anthropic_cross_provider_fallback": False,
+    })
+    gateway = ModelGateway(settings=live_settings, catalog=get_model_catalog())
+
+    candidates = gateway._candidates(gateway.select_profile("groq"), allow_fallback=True)
+
+    assert [candidate.provider for candidate in candidates] == ["groq"]
+
+
+def test_auto_profile_stays_on_configured_groq_provider(settings):
+    live_settings = settings.model_copy(update={
+        "model_provider": "groq",
+        "development_agent_provider": "groq",
+        "groq_api_key": "configured-for-test",
+        "anthropic_cross_provider_fallback": False,
+    })
+    gateway = ModelGateway(settings=live_settings, catalog=get_model_catalog())
+
+    selected = gateway.resolve_profile("auto", {"task": "Explain what b.py does", "intent": "question"})
+
+    assert selected == "groq"
+
+
+def test_groq_rejects_explicit_anthropic_profile(settings):
+    live_settings = settings.model_copy(update={
+        "model_provider": "groq",
+        "development_agent_provider": "groq",
+        "groq_api_key": "configured-for-test",
+        "anthropic_cross_provider_fallback": False,
+    })
+    gateway = ModelGateway(settings=live_settings, catalog=get_model_catalog())
+
+    with pytest.raises(ConfigurationError, match="Model profile provider mismatch: anthropic != groq"):
+        gateway.select_profile("sonnet")
+
+
 @pytest.mark.asyncio
 async def test_gateway_runs_agent_contract_with_non_groq_mock_profile(settings, catalog):
     catalog.profiles["mock"] = ModelProfile(

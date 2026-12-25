@@ -263,8 +263,10 @@ class EditService:
                             change.deletions = len(original.splitlines())
                         else:
                             change.additions, change.deletions = self._diff_stats(original, change.proposed_content)
+                        change.original_content = original
                 elif change.change_type == "create":
                     change.original_hash = None
+                    change.original_content = ""
                     change.additions = len(change.proposed_content.splitlines())
                     change.deletions = 0
             except FrameworkError as exc:

@@ -128,7 +128,23 @@ class ModelGateway:
             context_metadata=(metadata or {}).get("context_metadata"),
             previous_failures=int((metadata or {}).get("previous_failures", 0) or 0),
         )
-        return self.select_profile(decision.selected)
+        selected = decision.selected
+        configured_provider = self.settings.development_agent_provider.strip().lower()
+        try:
+            routed_profile = self.catalog.alias(selected)
+        except ConfigurationError:
+            routed_profile = None
+        if routed_profile is not None and routed_profile.provider.strip().lower() != configured_provider:
+            provider_profile = next((
+                profile for profile in self.catalog.profiles.values()
+                if profile.enabled
+                and profile.approved
+                and profile.provider.strip().lower() == configured_provider
+                and profile.model_id in self.catalog.approved_models
+            ), None)
+            if provider_profile is not None:
+                selected = provider_profile.name
+        return self.select_profile(selected)
 
     def _candidates(self, selected_profile: str, allow_fallback: bool, *, require_tools: bool = False) -> list[Any]:
         primary = self.catalog.profile(selected_profile)

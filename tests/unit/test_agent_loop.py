@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 
 import pytest
 
@@ -8,10 +9,11 @@ from backend.core.schemas import ModelResponse, ProviderRequest, ProviderRespons
 from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
-from backend.services.agent_loop import AgentLoop, MAX_STEPS
+from backend.services.agent_loop import AgentLoop, MAX_STEPS, TOOL_SCHEMAS
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
 from backend.services.edit_service import EditService
+from backend.services.git_service import GitService
 from backend.services.run_store import RunStore
 from backend.services.workspace_service import WorkspaceService
 
@@ -32,6 +34,41 @@ def gateway_for(scripted_responses: list[dict[str, object]]) -> tuple[ModelGatew
         catalog=get_model_catalog(),
     )
     return gateway, provider
+
+
+def test_git_read_tools_are_registered_and_prioritized_for_read_only_inspection():
+    schemas = {item["function"]["name"]: item["function"] for item in TOOL_SCHEMAS}
+    assert {"git_status", "git_branches", "git_diff", "git_diff_stat", "git_log", "git_compare"} <= schemas.keys()
+    assert not {"git_stage", "git_unstage", "git_commit", "git_fetch", "git_pull", "git_push", "git_reset", "git_checkout"} & schemas.keys()
+    assert schemas["git_diff"]["parameters"]["properties"]["scope"]["enum"] == ["working", "staged", "head"]
+    selected = AgentLoop._select_tools("Check Git branch and working tree status", allow_edits=False)
+    names = [item["function"]["name"] for item in selected]
+    assert names[:6] == ["git_status", "git_branches", "git_diff", "git_diff_stat", "git_log", "git_compare"]
+    assert not {"edit_file", "create_file", "run_command"} & set(names)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_executes_git_status_tool_and_returns_result_to_model(tmp_path):
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "untracked.txt").write_text("present\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    gateway, provider = gateway_for([
+        {"tool_calls": [tool_call("git-status-1", "git_status", {})]},
+        {"tool_calls": [tool_call("finish-1", "finish", {"summary": "Reported repository status."})]},
+    ])
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), git_service=GitService(workspace))
+    result = await loop.run(
+        task_id="git-tool-roundtrip", workspace_id=workspace_id,
+        task="Check Git branch and working tree status", context="", progress=[],
+        is_cancelled=lambda: False, allow_edits=False,
+    )
+    assert result.summary == "Reported repository status."
+    assert result.tool_calls == 2
+    tool_result = next(message for message in provider.calls[1].messages if message.get("tool_call_id") == "git-status-1")
+    status_result = json.loads(tool_result["content"])
+    assert status_result["branch"] == "main"
+    assert status_result["untracked"][0]["path"] == "untracked.txt"
 
 
 async def wait_for_status(service: AgentService, task_id: str, status: str) -> object:

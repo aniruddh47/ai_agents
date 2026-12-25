@@ -49,6 +49,8 @@ class Checkpoint:
     created_at: str = ""
     recovery_errors: list[str] | None = None
     pending_paths: list[str] | None = None
+    restored_paths: list[str] | None = None
+    pending_operation: str | None = None
 
 
 class CheckpointService:
@@ -82,6 +84,8 @@ class CheckpointService:
                 raw["checkpoint_id"], raw["workspace_id"], files, raw.get("task_id"), raw.get("workspace_root"),
                 raw.get("operation_state", "applied"), raw.get("created_at", datetime.now(timezone.utc).isoformat()), raw.get("recovery_errors", []),
                 raw.get("pending_paths", []),
+                raw.get("restored_paths", []),
+                raw.get("pending_operation"),
             )
             self._checkpoints[checkpoint.checkpoint_id] = checkpoint
         self._restored = set(data.get("restored", []))
@@ -98,6 +102,8 @@ class CheckpointService:
                     "created_at": checkpoint.created_at,
                     "recovery_errors": checkpoint.recovery_errors or [],
                     "pending_paths": checkpoint.pending_paths or [],
+                    "restored_paths": checkpoint.restored_paths or [],
+                    "pending_operation": checkpoint.pending_operation,
                     "files": [vars(item) for item in checkpoint.files],
                 }
                 for checkpoint in self._checkpoints.values()
@@ -200,6 +206,7 @@ class CheckpointService:
         if existing:
             checkpoint.operation_state = "applying"
             checkpoint.recovery_errors = []
+        checkpoint.pending_operation = "apply"
         checkpoint.files.extend(snapshots)
         checkpoint.pending_paths = [item.path for item in snapshots]
         self._checkpoints[checkpoint.checkpoint_id] = checkpoint
@@ -221,6 +228,7 @@ class CheckpointService:
             checkpoint.operation_state = "applied" if not rollback_errors and existing else "interrupted_rolled_back" if not rollback_errors else "recovery_required"
             checkpoint.recovery_errors = rollback_errors
             checkpoint.pending_paths = [] if not rollback_errors else checkpoint.pending_paths
+            checkpoint.pending_operation = None if not rollback_errors else "apply"
             if not existing and not rollback_errors:
                 checkpoint.files = snapshots
             self._persist()
@@ -232,6 +240,7 @@ class CheckpointService:
         checkpoint.operation_state = "applied"
         checkpoint.recovery_errors = []
         checkpoint.pending_paths = []
+        checkpoint.pending_operation = None
         self._persist()
         return checkpoint
 
@@ -277,8 +286,11 @@ class CheckpointService:
         checkpoint = self._checkpoints.get(checkpoint_id)
         if checkpoint is None:
             raise WorkspaceError("Unknown checkpoint", code="unknown_checkpoint")
+        restored_paths = set(checkpoint.restored_paths or [])
         conflicts: list[str] = []
         for item in checkpoint.files:
+            if item.path in restored_paths:
+                continue
             try:
                 path = self.workspace_service.safe_path(checkpoint.workspace_id, item.path)
                 if path.exists():
@@ -299,10 +311,11 @@ class CheckpointService:
             "workspace_id": checkpoint.workspace_id,
             "files": [item.path for item in checkpoint.files],
             "restored": checkpoint_id in self._restored,
+            "restored_paths": sorted(restored_paths),
             "operation_state": checkpoint.operation_state,
             "recovery_errors": checkpoint.recovery_errors or [],
             "conflicts": conflicts,
-            "can_undo": checkpoint.operation_state == "applied" and checkpoint_id not in self._restored and not conflicts,
+            "can_undo": checkpoint.operation_state == "applied" and bool({item.path for item in checkpoint.files} - restored_paths) and checkpoint_id not in self._restored and not conflicts,
         }
 
     def history(self, *, task_id: str | None = None) -> list[dict[str, object]]:
@@ -310,7 +323,7 @@ class CheckpointService:
         checkpoints = [item for item in self._checkpoints.values() if not task_id or item.task_id == task_id]
         return [self.inspect(item.checkpoint_id) for item in checkpoints]
 
-    def undo(self, checkpoint_id: str) -> None:
+    def undo(self, checkpoint_id: str, paths: list[str] | None = None) -> None:
         if checkpoint_id in self._restored:
             raise WorkspaceError("This AI checkpoint has already been restored", code="checkpoint_already_restored")
         try:
@@ -325,7 +338,13 @@ class CheckpointService:
             checkpoint.workspace_id, _ = self.workspace_service.open_workspace(checkpoint.workspace_root)
         if checkpoint.operation_state != "applied":
             raise WorkspaceError("Checkpoint requires recovery before it can be undone", code="checkpoint_recovery_required")
-        for item in checkpoint.files:
+        restored_paths = set(checkpoint.restored_paths or [])
+        available = {item.path for item in checkpoint.files if item.path not in restored_paths}
+        selected_paths = set(paths or available)
+        if not selected_paths or not selected_paths.issubset(available):
+            raise WorkspaceError("Undo paths must identify files that are still applied in this checkpoint", code="invalid_restore_paths")
+        selected_files = [item for item in checkpoint.files if item.path in selected_paths]
+        for item in selected_files:
             path = self.workspace_service.safe_path(checkpoint.workspace_id, item.path)
             if path.exists() and path.is_file():
                 with path.open("r", encoding="utf-8", newline="") as source:
@@ -339,10 +358,11 @@ class CheckpointService:
                 raise WorkspaceError(f"Cannot undo because the file changed after AI approval: {item.path}", code="restore_conflict")
         checkpoint.operation_state = "restoring"
         checkpoint.recovery_errors = []
-        checkpoint.pending_paths = [item.path for item in checkpoint.files]
+        checkpoint.pending_paths = [item.path for item in selected_files]
+        checkpoint.pending_operation = "restore"
         self._persist()
         errors: list[str] = []
-        for item in checkpoint.files:
+        for item in selected_files:
             try:
                 current = self._read_current(checkpoint.workspace_id, item.path)
                 matches_applied = self._matches_applied(current, item)
@@ -363,10 +383,16 @@ class CheckpointService:
             checkpoint.recovery_errors = errors
             self._persist()
             raise WorkspaceError("Undo was incomplete and needs recovery: " + "; ".join(errors), code="restore_conflict")
-        checkpoint.operation_state = "restored"
+        restored_paths.update(selected_paths)
+        checkpoint.restored_paths = sorted(restored_paths)
+        all_paths = {item.path for item in checkpoint.files}
+        fully_restored = all_paths.issubset(restored_paths)
+        checkpoint.operation_state = "restored" if fully_restored else "applied"
         checkpoint.recovery_errors = []
         checkpoint.pending_paths = []
-        self._restored.add(checkpoint_id)
+        checkpoint.pending_operation = None
+        if fully_restored:
+            self._restored.add(checkpoint_id)
         self._persist()
 
     def checkpoints_for_task(self, task_id: str) -> list[Checkpoint]:
@@ -383,10 +409,10 @@ class CheckpointService:
             if checkpoint.workspace_id != workspace_id:
                 checkpoint.workspace_id = workspace_id
                 rebound = True
-            if checkpoint.operation_state not in {"applying", "restoring"}:
+            if checkpoint.operation_state not in {"applying", "restoring", "recovery_required"}:
                 continue
             errors: list[str] = []
-            restoring = checkpoint.operation_state == "restoring"
+            restoring = checkpoint.pending_operation == "restore" and bool(checkpoint.pending_paths)
             pending_paths = set(checkpoint.pending_paths or [item.path for item in checkpoint.files])
             pending_files = [item for item in checkpoint.files if item.path in pending_paths]
             for item in pending_files:
@@ -416,19 +442,26 @@ class CheckpointService:
                 checkpoint.operation_state = "recovery_required"
                 checkpoint.recovery_errors = errors
             elif restoring:
-                checkpoint.operation_state = "restored"
+                restored_paths = set(checkpoint.restored_paths or []) | pending_paths
+                checkpoint.restored_paths = sorted(restored_paths)
+                fully_restored = {item.path for item in checkpoint.files}.issubset(restored_paths)
+                checkpoint.operation_state = "restored" if fully_restored else "applied"
                 checkpoint.recovery_errors = []
                 checkpoint.pending_paths = []
-                self._restored.add(checkpoint.checkpoint_id)
+                checkpoint.pending_operation = None
+                if fully_restored:
+                    self._restored.add(checkpoint.checkpoint_id)
             elif len(pending_files) < len(checkpoint.files):
                 checkpoint.files = [item for item in checkpoint.files if item.path not in pending_paths]
                 checkpoint.operation_state = "applied"
                 checkpoint.recovery_errors = []
                 checkpoint.pending_paths = []
+                checkpoint.pending_operation = None
             else:
                 checkpoint.operation_state = "interrupted_rolled_back"
                 checkpoint.recovery_errors = []
                 checkpoint.pending_paths = []
+                checkpoint.pending_operation = None
             self._persist()
             results.append({"checkpoint_id": checkpoint.checkpoint_id, "task_id": checkpoint.task_id, "operation_state": checkpoint.operation_state, "errors": list(checkpoint.recovery_errors or [])})
         if rebound:

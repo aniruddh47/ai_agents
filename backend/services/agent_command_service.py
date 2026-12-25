@@ -108,15 +108,16 @@ class AgentCommandService:
                 done, _ = await asyncio.wait({communication, cancel_wait}, timeout=command.timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
                 if cancel_wait in done and cancel_event.is_set():
                     await self._terminate(process)
-                    with suppress(asyncio.CancelledError):
-                        await communication
-                    return AgentCommandResult(command=command.command, exit_code=None, stdout="", stderr="Command cancelled", duration_ms=(perf_counter() - started) * 1000, cancelled=True)
+                    stdout, stderr = await communication
+                    decoded_stdout = stdout.decode("utf-8", errors="replace")
+                    decoded_stderr = stderr.decode("utf-8", errors="replace")
+                    return AgentCommandResult(command=command.command, exit_code=None, stdout=decoded_stdout[:self.max_output_chars], stderr=(decoded_stderr or "Command cancelled")[:self.max_output_chars], duration_ms=(perf_counter() - started) * 1000, truncated=len(decoded_stdout) > self.max_output_chars or len(decoded_stderr) > self.max_output_chars, cancelled=True)
                 if communication not in done:
                     await self._terminate(process)
-                    communication.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await communication
-                    return AgentCommandResult(command=command.command, exit_code=None, stdout="", stderr="Approved command timed out", duration_ms=(perf_counter() - started) * 1000, timed_out=True)
+                    stdout, stderr = await communication
+                    decoded_stdout = stdout.decode("utf-8", errors="replace")
+                    decoded_stderr = stderr.decode("utf-8", errors="replace")
+                    return AgentCommandResult(command=command.command, exit_code=None, stdout=decoded_stdout[:self.max_output_chars], stderr=(decoded_stderr or "Approved command timed out")[:self.max_output_chars], duration_ms=(perf_counter() - started) * 1000, truncated=len(decoded_stdout) > self.max_output_chars or len(decoded_stderr) > self.max_output_chars, timed_out=True)
                 stdout, stderr = communication.result()
             except asyncio.CancelledError:
                 await self._terminate(process)

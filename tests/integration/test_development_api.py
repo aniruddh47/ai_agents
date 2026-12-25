@@ -114,6 +114,76 @@ def test_ask_model_prompt_is_rendered_once_from_context_bundle(tmp_path):
     assert {item["source"] for item in bundle_items if item["included"]} >= {"user_request", "conversation", "assembled_context"}
 
 
+def test_ask_surfaces_disabled_provider_as_actionable_service_error(tmp_path, monkeypatch):
+    gateway = ModelGateway(MockProvider(), settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    workspace_id = client.post(
+        "/api/v1/development/workspaces/open",
+        json={"workspace_path": str(tmp_path)},
+    ).json()["workspace_id"]
+
+    async def disabled_provider(*args, **kwargs):
+        raise ProviderError(
+            "Anthropic live calls are disabled",
+            code="live_calls_disabled",
+            category="budget",
+        )
+
+    monkeypatch.setattr(client.app.state.agent_service.loop, "run", disabled_provider)
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-disabled-provider",
+        "task": "Explain what this project does.",
+        "mode": "ask",
+        "workspace_id": workspace_id,
+    })
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "live_calls_disabled"
+    assert "Enable live calls" in response.json()["detail"]["message"]
+
+
+def test_ask_auto_uses_configured_groq_profile(tmp_path):
+    class GroqMockProvider(MockProvider):
+        name = "groq"
+
+    settings = Settings(
+        model_provider="groq",
+        development_agent_provider="groq",
+        development_agent_model="groq",
+        default_model_profile="groq",
+        groq_api_key="configured-for-test",
+        anthropic_cross_provider_fallback=False,
+        model_max_retries=0,
+    )
+    gateway = ModelGateway(GroqMockProvider(response_text="b.py explanation"), settings=settings)
+    client = TestClient(create_app(
+        settings=settings,
+        gateway=gateway,
+        conversation_db_path=tmp_path / "conversations.sqlite3",
+    ))
+
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-auto-groq-profile",
+        "task": "Explain what b.py does.",
+        "mode": "ask",
+        "model_profile": "auto",
+    })
+    new_chat_response = client.post("/api/v1/development/chat", json={
+        "task_id": "ask-auto-groq-profile-new-chat",
+        "task": "Explain what b.py does in a new chat.",
+        "mode": "ask",
+        "model_profile": "auto",
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["provider"] == "groq"
+    assert response.json()["model_used"] == "openai/gpt-oss-20b"
+    assert response.json()["answer"] == "b.py explanation"
+    assert new_chat_response.status_code == 200, new_chat_response.text
+    assert new_chat_response.json()["provider"] == "groq"
+    assert new_chat_response.json()["model_used"] == "openai/gpt-oss-20b"
+
+
 def test_ask_prompt_preserves_latin_script_for_hinglish_request(tmp_path):
     provider = MockProvider(response_text="Roman script answer")
     gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
@@ -408,6 +478,142 @@ def test_mantis_blocks_unavailable_modes(mock_gateway):
     assert response.status_code == 501
 
 
+def test_chat_executes_git_inspection_and_preserves_working_tree(mock_gateway, tmp_path):
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Mantis Test")
+    (tmp_path / "main.py").write_text("BASE = 1\n", encoding="utf-8")
+    git("add", "main.py")
+    git("commit", "-m", "initial state")
+    git("switch", "-c", "feature/chat")
+    (tmp_path / "feature.py").write_text("FEATURE = True\n", encoding="utf-8")
+    git("add", "feature.py")
+    git("commit", "-m", "add feature")
+    git("switch", "main")
+    (tmp_path / "main.py").write_text("STAGED = 2\n", encoding="utf-8")
+    git("add", "main.py")
+    (tmp_path / "main.py").write_text("UNSTAGED = 3\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("untracked note\n", encoding="utf-8")
+    before = git("status", "--porcelain=v1")
+
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "git-chat-inspection", "workspace_id": workspace_id, "mode": "ask",
+        "task": "Check current Git branch and working tree status, show staged and unstaged changes and diff statistics, list branches and recent commits, and compare branches main and feature/chat.",
+    })
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert response.json()["metadata"]["execution"] == "git_service"
+    assert "Current branch: main" in answer
+    assert "Local branches:" in answer
+    assert "feature/chat" in answer
+    assert "* main" in answer
+    assert "staged and changed: main.py" in answer
+    assert "untracked: notes.txt" in answer
+    assert "STAGED = 2" in answer
+    assert "UNSTAGED = 3" in answer
+    assert "Recent commits:" in answer
+    assert "initial state" in answer
+    assert "Branch comparison (main...feature/chat)" in answer
+    assert "feature.py" in answer
+    assert mock_gateway.provider.calls == []
+    assert git("status", "--porcelain=v1") == before
+
+
+def test_chat_git_inspection_reports_invalid_repository(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "git-chat-not-repo", "workspace_id": workspace_id, "mode": "ask", "task": "Check Git status",
+    })
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "not_git_repo"
+
+
+def test_code_quality_scan_api_returns_workspace_findings_without_editing_files(mock_gateway, tmp_path):
+    py_file = tmp_path / "unused.py"
+    js_file = tmp_path / "unused.js"
+    py_source = "import json as unused_json\nvalue = 1\n"
+    js_source = "import { used, missing as unusedName } from './module.js';\nconsole.log(used);\n"
+    py_file.write_text(py_source, encoding="utf-8")
+    js_file.write_text(js_source, encoding="utf-8")
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+
+    response = client.post(f"/api/v1/development/workspaces/{workspace_id}/code-quality/scan")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["complete"] is True
+    assert payload["files_scanned"] == 2
+    assert {(item["path"], item["local_name"]) for item in payload["unused_imports"]} == {
+        ("unused.py", "unused_json"), ("unused.js", "unusedName"),
+    }
+    assert payload["unused_imports"][0]["line"] == 1
+    assert "Consider removing" in payload["unused_imports"][0]["recommendation"]
+    assert py_file.read_text(encoding="utf-8") == py_source
+    assert js_file.read_text(encoding="utf-8") == js_source
+
+
+@pytest.mark.parametrize("task", [
+    "Show recent commits",
+    "Retrieve the latest 10 commits",
+    "Show Git commit history",
+    "List the last 10 commits",
+])
+def test_chat_commit_history_phrasings_execute_git_history(mock_gateway, tmp_path, task):
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Mantis Test"], cwd=tmp_path, check=True)
+    (tmp_path / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "main.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "history fixture"], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "git-chat-history-phrasing", "workspace_id": workspace_id, "mode": "ask", "task": task,
+    })
+
+    assert response.status_code == 200
+    assert response.json()["metadata"]["task_kind"] == "git_inspection"
+    assert "history" in response.json()["metadata"]["git_operations"]
+    assert "history fixture" in response.json()["answer"]
+    assert mock_gateway.provider.calls == []
+
+
+@pytest.mark.parametrize("message", [
+    "check git status",
+    "show repository status",
+    "check working tree status",
+])
+def test_chat_repository_status_does_not_require_persisted_agent_task(mock_gateway, message):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    response = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "repository-status", "task": message, "mode": "ask"},
+    )
+    assert response.status_code == 200
+    assert response.json()["metadata"].get("control", "none") == "none"
+    assert "persisted task" not in response.json()["answer"].lower()
+
+
+def test_chat_unknown_agent_status_id_returns_safe_message(mock_gateway):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    response = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "unknown-status-task", "task": "What is the status of my running task?", "mode": "ask"},
+    )
+    assert response.status_code == 200
+    assert response.json()["metadata"]["control"] == "status"
+    assert "could not find an active task" in response.json()["answer"].lower()
+    assert "persisted task" not in response.json()["answer"].lower()
+
+
 def test_edit_mode_does_not_turn_chat_into_a_file_change(mock_gateway, tmp_path):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
@@ -452,6 +658,42 @@ def test_mantis_stream_run_returns_live_output_and_exit(mock_gateway, tmp_path):
     assert events[-1]["status"] == "success"
 
 
+def test_mantis_stream_run_preserves_both_streams_exit_code_and_workspace_cwd(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    original_content = "# original workspace file must not be overwritten by execution\n"
+    (tmp_path / "main.py").write_text(original_content, encoding="utf-8")
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    content = (
+        "import os, sys, time\n"
+        "print('cwd=' + os.getcwd(), flush=True)\n"
+        "print('stdout-first', flush=True)\n"
+        "print('stderr-result', file=sys.stderr, flush=True)\n"
+        "time.sleep(0.15)\n"
+        "print('stdout-final', flush=True)\n"
+        "sys.exit(7)\n"
+    )
+    with client.websocket_connect(f"/api/v1/development/workspaces/{workspace_id}/run/stream") as socket:
+        socket.send_text(json.dumps({"path": "main.py", "content": content}))
+        events = []
+        for _ in range(20):
+            event = json.loads(socket.receive_text())
+            events.append(event)
+            if event.get("type") == "exit":
+                break
+    streams = {
+        channel: "".join(event["data"] for event in events if event.get("type") == "output" and event.get("channel") == channel)
+        for channel in ("stdout", "stderr")
+    }
+    assert f"cwd={tmp_path.resolve()}" in streams["stdout"]
+    assert "stdout-first" in streams["stdout"]
+    assert "stdout-final" in streams["stdout"]
+    assert "stderr-result" in streams["stderr"]
+    assert events[-1]["type"] == "exit"
+    assert events[-1]["status"] == "error"
+    assert events[-1]["exit_code"] == 7
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == original_content
+
+
 def test_mantis_stream_run_accepts_stdin(mock_gateway, tmp_path):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     (tmp_path / "main.py").write_text("value = input('Value: ')\nprint(f'got={value}', flush=True)\n", encoding="utf-8")
@@ -489,13 +731,33 @@ def test_mantis_configured_task_streams_output(mock_gateway, tmp_path):
     assert events[-1]["status"] == "success"
 
 
+def test_mantis_configured_task_reports_invalid_command_output_and_exit_code(mock_gateway, tmp_path):
+    (tmp_path / ".mantis").mkdir()
+    (tmp_path / ".mantis" / "tasks.json").write_text(json.dumps({"tasks": [{"label": "Invalid Python task", "command": "python", "args": ["-c", "this is invalid python"]}]}), encoding="utf-8")
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    with client.websocket_connect(f"/api/v1/development/workspaces/{workspace_id}/tasks/run") as socket:
+        socket.send_text(json.dumps({"task": "Invalid Python task"}))
+        events = []
+        for _ in range(20):
+            event = json.loads(socket.receive_text())
+            events.append(event)
+            if event.get("type") == "exit":
+                break
+    stderr = "".join(event["data"] for event in events if event.get("type") == "output" and event.get("channel") == "stderr")
+    assert "SyntaxError" in stderr
+    assert events[-1]["type"] == "exit"
+    assert events[-1]["status"] == "error"
+    assert events[-1]["exit_code"] != 0
+
+
 def test_mantis_stream_run_stops_a_timeout(mock_gateway, tmp_path):
-    (tmp_path / "main.py").write_text("while True: pass", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print('output-before-timeout', flush=True)\nwhile True: pass", encoding="utf-8")
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     client.app.state.execution_service.timeout_seconds = 0.2
     workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
     with client.websocket_connect(f"/api/v1/development/workspaces/{workspace_id}/run/stream") as socket:
-        socket.send_text(json.dumps({"path": "main.py", "content": "while True: pass"}))
+        socket.send_text(json.dumps({"path": "main.py", "content": "print('output-before-timeout', flush=True)\nwhile True: pass"}))
         events = []
         for _ in range(6):
             event = json.loads(socket.receive_text())
@@ -503,6 +765,7 @@ def test_mantis_stream_run_stops_a_timeout(mock_gateway, tmp_path):
             if event.get("type") == "exit":
                 break
     assert any(event["type"] == "timeout" for event in events)
+    assert any(event.get("type") == "output" and "output-before-timeout" in event.get("data", "") for event in events)
     assert events[-1]["type"] == "exit"
     assert events[-1]["status"] == "stopped"
 
@@ -603,6 +866,20 @@ class StructuredEditGateway:
                 }],
             },
             usage=TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+            latency_ms=1,
+        )
+
+
+class MultiDraftGateway:
+    async def complete(self, messages, **kwargs):
+        return ModelResponse(
+            model_used="openai/gpt-oss-20b",
+            content="{}",
+            structured_data={"summary": "Update both files", "changes": [
+                {"path": "main.py", "change_type": "modify", "proposed_content": "print('generated main')\n", "explanation": "Main draft"},
+                {"path": "secondary.py", "change_type": "modify", "proposed_content": "print('generated secondary')\n", "explanation": "Secondary draft"},
+            ]},
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=12, total_tokens=22),
             latency_ms=1,
         )
 
@@ -760,6 +1037,216 @@ def test_mantis_edit_proposal_requires_approval_and_supports_undo(tmp_path):
     undone = client.post("/api/v1/development/edit/edit-1/undo", json={})
     assert undone.status_code == 200
     assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('original')"
+
+
+def _open_edit_workspace(client, tmp_path, title="Draft editing"):
+    opened = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path), "trusted": True})
+    assert opened.status_code == 200, opened.text
+    workspace_id = opened.json()["workspace_id"]
+    created = client.post("/api/v1/development/conversations", json={"title": title, "workspace_id": workspace_id})
+    assert created.status_code == 200, created.text
+    return workspace_id, created.json()["conversation_id"]
+
+
+def test_new_chat_edit_uses_latest_file_content_from_previous_chat(tmp_path):
+    class TwoChatBackgroundGateway:
+        async def complete(self, messages, **kwargs):
+            request_text = " ".join(str(message.get("content", "")) for message in messages).lower()
+            content = "background = 'white'\n" if "white" in request_text else "background = 'black'\n"
+            return ModelResponse(
+                model_used="openai/gpt-oss-20b",
+                content="{}",
+                structured_data={"summary": "Change background", "changes": [{
+                    "path": "b.py", "change_type": "modify", "proposed_content": content,
+                    "explanation": "Change the background color",
+                }]},
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+                latency_ms=1,
+            )
+
+    original = "background = 'gray'\n"
+    file_path = tmp_path / "b.py"
+    file_path.write_text(original, encoding="utf-8", newline="")
+    client = TestClient(create_app(settings=Settings(), gateway=TwoChatBackgroundGateway()))
+    workspace_id, first_conversation = _open_edit_workspace(client, tmp_path, "Chat 1")
+    first = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "background-chat-one", "workspace_id": workspace_id,
+        "conversation_id": first_conversation, "task": "Update output to make the background black", "current_file": "b.py",
+    })
+    assert first.status_code == 200, first.text
+    assert first.json()["changes"][0]["original_content"] == original
+    accepted = client.post("/api/v1/development/edit/background-chat-one/apply", json={
+        "paths": [], "proposal_id": first.json()["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": first_conversation,
+    })
+    assert accepted.status_code == 200, accepted.text
+    assert file_path.read_text(encoding="utf-8") == "background = 'black'\n"
+
+    second_conversation = client.post("/api/v1/development/conversations", json={
+        "title": "Chat 2", "workspace_id": workspace_id,
+    }).json()["conversation_id"]
+    second = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "background-chat-two", "workspace_id": workspace_id,
+        "conversation_id": second_conversation, "task": "Update output to make the background white", "current_file": "b.py",
+    })
+    assert second.status_code == 200, second.text
+    assert second.json()["changes"][0]["original_content"] == "background = 'black'\n"
+    applied = client.post("/api/v1/development/edit/background-chat-two/apply", json={
+        "paths": [], "proposal_id": second.json()["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": second_conversation,
+    })
+    assert applied.status_code == 200, applied.text
+    assert file_path.read_text(encoding="utf-8") == "background = 'white'\n"
+
+
+def test_edit_proposal_draft_updates_preview_and_accepts_latest_exact_content(tmp_path):
+    original = "print('original')\n"
+    file_path = tmp_path / "main.py"
+    file_path.write_text(original, encoding="utf-8", newline="")
+    client = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway()))
+    workspace_id, conversation_id = _open_edit_workspace(client, tmp_path)
+    proposed = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "draft-single", "workspace_id": workspace_id, "conversation_id": conversation_id,
+        "task": "Update output", "current_file": "main.py",
+    })
+    assert proposed.status_code == 200, proposed.text
+    proposal = proposed.json()
+    assert proposal["changes"][0]["original_content"] == original
+
+    edited = "def answer():\n    return 'edited by reviewer'\n"
+    update = client.put("/api/v1/development/edit/draft-single/draft/main.py", json={
+        "proposed_content": edited, "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert update.status_code == 200, update.text
+    assert update.json()["changes"][0]["proposed_content"] == edited
+    assert update.json()["changes"][0]["original_content"] == original
+    assert file_path.read_text(encoding="utf-8") == original
+    preview = client.get("/api/v1/development/edit/draft-single/preview/main.py", params={
+        "workspace_id": workspace_id, "conversation_id": conversation_id, "proposal_id": proposal["change_set_id"],
+    })
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["original_content"] == original
+    assert preview.json()["proposed_content"] == edited
+
+    applied = client.post("/api/v1/development/edit/draft-single/apply", json={
+        "paths": ["main.py"], "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert applied.status_code == 200, applied.text
+    assert file_path.read_text(encoding="utf-8") == edited
+
+
+def test_edit_multiple_proposal_drafts_and_reject_without_source_changes(tmp_path):
+    original = {"main.py": "print('main original')\n", "secondary.py": "print('secondary original')\n"}
+    for path, content in original.items(): (tmp_path / path).write_text(content, encoding="utf-8", newline="")
+    client = TestClient(create_app(settings=Settings(), gateway=MultiDraftGateway()))
+    workspace_id, conversation_id = _open_edit_workspace(client, tmp_path)
+    proposed = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "draft-multiple", "workspace_id": workspace_id, "conversation_id": conversation_id,
+        "task": "Update both outputs", "current_file": "main.py",
+    })
+    assert proposed.status_code == 200, proposed.text
+    proposal = proposed.json()
+    edited = {"main.py": "print('edited main')\n", "secondary.py": "print('edited secondary')\n"}
+    for path, content in edited.items():
+        update = client.put(f"/api/v1/development/edit/draft-multiple/draft/{path}", json={
+            "proposed_content": content, "proposal_id": proposal["change_set_id"],
+            "workspace_id": workspace_id, "conversation_id": conversation_id,
+        })
+        assert update.status_code == 200, update.text
+        assert update.json()["changes"][[item["path"] for item in update.json()["changes"]].index(path)]["proposed_content"] == content
+        assert (tmp_path / path).read_text(encoding="utf-8") == original[path]
+        preview = client.get(f"/api/v1/development/edit/draft-multiple/preview/{path}", params={
+            "workspace_id": workspace_id, "conversation_id": conversation_id,
+            "proposal_id": proposal["change_set_id"],
+        })
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["original_content"] == original[path]
+        assert preview.json()["proposed_content"] == content
+    rejected = client.post("/api/v1/development/edit/draft-multiple/reject", json={
+        "paths": [], "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert rejected.status_code == 200, rejected.text
+    assert {path: (tmp_path / path).read_text(encoding="utf-8") for path in original} == original
+
+    accepted = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "draft-multiple-accept", "workspace_id": workspace_id, "conversation_id": conversation_id,
+        "task": "Update both outputs again", "current_file": "main.py",
+    })
+    assert accepted.status_code == 200, accepted.text
+    accepted_proposal = accepted.json()
+    for path, content in edited.items():
+        update = client.put(f"/api/v1/development/edit/draft-multiple-accept/draft/{path}", json={
+            "proposed_content": content, "proposal_id": accepted_proposal["change_set_id"],
+            "workspace_id": workspace_id, "conversation_id": conversation_id,
+        })
+        assert update.status_code == 200, update.text
+    applied = client.post("/api/v1/development/edit/draft-multiple-accept/apply", json={
+        "paths": ["main.py", "secondary.py"], "proposal_id": accepted_proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert applied.status_code == 200, applied.text
+    assert {path: (tmp_path / path).read_text(encoding="utf-8") for path in original} == edited
+
+    partial_undo = client.post("/api/v1/development/edit/draft-multiple-accept/undo", json={
+        "paths": ["main.py"], "proposal_id": accepted_proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert partial_undo.status_code == 200, partial_undo.text
+    partial_states = {change["path"]: change["status"] for change in partial_undo.json()["changes"]}
+    assert partial_states == {"main.py": "undone", "secondary.py": "applied"}
+    assert (tmp_path / "main.py").read_text(encoding="utf-8") == original["main.py"]
+    assert (tmp_path / "secondary.py").read_text(encoding="utf-8") == edited["secondary.py"]
+
+    full_undo = client.post("/api/v1/development/edit/draft-multiple-accept/undo", json={
+        "paths": [], "proposal_id": accepted_proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert full_undo.status_code == 200, full_undo.text
+    assert full_undo.json()["status"] == "undone"
+    assert {path: (tmp_path / path).read_text(encoding="utf-8") for path in original} == original
+
+
+def test_edit_proposal_draft_rejects_stale_invalid_and_mismatched_updates(tmp_path):
+    file_path = tmp_path / "main.py"
+    file_path.write_text("print('original')\n", encoding="utf-8", newline="")
+    client = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway()))
+    workspace_id, conversation_id = _open_edit_workspace(client, tmp_path)
+    proposed = client.post("/api/v1/development/edit/propose", json={
+        "task_id": "draft-stale", "workspace_id": workspace_id, "conversation_id": conversation_id,
+        "task": "Update output", "current_file": "main.py",
+    })
+    assert proposed.status_code == 200, proposed.text
+    proposal = proposed.json()
+    unchanged = client.put("/api/v1/development/edit/draft-stale/draft/main.py", json={
+        "proposed_content": "bad\x00draft", "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert unchanged.status_code == 422
+    mismatch = client.put("/api/v1/development/edit/draft-stale/draft/main.py", json={
+        "proposed_content": "edited", "proposal_id": "wrong-proposal",
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert mismatch.status_code == 409
+    unchanged_preview = client.get("/api/v1/development/edit/draft-stale/preview/main.py", params={
+        "workspace_id": workspace_id, "conversation_id": conversation_id, "proposal_id": proposal["change_set_id"],
+    })
+    assert unchanged_preview.status_code == 200
+    assert unchanged_preview.json()["proposed_content"] == proposal["changes"][0]["proposed_content"]
+    file_path.write_text("print('changed outside Mantis')\n", encoding="utf-8")
+    stale = client.put("/api/v1/development/edit/draft-stale/draft/main.py", json={
+        "proposed_content": "edited", "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert stale.status_code == 409
+    apply = client.post("/api/v1/development/edit/draft-stale/apply", json={
+        "paths": ["main.py"], "proposal_id": proposal["change_set_id"],
+        "workspace_id": workspace_id, "conversation_id": conversation_id,
+    })
+    assert apply.status_code == 409
+    assert file_path.read_text(encoding="utf-8") == "print('changed outside Mantis')\n"
 
 
 def test_mantis_agent_mode_inspects_and_waits_for_approval(tmp_path):

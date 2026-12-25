@@ -8,7 +8,6 @@ import re
 import shutil
 from pathlib import Path
 from urllib.parse import urlparse
-from pathlib import Path
 
 from backend.agents.development.schemas import ProposedChange
 from backend.services.checkpoint_service import CheckpointService, content_hash
@@ -42,6 +41,10 @@ class GitService:
             and not key.upper().endswith("_TOKEN")
         }
         env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
+        # Git normally searches parent directories when the opened workspace
+        # is nested inside a repository. Stop at the workspace's parent so a
+        # trusted subfolder cannot expose or mutate its containing repository.
+        env["GIT_CEILING_DIRECTORIES"] = str(root.parent)
         process = await asyncio.create_subprocess_exec(
             git,
             "-C",
@@ -120,6 +123,29 @@ class GitService:
         code, output = await self._run(workspace_id, *args)
         if code != 0:
             raise GitServiceError("Unable to read Git diff", code="git_operation_failed")
+        return output
+
+    async def diff_stat(self, workspace_id: str, scope: str = "working") -> str:
+        if scope not in {"working", "staged", "head"}:
+            raise GitServiceError("Unsupported diff scope", code="invalid_git_argument")
+        args = ["diff", "--stat", "--no-ext-diff", "--no-color"]
+        if scope == "staged":
+            args.append("--cached")
+        elif scope == "head":
+            args.append("HEAD")
+        code, output = await self._run(workspace_id, *args)
+        if code != 0:
+            raise GitServiceError("Unable to read Git diff statistics", code="git_operation_failed")
+        return output
+
+    async def compare_branches(self, workspace_id: str, base: str, target: str) -> str:
+        self._validate_ref(base)
+        self._validate_ref(target)
+        code, output = await self._run(
+            workspace_id, "diff", "--stat", "--no-ext-diff", "--no-color", f"{base}...{target}"
+        )
+        if code != 0:
+            raise GitServiceError("Unable to compare Git branches", code="git_operation_failed")
         return output
 
     async def stage(self, workspace_id: str, paths: list[str]) -> str:

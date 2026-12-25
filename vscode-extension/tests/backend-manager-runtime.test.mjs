@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { test } from "node:test";
 import { build } from "esbuild";
@@ -156,6 +157,68 @@ test("production BackendManager starts, authenticates, registers, retries and cl
     await manager.stop();
     delete globalThis.__mantisConfig;
   }
+});
+
+test("MantisClient keeps HTTP errors distinct from an unavailable backend", async (t) => {
+  const clientBundle = await loadProductionModule(join(extensionRoot, "src", "client", "mantisClient.ts"));
+  t.after(() => clientBundle.cleanup());
+  const { MantisClient, BackendResponseError, BackendUnavailableError } = clientBundle.module;
+  const output = outputCollector();
+  const server = createHttpServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/session") {
+      response.end(JSON.stringify({ token: "test-session" }));
+      return;
+    }
+    response.statusCode = 503;
+    response.end(JSON.stringify({ detail: { code: "provider_unavailable", message: "Provider is unavailable." } }));
+  });
+  await new Promise((resolveListen, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolveListen); });
+  t.after(() => new Promise((resolveClose) => server.close(resolveClose)));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const responseClient = new MantisClient(() => `http://127.0.0.1:${address.port}`, output);
+  await assert.rejects(
+    () => responseClient.chat({ task_id: "http-error", task: "inspect Git", mode: "ask" }),
+    (error) => error instanceof BackendResponseError && error.status === 503 && /Provider is unavailable/.test(error.message),
+  );
+  const unavailableUrl = `http://127.0.0.1:${await availablePort()}`;
+  const unavailableClient = new MantisClient(() => unavailableUrl, output);
+  await assert.rejects(
+    () => unavailableClient.chat({ task_id: "network-error", task: "inspect Git", mode: "ask" }),
+    (error) => error instanceof BackendUnavailableError,
+  );
+});
+
+test("MantisClient saves an edited proposal draft through the scoped Edit endpoint", async (t) => {
+  const bundle = await loadProductionModule(join(extensionRoot, "src", "client", "mantisClient.ts"));
+  t.after(() => bundle.cleanup());
+  const { MantisClient } = bundle.module;
+  let requestData;
+  const server = createHttpServer(async (request, response) => {
+    if (request.url === "/api/v1/session") {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ token: "draft-session" }));
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requestData = { method: request.method, url: request.url, token: request.headers["x-development-token"], body: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ task_id: "draft-task", changes: [] }));
+  });
+  await new Promise((resolveListen, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolveListen); });
+  t.after(() => new Promise((resolveClose) => server.close(resolveClose)));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new MantisClient(() => `http://127.0.0.1:${address.port}`, outputCollector());
+  await client.updateEditDraft("draft-task", "src/my file.ts", { change_set_id: "proposal-1", task_id: "draft-task", workspace_id: "workspace-1", conversation_id: "conversation-1", instruction: "edit", summary: "draft", status: "pending", changes: [] }, "export const value = 2;\n");
+  assert.equal(requestData.method, "PUT");
+  assert.equal(requestData.url, "/api/v1/development/edit/draft-task/draft/src/my%20file.ts");
+  assert.equal(requestData.token, "draft-session");
+  assert.equal(requestData.body.proposal_id, "proposal-1");
+  assert.equal(requestData.body.workspace_id, "workspace-1");
+  assert.equal(requestData.body.proposed_content, "export const value = 2;\n");
 });
 
 test("production BackendManager fails bounded startup and can retry", async (t) => {

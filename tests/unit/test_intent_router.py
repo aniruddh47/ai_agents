@@ -43,6 +43,50 @@ async def test_router_detects_hinglish_written_in_latin_script():
     router = IntentRouter()
     decision = await router.classify("Terminal mein yeh error kyun aaya?")
     assert decision.language == "hinglish"
+@pytest.mark.parametrize("message", [
+    "check git status",
+    "show repository status",
+    "check working tree status",
+    "Check the current Git branch and working tree status.",
+    "Show the staged diff and unstaged diff statistics",
+    "List recent commits and summarize changed files",
+    "Show recent commits",
+    "Retrieve the latest 10 commits",
+    "Show Git commit history",
+    "List the last 10 commits",
+    "Compare branches main and feature/login",
+    "List Git branches",
+    "Show local branches",
+    "Show staged and unstaged changes",
+    "Show unstaged and staged changes",
+])
+async def test_repository_status_is_not_agent_task_status(message):
+    decision = await IntentRouter().classify(message, use_model=False)
+    assert decision.intent == "question"
+    assert decision.control == "none"
+    assert decision.task_kind == "git_inspection"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [
+    "What is the status of my running task?",
+    "How is my task progressing?",
+])
+async def test_explicit_task_status_remains_agent_task_status(message):
+    decision = await IntentRouter().classify(message, use_model=False)
+    assert decision.intent == "question"
+    assert decision.control == "status"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [
+    "Create a Git branch named feature/login",
+    "Commit the staged changes",
+    "Stage the modified files",
+])
+async def test_git_mutations_are_not_misreported_as_inspection(message):
+    decision = await IntentRouter().classify(message, use_model=False)
+    assert decision.task_kind != "git_inspection"
 
 
 @pytest.mark.asyncio

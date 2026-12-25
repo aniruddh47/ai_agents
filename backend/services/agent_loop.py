@@ -36,7 +36,7 @@ MAX_LIST_FILES = 300
 
 SYSTEM_PROMPT = SHARED_SYSTEM_PROMPT + """
 
-Tools: list_files, search_code, search_symbols, read_file, edit_file, create_file, delete_file, run_command, finish.
+Tools: list_files, search_code, search_symbols, read_file, git_status, git_branches, git_diff, git_diff_stat, git_log, git_compare, edit_file, create_file, run_command, finish.
 
 Rules:
 1. Explore before editing. Use list_files / search_code / read_file. Never guess file contents.
@@ -116,8 +116,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "git_status",
+            "description": "Read the current branch, ahead/behind counts, and staged, unstaged, untracked, or conflicted workspace files. Never changes repository state.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_branches",
+            "description": "List local Git branches and identify the current branch. Never changes repository state.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "git_diff",
-            "description": "Read the authorized workspace Git diff without changing files.",
+            "description": "Read the authorized workspace Git diff without changing files. Use working for unstaged changes, staged for the index, or head for all changes against HEAD.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -130,9 +146,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "git_diff_stat",
+            "description": "Read changed-file and insertion/deletion statistics for a Git diff without changing files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"scope": {"type": "string", "enum": ["working", "staged", "head"]}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "git_log",
             "description": "Read recent Git commit history without changing files.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_compare",
+            "description": "Compare two local Git refs with a read-only three-dot diff summary.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "base": {"type": "string", "description": "Base branch or commit ref"},
+                    "target": {"type": "string", "description": "Target branch or commit ref"},
+                },
+                "required": ["base", "target"],
+            },
         },
     },
     {
@@ -463,7 +505,7 @@ class AgentLoop:
                             )
                     elif name == "update_plan":
                         result = self._update_plan(args, checklist)
-                    elif name in {"git_diff", "git_log"}:
+                    elif name in {"git_status", "git_branches", "git_diff", "git_diff_stat", "git_log", "git_compare"}:
                         result = await self._dispatch_git(name, args, workspace_id, progress)
                     elif name == "run_command":
                         try:
@@ -557,10 +599,12 @@ class AgentLoop:
         preferred evidence-gathering path explicit and reduces speculative
         calls. Read-only workflows never receive write or command tools.
         """
-        read_only = {"list_files", "search_code", "search_symbols", "read_file", "git_diff", "git_log", "ask_user", "update_plan", "finish"}
+        read_only = {"list_files", "search_code", "search_symbols", "read_file", "git_status", "git_branches", "git_diff", "git_diff_stat", "git_log", "git_compare", "ask_user", "update_plan", "finish"}
         names = [item["function"]["name"] for item in TOOL_SCHEMAS]
         text = task.casefold()
-        if any(marker in text for marker in ("bug", "error", "failing", "problem", "not working", "issue")):
+        if any(marker in text for marker in ("git", "repository status", "working tree", "branch", "staged diff", "unstaged diff", "recent commits")):
+            preferred = ["git_status", "git_branches", "git_diff", "git_diff_stat", "git_log", "git_compare", "finish"]
+        elif any(marker in text for marker in ("bug", "error", "failing", "problem", "not working", "issue")):
             preferred = ["search_code", "search_symbols", "read_file", "git_diff", "list_files", "update_plan", "edit_file", "run_command", "finish"]
         elif any(marker in text for marker in ("where", "explain", "what", "review", "analyze", "kya", "kaise")):
             preferred = ["search_symbols", "search_code", "read_file", "list_files", "git_diff", "git_log", "finish"]
@@ -804,11 +848,26 @@ class AgentLoop:
         if self.git_service is None:
             return {"error": "Git read tools are unavailable for this workflow."}
         try:
+            if name == "git_status":
+                progress.append("Reading Git status")
+                return await self.git_service.status(workspace_id)
+            if name == "git_branches":
+                progress.append("Listing local Git branches")
+                return await self.git_service.branches(workspace_id)
             if name == "git_diff":
                 path = str(args.get("path", "")).strip() or None
                 scope = str(args.get("scope", "working"))
                 progress.append("Reading Git diff")
                 return {"diff": redact_secrets((await self.git_service.diff(workspace_id, path, scope))[:MAX_TOOL_CHARS])}
+            if name == "git_diff_stat":
+                scope = str(args.get("scope", "working"))
+                progress.append("Reading Git diff statistics")
+                return {"statistics": (await self.git_service.diff_stat(workspace_id, scope))[:MAX_TOOL_CHARS]}
+            if name == "git_compare":
+                base = str(args.get("base", "")).strip()
+                target = str(args.get("target", "")).strip()
+                progress.append(f"Comparing Git refs {base} and {target}")
+                return {"comparison": (await self.git_service.compare_branches(workspace_id, base, target))[:MAX_TOOL_CHARS]}
             progress.append("Reading Git history")
             return {"commits": (await self.git_service.history(workspace_id, limit=20))[:20]}
         except Exception as exc:

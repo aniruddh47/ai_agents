@@ -37,7 +37,20 @@ test("extension uses the real session and development chat contracts", () => {
   assert.match(clientSource, /\/api\/v1\/development\/chat/);
   assert.match(clientSource, /X-Development-Token/);
   assert.match(clientSource, /workspace_path/);
+  assert.match(clientSource, /\/code-quality\/scan/);
+  assert.match(viewSource, /codeQualityScan/);
+  assert.match(appSource, /Exact duplicate blocks/);
+  assert.match(appSource, /Similar functions/);
+  assert.match(appSource, /Unused imports/);
   assert.match(extensionSource, /registerWebviewViewProvider/);
+});
+
+test("Copilot fallback is reserved for transport failures and backend errors remain visible", () => {
+  assert.match(clientSource, /class BackendUnavailableError/);
+  assert.match(clientSource, /class BackendResponseError/);
+  assert.match(clientSource, /throw new BackendResponseError\(response\.status/);
+  assert.match(viewSource, /if \(!\(backendError instanceof BackendUnavailableError\)\) throw backendError/);
+  assert.doesNotMatch(viewSource, /Usage data is unavailable while the backend is disconnected/);
 });
 
 test("managed backend is loopback-only, owned, and offline-safe", () => {
@@ -59,11 +72,16 @@ test("Edit Mode is wired through authenticated proposals and native read-only di
   assert.match(viewSource, /document\.version !== captured\.version/);
   assert.match(viewSource, /preview\.closeProposal/);
   assert.match(viewSource, /getEditPreview/);
+  assert.match(clientSource, /updateEditDraft/);
+  assert.match(clientSource, /\/draft\/\$\{encodedPath\}/);
+  assert.match(viewSource, /this\.client\.updateEditDraft/);
+  assert.match(viewSource, /this\.preview\.show\(updated\.change_set_id/);
   assert.match(previewSource, /registerTextDocumentContentProvider\("mantis-edit-preview"/);
   assert.match(previewSource, /executeCommand\("vscode\.diff"/);
   assert.match(appSource, /Review before files change/);
   assert.match(appSource, /Accept All/);
   assert.match(appSource, /Reject All/);
+  assert.match(appSource, /Save draft and refresh diff/);
   assert.match(appSource, /insertAt = index \+ 1/);
   assert.match(appSource, /No files were modified\./);
 });
@@ -77,6 +95,13 @@ test("proposal cards have one heading, actionable dependencies, and a compact ap
   assert.match(appSource, /Reject All/);
   assert.match(appSource, /aria-label=\{`Accept \$\{change\.path\}`\}/);
   assert.match(appSource, /proposal-dependencies/);
+});
+
+test("multi-file proposals support reverting one file or every applied file", () => {
+  assert.match(appSource, /send\("undo", change\.path\)/);
+  assert.match(appSource, /Revert all applied files/);
+  assert.match(viewSource, /decideEdit\(proposal\.task_id, "undo", proposal, paths\)/);
+  assert.match(clientSource, /paths: paths \?\? \[\]/);
 });
 
 test("pending Mantis diffs close on decision without closing historical or unrelated diffs", () => {

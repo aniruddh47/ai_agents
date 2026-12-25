@@ -72,13 +72,15 @@ from backend.agents.development.schemas import (
     CommandRecord,
     CommandRequestPayload,
     CommandApprovalRequest,
+    EditDraftRequest,
 )
-from backend.core.exceptions import FrameworkError
+from backend.core.exceptions import FrameworkError, ProviderError
 from backend.core.config import ModelProfile, get_model_catalog
 from backend.core.schemas import TaskRequest
 from backend.core.security import redact_secrets
 from backend.agents.development.prompts import system_prompt_for_language
 from backend.services.code_runner import CodeRunnerError
+from backend.services.code_quality_service import CodeQualityScanResult
 from backend.services.execution_service import ExecutionError
 from backend.services.task_service import TaskService
 from backend.services.git_service import GitServiceError
@@ -281,6 +283,21 @@ def _raise_http(exc: FrameworkError) -> None:
     raise HTTPException(status_code=error_status, detail={"code": code, "message": str(exc)}) from exc
 
 
+def _raise_provider_http(exc: ProviderError) -> None:
+    code = getattr(exc, "code", "provider_unavailable")
+    message = str(exc)
+    if code == "live_calls_disabled":
+        message = "Anthropic live calls are disabled. Enable live calls and configure an approved spending budget to use this provider."
+    elif code == "missing_api_key":
+        message = "Anthropic credentials are not configured. Set ANTHROPIC_API_KEY before using this provider."
+    elif code == "zero_spending_authorization":
+        message = "Anthropic spending authorization is zero. Configure positive request, session, daily, and total limits before using this provider."
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"code": code, "message": message},
+    ) from exc
+
+
 def _model_error_code(exc: Exception, default: str) -> str:
     message = str(exc)
     if "all_approved_models_unavailable" in message:
@@ -298,16 +315,106 @@ def _resolve_model_profile(request: Request, requested: str | None, task: str, *
             resolver = getattr(gateway, "resolve_profile", None)
             selected = resolver(requested_value, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else requested_value
             return selected, {**decision.metadata(), "selected_model": selected, "routing_reason": f"Explicit model selection: {selected}."}
-        if requested_value == "auto" and intent == "question" and task_kind in {None, "question"} and "groq" in getattr(getattr(gateway, "catalog", None), "profiles", {}):
-            # General questions are cheap Groq work. Project/code questions
-            # have a more specific task kind and remain on Claude.
-            resolver = getattr(gateway, "resolve_profile", None)
-            selected = resolver("groq", {"task": task, "intent": intent}) if callable(resolver) else "groq"
-            return selected, {**decision.metadata(), "selected_model": selected, "routing_reason": "Groq selected for a non-coding question."}
         resolver = getattr(gateway, "resolve_profile", None)
-        selected = resolver(decision.selected, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else decision.selected
-        return selected, decision.metadata()
+        selected = resolver(requested_value, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else decision.selected
+        metadata = decision.metadata()
+        metadata["selected_model"] = selected
+        if selected != decision.selected:
+            metadata["routing_reason"] = f"Router profile {decision.selected} is unavailable for the configured provider; selected {selected}."
+        return selected, metadata
     return requested or "auto", {"requested_model": requested or "auto", "selected_model": requested or "auto", "routing_reason": "Provider supplied by test harness."}
+
+
+def _git_compare_refs(task: str, current_branch: str) -> tuple[str, str] | None:
+    patterns = (
+        r"\bbetween\s+([A-Za-z0-9._/-]+)\s+and\s+([A-Za-z0-9._/-]+)",
+        r"\bcompare\s+(?:branches?\s+)?([A-Za-z0-9._/-]+)\s+(?:with|against|to|and|\.\.\.)\s+([A-Za-z0-9._/-]+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, task, re.I)
+        if match:
+            return match.group(1).rstrip(".,:;!?"), match.group(2).rstrip(".,:;!?")
+    match = re.search(r"\bcompare\s+(?:this|current|my)\s+branch\s+(?:with|against|to)\s+([A-Za-z0-9._/-]+)", task, re.I)
+    if match and current_branch:
+        return match.group(1).rstrip(".,:;!?"), current_branch
+    return None
+
+
+async def _git_chat_inspection(request: Request, payload: DevelopmentChatRequest, model_id: str) -> ChatResult:
+    if not payload.workspace_id:
+        return ChatResult(
+            task_id=payload.task_id, mode=payload.mode,
+            answer="Open and trust a project folder so I can inspect its Git repository.",
+            model_used=model_id, context_files=[], usage={}, latency_ms=0,
+            metadata={"intent": "question", "task_kind": "git_inspection", "execution": "git_service", "workspace_required": True},
+        )
+    service = request.app.state.git_service
+    status_data = await service.status(payload.workspace_id)
+    lines = [f"Current branch: {status_data['branch']}"]
+    if status_data["ahead"] or status_data["behind"]:
+        lines.append(f"Upstream: {status_data['ahead']} ahead, {status_data['behind']} behind.")
+    files = status_data["files"]
+    if not files:
+        lines.append("Working tree: clean.")
+    else:
+        lines.append(f"Working tree: {len(files)} changed file(s).")
+        for item in files[:100]:
+            state = str(item["section"]).replace("_", " ")
+            lines.append(f"- {state}: {item['path']} (index={item['index']}, worktree={item['worktree']})")
+        if len(files) > 100:
+            lines.append(f"- ... and {len(files) - 100} more file(s).")
+
+    task = payload.task.casefold()
+    wants_branches = bool(re.search(r"\b(?:list|show)\s+(?:git\s+)?(?:local\s+|all\s+)?branches\b", task))
+    wants_diff = "diff" in task or bool(re.search(r"\b(?:staged|unstaged)(?:\s+and\s+(?:staged|unstaged))?\s+changes\b", task))
+    staged_only = "staged" in task and "unstaged" not in task
+    unstaged_only = "unstaged" in task and "staged" not in task
+    scopes = ["staged"] if staged_only else ["working"] if unstaged_only else ["staged", "working"]
+    operations = ["status"]
+    if wants_branches:
+        branch_data = await service.branches(payload.workspace_id)
+        lines.append("\nLocal branches:")
+        branches = branch_data["branches"]
+        lines.extend(f"- {'* ' if item['current'] else ''}{item['name']}" for item in branches)
+        if not branches:
+            lines.append("- No local branches found.")
+        operations.append("branches")
+    if wants_diff:
+        for scope in scopes:
+            label = "Staged diff" if scope == "staged" else "Unstaged diff"
+            diff = redact_secrets(await service.diff(payload.workspace_id, scope=scope)).strip()
+            lines.append(f"\n{label}:\n" + (f"```diff\n{diff[:12_000]}\n```" if diff else "No changes."))
+        operations.append("diff")
+    if wants_diff or re.search(r"\b(stat|statistics|summary)\b", task):
+        for scope in scopes:
+            label = "Staged diff statistics" if scope == "staged" else "Unstaged diff statistics"
+            stats = redact_secrets(await service.diff_stat(payload.workspace_id, scope=scope)).strip()
+            lines.append(f"\n{label}:\n" + (stats or "No changes."))
+        operations.append("diff_stat")
+    if re.search(
+        r"\b(recent commits?|commit history|git log|"
+        r"(?:show|list|retrieve|get)\s+(?:the\s+)?(?:latest|last|recent)\s+\d*\s*(?:git\s+)?commits?)\b",
+        task,
+    ):
+        commits = await service.history(payload.workspace_id, limit=10)
+        lines.append("\nRecent commits:")
+        lines.extend(f"- {item['short_hash']} {item['date']} {redact_secrets(item['message'])}" for item in commits)
+        if not commits:
+            lines.append("- No commits found.")
+        operations.append("history")
+    refs = _git_compare_refs(payload.task, str(status_data["branch"]))
+    if re.search(r"\b(compare|comparison|between)\b", task) and (refs or re.search(r"\b(branch|branches|refs?)\b", task)):
+        if refs:
+            comparison = redact_secrets(await service.compare_branches(payload.workspace_id, *refs)).strip()
+            lines.append(f"\nBranch comparison ({refs[0]}...{refs[1]}):\n" + (comparison or "No differences."))
+            operations.append("compare_branches")
+        else:
+            lines.append("\nName the two branches to compare, for example: compare main with feature/login.")
+    return ChatResult(
+        task_id=payload.task_id, mode=payload.mode, answer="\n".join(lines),
+        model_used=model_id, context_files=[], usage={}, latency_ms=0,
+        metadata={"intent": "question", "task_kind": "git_inspection", "execution": "git_service", "git_operations": operations},
+    )
 
 
 def _memory_http(exc: MemoryError) -> None:
@@ -770,6 +877,16 @@ async def code_index_status(workspace_id: str, request: Request) -> CodeIndexSta
     try:
         snapshot = await asyncio.to_thread(request.app.state.index_coordinator.status, workspace_id)
         return CodeIndexStatus.model_validate(snapshot)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/code-quality/scan", response_model=CodeQualityScanResult)
+async def scan_workspace_code_quality(workspace_id: str, request: Request) -> CodeQualityScanResult:
+    try:
+        result = await asyncio.to_thread(request.app.state.code_quality_service.scan, workspace_id)
+        return CodeQualityScanResult.model_validate(result)
     except WorkspaceError as exc:
         _raise_http(exc)
     raise AssertionError("unreachable")
@@ -1475,12 +1592,6 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail={"code": "mode_not_available", "message": "Use the approval-based Edit or Agent workflow endpoint for this mode."},
         )
-    selector = getattr(request.app.state.intent_router.gateway, "select_profile", None)
-    if callable(selector):
-        try:
-            selector(payload.model_profile)
-        except FrameworkError as exc:
-            _raise_http(exc)
     history = _conversation_history(
         request,
         payload.conversation_id,
@@ -1492,6 +1603,21 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     model_profile, routing_metadata = _resolve_model_profile(request, payload.model_profile, payload.task, intent=decision.intent, task_kind=decision.task_kind)
     requested_profile = (payload.model_profile or "auto").strip().lower()
     auto_model_requested = requested_profile == "auto"
+    if decision.task_kind == "git_inspection":
+        try:
+            return await _git_chat_inspection(request, payload, _configured_model_id(request))
+        except (WorkspaceError, GitServiceError) as exc:
+            _raise_http(exc)
+    selector = getattr(request.app.state.intent_router.gateway, "select_profile", None)
+    if callable(selector):
+        try:
+            # Auto has already been routed to a provider-compatible profile.
+            # Validating the raw "auto" alias here resolves it through the
+            # catalog's default (Anthropic) profile and can reject a valid
+            # Groq request before the selected profile reaches the gateway.
+            selector(model_profile)
+        except FrameworkError as exc:
+            _raise_http(exc)
     if payload.mode == "ask" and not payload.terminal_output and _asks_about_terminal_error(payload.task):
         return ChatResult(
             task_id=payload.task_id,
@@ -1526,7 +1652,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
     if decision.control == "status":
         current = request.app.state.agent_service.get(payload.task_id)
         if current is None:
-            answer = "I do not have a persisted task with that ID yet."
+            answer = "I could not find an active task for that status request. Start an Agent task or ask about a task that is already running."
             metadata = {"intent": decision.intent, "task_kind": decision.task_kind, "control": decision.control}
         else:
             recent = current.progress[-3:] if current.progress else []
@@ -1582,7 +1708,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=[], usage={}, latency_ms=0,
             metadata={"intent": decision.intent, "options": decision.options, "model_profile": model_profile, "routing": routing_metadata},
         )
-    if decision.intent in {"small_edit", "multi_step_task"} and payload.mode == "ask":
+    if decision.intent in {"small_edit", "multi_step_task"} and payload.mode == "ask" and not payload.workspace_id:
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
             answer="Open a project folder and I can read the relevant files, prepare the code changes, show you the diff, and apply them only after you approve. I can still draft standalone code here without a workspace.",
@@ -1654,6 +1780,8 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail={"code": exc.code, "message": str(exc)},
             ) from exc
+        except ProviderError as exc:
+            _raise_provider_http(exc)
         memory_metadata = await _memory_metadata(request, payload.workspace_id, payload, readonly.summary, context)
         active_bundle = ask_bundle_holder.get("bundle") or ask_bundle
         return ChatResult(
@@ -1933,7 +2061,10 @@ async def get_edit_preview(task_id: str, relative_path: str, workspace_id: str, 
     if change is None or change.validation_errors:
         raise HTTPException(status_code=409, detail={"code": "invalid_change", "message": "This file is not a valid change in the reviewed proposal."})
     if change.change_type == "create":
-        original = ""
+        target = request.app.state.workspace_service.safe_path(workspace_id, normalized)
+        if proposal.checkpoint_id is None and target.exists():
+            raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The proposed new file now exists; regenerate the proposal."})
+        original = change.original_content or ""
     elif proposal.checkpoint_id:
         checkpoint = next((item for item in request.app.state.checkpoint_service.checkpoints_for_task(task_id) if item.checkpoint_id == proposal.checkpoint_id), None)
         snapshot = next((item for item in checkpoint.files if item.path == normalized), None) if checkpoint else None
@@ -1948,17 +2079,89 @@ async def get_edit_preview(task_id: str, relative_path: str, workspace_id: str, 
                 raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The original file changed after review; regenerate the proposal."})
     else:
         try:
-            original, _ = request.app.state.workspace_service.read_file(workspace_id, normalized)
+            current, _ = request.app.state.workspace_service.read_file(workspace_id, normalized)
         except WorkspaceError as exc:
             _raise_http(exc)
-        if change.original_hash and content_hash(original) != change.original_hash:
+        expected_hash = change.original_hash or (content_hash(change.original_content) if change.original_content is not None else None)
+        if expected_hash is None or content_hash(current) != expected_hash:
             raise HTTPException(status_code=409, detail={"code": "stale_change", "message": "The original file changed after review; regenerate the proposal."})
+        original = change.original_content if change.original_content is not None else current
     return {
         "path": normalized,
         "original_content": redact_secrets(original),
         "proposed_content": redact_secrets(change.proposed_content),
         "operation": change.change_type,
     }
+
+
+@router.put("/edit/{task_id}/draft/{relative_path:path}", response_model=ChangeSet)
+async def update_edit_draft(task_id: str, relative_path: str, payload: EditDraftRequest, request: Request) -> ChangeSet:
+    workspace_service = request.app.state.workspace_service
+    try:
+        workspace_service.root_for(payload.workspace_id)
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    if not workspace_service.is_trusted(payload.workspace_id):
+        raise HTTPException(status_code=403, detail={"code": "workspace_trust_required", "message": "Trust this workspace before editing a proposal."})
+    proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None and payload.conversation_id:
+        _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
+        proposal = request.app.state.edit_service.proposals.get(task_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_task", "message": "Edit proposal was not found."})
+    if proposal.change_set_id != payload.proposal_id:
+        raise HTTPException(status_code=409, detail={"code": "proposal_mismatch", "message": "Draft update does not match the reviewed proposal."})
+    if proposal.workspace_id != payload.workspace_id:
+        raise HTTPException(status_code=403, detail={"code": "workspace_mismatch", "message": "Proposal belongs to a different workspace."})
+    if payload.conversation_id and proposal.conversation_id and payload.conversation_id != proposal.conversation_id:
+        raise HTTPException(status_code=403, detail={"code": "conversation_mismatch", "message": "Proposal belongs to a different conversation."})
+    if proposal.status not in {"pending", "partial"}:
+        raise HTTPException(status_code=409, detail={"code": "change_set_closed", "message": "Only pending proposal drafts can be edited."})
+    normalized = relative_path.replace("\\", "/")
+    change = next((item for item in proposal.changes if item.path == normalized), None)
+    if change is None or change.status != "pending":
+        raise HTTPException(status_code=404, detail={"code": "unknown_change", "message": "A pending file change was not found in this proposal."})
+    if change.validation_errors:
+        raise HTTPException(status_code=409, detail={"code": "invalid_change", "message": "This proposal change has validation errors and must be regenerated before editing."})
+    try:
+        encoded_size = len(payload.proposed_content.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise HTTPException(status_code=422, detail={"code": "invalid_draft", "message": "Draft text must contain valid Unicode."}) from exc
+    if "\x00" in payload.proposed_content or encoded_size > workspace_service.max_read_bytes:
+        raise HTTPException(status_code=422, detail={"code": "invalid_draft", "message": "Draft content contains a NUL byte or exceeds the workspace file size limit."})
+    try:
+        target = workspace_service.safe_path(payload.workspace_id, normalized)
+        if workspace_service.is_edit_protected(normalized) or workspace_service._is_sensitive(target):
+            raise HTTPException(status_code=403, detail={"code": "protected_path", "message": "This proposal path cannot be edited."})
+        if target.suffix.lower() in request.app.state.edit_service._binary_suffixes:
+            raise HTTPException(status_code=422, detail={"code": "binary_file", "message": "Binary proposal drafts are not supported."})
+        if change.change_type == "modify":
+            current, _ = workspace_service.read_file(payload.workspace_id, normalized)
+            expected_hash = change.original_hash or (content_hash(change.original_content) if change.original_content is not None else None)
+            if expected_hash is None or content_hash(current) != expected_hash:
+                raise HTTPException(status_code=409, detail={"code": "stale_change", "message": f"{normalized} changed after the proposal was generated; regenerate it before editing."})
+            original = change.original_content if change.original_content is not None else current
+        else:
+            if target.exists():
+                raise HTTPException(status_code=409, detail={"code": "stale_change", "message": f"{normalized} now exists; regenerate the proposal before editing."})
+            original = ""
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    additions, deletions = request.app.state.edit_service._diff_stats(original, payload.proposed_content)
+    edited = change.model_copy(update={
+        "original_content": original,
+        "proposed_content": payload.proposed_content,
+        "proposed_hash": content_hash(payload.proposed_content),
+        "additions": additions,
+        "deletions": deletions,
+    })
+    updated_changes = [edited if item.path == normalized else item for item in proposal.changes]
+    updated = proposal.model_copy(update={"changes": updated_changes})
+    try:
+        request.app.state.edit_service.register(updated)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"code": "proposal_persistence_failed", "message": "The edited draft could not be saved securely; no workspace files were changed."}) from exc
+    return updated
 
 
 def _restore_edit_proposals(request: Request, workspace_id: str, conversation_id: str) -> list[ChangeSet]:
@@ -2069,8 +2272,8 @@ async def reject_edit(task_id: str, payload: ChangeDecisionRequest, request: Req
     return proposal
 
 
-@router.post("/edit/{task_id}/undo", response_model=dict)
-async def undo_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> dict[str, str]:
+@router.post("/edit/{task_id}/undo", response_model=ChangeSet)
+async def undo_edit(task_id: str, payload: ChangeDecisionRequest, request: Request) -> ChangeSet:
     proposal = request.app.state.edit_service.proposals.get(task_id)
     if proposal is None and payload.workspace_id and payload.conversation_id:
         _restore_edit_proposals(request, payload.workspace_id, payload.conversation_id)
@@ -2083,20 +2286,41 @@ async def undo_edit(task_id: str, payload: ChangeDecisionRequest, request: Reque
         raise HTTPException(status_code=403, detail={"code": "workspace_mismatch", "message": "Proposal belongs to a different workspace."})
     if payload.conversation_id and payload.conversation_id != proposal.conversation_id:
         raise HTTPException(status_code=403, detail={"code": "conversation_mismatch", "message": "Proposal belongs to a different conversation."})
+    requested_paths = {path.replace("\\", "/") for path in payload.paths if path.strip()}
+    applied_changes = [change for change in proposal.changes if change.status == "applied"]
+    if not applied_changes and proposal.status == "undone":
+        raise HTTPException(status_code=409, detail={"code": "duplicate_approval", "message": "This change set has already been reverted."})
+    selected = applied_changes if not requested_paths else [change for change in applied_changes if change.path in requested_paths]
+    if not selected or (requested_paths and {change.path for change in selected} != requested_paths):
+        raise HTTPException(status_code=400, detail={"code": "invalid_restore_paths", "message": "Choose one or more files that are currently applied in this proposal."})
+    selected_paths = [change.path for change in selected]
+    applied_dependents = {
+        dependent.path
+        for dependent in proposal.changes
+        if dependent.status == "applied"
+        and dependent.path not in selected_paths
+        and set(dependent.depends_on).intersection(selected_paths)
+    }
+    if applied_dependents:
+        raise HTTPException(status_code=409, detail={"code": "edit_dependency_pending", "message": f"Revert dependent files first: {', '.join(sorted(applied_dependents))}."})
     try:
-        request.app.state.checkpoint_service.undo(proposal.checkpoint_id)
+        request.app.state.checkpoint_service.undo(proposal.checkpoint_id, selected_paths)
     except WorkspaceError as exc:
         if getattr(exc, "code", "") in {"restore_conflict", "checkpoint_recovery_required"}:
             proposal.status = "conflict"
             proposal.summary = str(exc)
             request.app.state.edit_service.register(proposal)
         _raise_http(exc)
-    proposal.status = "undone" if not any(change.status == "pending" for change in proposal.changes) else "pending"
-    for change in proposal.changes:
-        if change.status == "applied":
-            change.status = "undone"
+    for change in selected:
+        change.status = "undone"
+    if any(change.status == "applied" for change in proposal.changes):
+        proposal.status = "partial"
+    elif any(change.status == "pending" for change in proposal.changes):
+        proposal.status = "pending"
+    else:
+        proposal.status = "undone"
     request.app.state.edit_service.register(proposal)
-    return {"status": "undone", "task_id": task_id}
+    return proposal
 
 
 @router.post("/edit/{task_id}/cancel", response_model=ChangeSet)
