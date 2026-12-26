@@ -84,7 +84,10 @@ class ConversationService:
     def list(self, workspace_id: str | None = None) -> list[Conversation]:
         with self._lock, self._connect() as connection:
             if workspace_id is None:
-                rows = connection.execute("SELECT * FROM conversations WHERE workspace_id IS NULL ORDER BY updated_at DESC").fetchall()
+                # The history screen is a database browser.  An omitted
+                # workspace filter must therefore mean "all persisted chats",
+                # not only the small subset that has no workspace binding.
+                rows = connection.execute("SELECT * FROM conversations ORDER BY updated_at DESC").fetchall()
             else:
                 rows = connection.execute("SELECT * FROM conversations WHERE workspace_id = ? ORDER BY updated_at DESC", (workspace_id,)).fetchall()
         return [self._from_row(row, []) for row in rows]

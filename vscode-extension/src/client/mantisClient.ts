@@ -179,6 +179,7 @@ export class MantisClient {
     current_content?: string;
     selection?: string;
     context_refs?: string[];
+    excluded_context_ids?: string[];
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     model_profile?: string;
   }, signal?: AbortSignal): Promise<ChatResult> {

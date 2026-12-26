@@ -62,6 +62,24 @@ def test_context_uses_persistent_index_for_workspace_query(tmp_path):
     assert "def validate_token" in context
 
 
+def test_context_manifest_excludes_a_retrieved_snippet_on_later_requests(tmp_path):
+    (tmp_path / "auth.py").write_text("def validate_token(token):\n    return token == 'expected'\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    index = CodeIndexService(workspace, tmp_path / "code-index.sqlite3")
+    index.refresh(workspace_id)
+    service = ContextService(workspace, index)
+
+    initial, _ = service.build_context(workspace_id, context_refs=["@workspace"], query="validate_token")
+    item = next(item for item in service.diagnostics(workspace_id)["items"] if item["source"] == "indexed_code")
+    excluded, _ = service.build_context(
+        workspace_id, context_refs=["@workspace"], query="validate_token", excluded_context_ids=[item["id"]]
+    )
+
+    assert "def validate_token" in initial
+    assert "def validate_token" not in excluded
+
+
 def test_context_has_a_bounded_prompt_budget(tmp_path):
     (tmp_path / "large.txt").write_text("x" * 50_000, encoding="utf-8")
     workspace = WorkspaceService()

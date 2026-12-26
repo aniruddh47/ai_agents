@@ -60,7 +60,7 @@ class PostgresConversationService:
         with self.database.connection() as connection:
             if workspace_id is None:
                 rows = connection.execute(
-                    "SELECT * FROM conversations WHERE workspace_id IS NULL ORDER BY updated_at DESC"
+                    "SELECT * FROM conversations ORDER BY updated_at DESC"
                 ).fetchall()
             else:
                 rows = connection.execute(
@@ -584,7 +584,8 @@ class PostgresCodeIndexService(CodeIndexService):
                 ).fetchall()
         return rows
 
-    def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
+    def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8,
+                       signals: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         key = _workspace_key(self.workspace_service.root_for(workspace_id).resolve())
         with self.database.connection() as connection:
             rows = connection.execute(
@@ -604,6 +605,8 @@ class PostgresCodeIndexService(CodeIndexService):
                 "line_start": row["line_start"],
                 "line_end": row["line_end"],
                 "content": redact_secrets(row["content"]),
+                "score": float(row.get("rank", 0) or 0),
+                "reasons": ["lexical match"],
             }
             for row in rows
         ]

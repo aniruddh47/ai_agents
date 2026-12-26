@@ -27,6 +27,7 @@ type HostMessage =
   | { type: "cancelRequest" }
   | { type: "addSelection" }
   | { type: "removeAttachment" }
+  | { type: "excludeContext"; contextId: string }
   | { type: "webviewError"; message: string }
   | { type: "startEdit"; text: string; path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string };
 
@@ -34,6 +35,7 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
   if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
+  if (message.type === "excludeContext") return typeof message.contextId === "string" && message.contextId.length <= 500;
   if (message.type === "openConversation" || message.type === "deleteConversation") return typeof message.conversationId === "string";
   if (message.type === "renameConversation") return typeof message.conversationId === "string" && typeof message.title === "string";
   if (message.type === "send") return typeof message.text === "string" && ["auto", "ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
@@ -67,6 +69,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private readonly capturedVersions = new Map<string, { path: string; version: number; content: string; workspacePath: string; workspaceId: string }>();
   private capturedEditContext: { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string } | undefined;
   private selectionSuppressed = false;
+  private readonly excludedContextIds = new Set<string>();
 
   public constructor(
     private readonly extensionUri: vscode.Uri,
@@ -138,6 +141,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
 
   public newChat(): void {
     this.conversationId = undefined;
+    this.excludedContextIds.clear();
     this.composerContext = undefined;
     this.capturedEditContext = undefined;
     this.selectionSuppressed = false;
@@ -247,6 +251,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.reveal();
       } else if (message.type === "newChat") {
         this.newChat();
+      } else if (message.type === "excludeContext") {
+        this.excludedContextIds.add(message.contextId);
+        this.post({ type: "contextExcluded", contextId: message.contextId });
       } else if (message.type === "usageClosed") {
         this.usageRequested = false;
       } else if (message.type === "history") {
@@ -444,6 +451,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       current_file: currentFile,
       current_content: captured?.content ?? editor?.document.getText(),
       selection,
+      excluded_context_ids: [...this.excludedContextIds],
       // The active editor is sent separately as current_file. ContextService
       // decides whether it is relevant to this request; treating every active
       // editor as an explicit @file reference injected unrelated files into
@@ -649,7 +657,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async showHistory(): Promise<void> {
-    const conversations = await this.client.listConversations(this.workspaceId);
+    // History is durable application data.  Do not hide saved chats merely
+    // because the workspace registration ID changed after a backend restart.
+    const conversations = await this.client.listConversations();
     this.post({ type: "historyList", conversations });
   }
 
@@ -692,7 +702,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     Retained as a named fallback for callers that used the old QuickPick flow.
   */
   private async showHistoryQuickPickLegacy(): Promise<void> {
-    const conversations = await this.client.listConversations(this.workspaceId);
+    const conversations = await this.client.listConversations();
     if (!conversations.length) { vscode.window.showInformationMessage("No Mantis conversations found."); return; }
     const picked = await vscode.window.showQuickPick(conversations.map((item) => ({ label: item.title, description: item.updated_at, item })));
     if (!picked) return;
@@ -888,6 +898,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       usage: result.usage,
       latencyMs: result.latency_ms,
       contextFiles: result.context_files,
+      context: result.metadata?.context,
     });
   }
 

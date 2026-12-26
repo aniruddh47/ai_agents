@@ -90,7 +90,10 @@ export function UnifiedAssistantPanel() {
   }, [assistantWidth]);
 
   const loadConversations = async () => {
-    const items = await api.listConversations(workspaceId ?? undefined);
+    // Load the durable history index without a transient workspace-ID filter.
+    // Workspace registrations are recreated after backend restarts, while the
+    // conversation database is intentionally retained.
+    const items = await api.listConversations();
     setConversations(items);
     const selected = useMantisStore.getState().conversationId;
     if (!selected && items[0]) {

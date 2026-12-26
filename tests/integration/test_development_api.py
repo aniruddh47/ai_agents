@@ -695,9 +695,20 @@ def test_mantis_conversation_history_persists_and_redacts_keys(tmp_path):
     assert loaded.status_code == 200
     assert loaded.json()["messages"][0]["content"] == "[redacted]"
     assert reopened.patch(f"/api/v1/development/conversations/{conversation_id}", json={"title": "Renamed"}).json()["title"] == "Renamed"
-    cleared = reopened.post(f"/api/v1/development/conversations/{conversation_id}/clear")
+    renamed = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway(), conversation_db_path=database))
+    assert renamed.get(f"/api/v1/development/conversations/{conversation_id}").json()["title"] == "Renamed"
+    workspace_id = renamed.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    workspace_chat = renamed.post("/api/v1/development/conversations", json={"title": "Workspace chat", "workspace_id": workspace_id}).json()
+    # The unfiltered history endpoint is the database-backed history index,
+    # including conversations that were created with a workspace binding.
+    assert {item["conversation_id"] for item in renamed.get("/api/v1/development/conversations").json()} == {conversation_id, workspace_chat["conversation_id"]}
+    cleared = renamed.post(f"/api/v1/development/conversations/{conversation_id}/clear")
     assert cleared.status_code == 200
     assert cleared.json()["messages"] == []
+    assert renamed.delete(f"/api/v1/development/conversations/{conversation_id}").status_code == 200
+    restarted = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway(), conversation_db_path=database))
+    assert restarted.get(f"/api/v1/development/conversations/{conversation_id}").status_code == 404
+    assert [item["conversation_id"] for item in restarted.get("/api/v1/development/conversations").json()] == [workspace_chat["conversation_id"]]
 
 
 def test_mantis_chat_passes_bounded_prior_messages_to_model(tmp_path):

@@ -61,6 +61,7 @@ class CodeIndexService:
 
     CHUNK_LINES = 80
     CHUNK_OVERLAP = 10
+    EMBEDDING_DIMENSIONS = 256
 
     @staticmethod
     def _language(path: str) -> str:
@@ -135,6 +136,7 @@ class CodeIndexService:
                     line_end INTEGER NOT NULL,
                     content_hash TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT '[]',
                     FOREIGN KEY (workspace_key, path) REFERENCES files(workspace_key, path) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS chunks_lookup ON chunks(workspace_key, path);
@@ -146,6 +148,12 @@ class CodeIndexService:
                 );
                 """
             )
+            # Existing local indexes predate local vector retrieval. SQLite
+            # does not support ADD COLUMN IF NOT EXISTS, so make this upgrade
+            # explicit and backwards-compatible.
+            columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(chunks)").fetchall()}
+            if "embedding_json" not in columns:
+                connection.execute("ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'")
 
     def status(self, workspace_id: str) -> dict[str, Any]:
         root = self.workspace_service.root_for(workspace_id).resolve()
@@ -387,27 +395,61 @@ class CodeIndexService:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
-        results = self.search(workspace_id, query, limit=max(limit * 4, limit))
-        if not results:
-            return []
+    def context_chunks(self, workspace_id: str, query: str, *, limit: int = 8,
+                       signals: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Return hybrid lexical/vector matches with transparent ranking data.
+
+        Embeddings are deterministic local feature vectors (tokens and character
+        trigrams). They are persisted with each chunk, keep source code local,
+        and complement FTS when a request uses a related spelling or identifier.
+        """
+        lexical = self.search(workspace_id, query, limit=max(limit * 6, limit))
         root = self.workspace_service.root_for(workspace_id).resolve()
         key = _workspace_key(root)
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT path, line_start, line_end, content FROM chunks "
+                "SELECT path, line_start, line_end, content, embedding_json FROM chunks "
                 "WHERE workspace_key = ? ORDER BY path, line_start", (key,)
             ).fetchall()
-        by_path: dict[str, list[Any]] = {}
+        if not rows:
+            return []
+        query_embedding = self._embedding(query)
+        active_path = str((signals or {}).get("active_file") or "").replace("\\", "/")
+        explicit_paths = {str(path).replace("\\", "/") for path in (signals or {}).get("explicit_paths", [])}
+        candidates: list[tuple[float, Any, list[str]]] = []
         for row in rows:
-            by_path.setdefault(str(row["path"]), []).append(row)
+            embedding = self._load_embedding(row["embedding_json"], row["content"])
+            semantic = self._cosine(query_embedding, embedding)
+            lexical_rank = next((index for index, item in enumerate(lexical)
+                                 if item.path == str(row["path"]) and int(row["line_start"]) <= item.line <= int(row["line_end"])), None)
+            lexical_score = float(len(lexical) - lexical_rank) if lexical_rank is not None else 0.0
+            # Vector-only retrieval needs a meaningful similarity threshold;
+            # this prevents an unrelated query from filling the prompt.
+            if not lexical_score and semantic < 0.18:
+                continue
+            reasons: list[str] = []
+            score = semantic * 10 + lexical_score
+            if lexical_score:
+                reasons.append("lexical match")
+            if semantic >= 0.18:
+                reasons.append("semantic match")
+            if str(row["path"]).replace("\\", "/") == active_path:
+                score += 3
+                reasons.append("active file")
+            if str(row["path"]).replace("\\", "/") in explicit_paths:
+                score += 5
+                reasons.append("explicit file")
+            candidates.append((score, row, reasons))
+        if not candidates:
+            return []
+        candidates.sort(key=lambda item: (-item[0], str(item[1]["path"]).casefold(), int(item[1]["line_start"])))
         selected = []
         seen_hashes: set[str] = set()
         per_path: dict[str, int] = {}
         max_per_path = 2
-        for hit in results:
-            row = next((item for item in by_path.get(hit.path, ()) if item["line_start"] <= hit.line <= item["line_end"]), None)
-            if row is None or per_path.get(hit.path, 0) >= max_per_path:
+        for score, row, reasons in candidates:
+            path = str(row["path"])
+            if per_path.get(path, 0) >= max_per_path:
                 continue
             digest = _content_hash(row["content"])
             if digest in seen_hashes:
@@ -416,18 +458,52 @@ class CodeIndexService:
             content = row["content"]
             lines = content.splitlines()
             if len(lines) > 40:
-                local = max(0, min(len(lines) - 1, hit.line - row["line_start"]))
+                local = 0
+                matching = next((hit for hit in lexical if hit.path == path and row["line_start"] <= hit.line <= row["line_end"]), None)
+                if matching is not None:
+                    local = max(0, min(len(lines) - 1, matching.line - row["line_start"]))
                 lo, hi = max(0, local - 18), min(len(lines), local + 22)
                 content = "\n".join(lines[lo:hi])
                 line_start, line_end = row["line_start"] + lo, row["line_start"] + hi - 1
             else:
                 line_start, line_end = row["line_start"], row["line_end"]
             selected.append({"path": row["path"], "line_start": line_start,
-                             "line_end": line_end, "content": redact_secrets(content), "content_hash": digest})
-            per_path[hit.path] = per_path.get(hit.path, 0) + 1
+                             "line_end": line_end, "content": redact_secrets(content), "content_hash": digest,
+                             "score": round(score, 4), "reasons": reasons})
+            per_path[path] = per_path.get(path, 0) + 1
             if len(selected) >= limit:
                 break
         return selected
+
+    @classmethod
+    def _embedding(cls, content: str) -> list[float]:
+        """A compact local embedding suitable for private, dependency-free retrieval."""
+        vector = [0.0] * cls.EMBEDDING_DIMENSIONS
+        normalized = content.casefold()
+        tokens = re.findall(r"[a-z0-9_]+", normalized)
+        features = tokens + [normalized[index:index + 3] for index in range(max(0, len(normalized) - 2))]
+        for feature in features:
+            if not feature:
+                continue
+            digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=4).digest()
+            bucket = int.from_bytes(digest, "big") % cls.EMBEDDING_DIMENSIONS
+            vector[bucket] += 1.0
+        magnitude = sum(value * value for value in vector) ** 0.5
+        return [value / magnitude for value in vector] if magnitude else vector
+
+    @classmethod
+    def _load_embedding(cls, encoded: str | None, content: str) -> list[float]:
+        try:
+            value = json.loads(encoded or "[]")
+            if isinstance(value, list) and len(value) == cls.EMBEDDING_DIMENSIONS:
+                return [float(item) for item in value]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+        return cls._embedding(content)
+
+    @staticmethod
+    def _cosine(left: list[float], right: list[float]) -> float:
+        return sum(a * b for a, b in zip(left, right))
 
     def _set_status(self, key: str, root: str, status: str, error: str | None = None) -> None:
         with self._lock, self._connect() as connection:
@@ -496,10 +572,10 @@ class CodeIndexService:
             cursor = connection.execute(
                 """
                 INSERT INTO chunks (
-                    workspace_key, path, line_start, line_end, content_hash, content
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    workspace_key, path, line_start, line_end, content_hash, content, embedding_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (key, path, start + 1, end, _content_hash(chunk), chunk),
+                (key, path, start + 1, end, _content_hash(chunk), chunk, json.dumps(self._embedding(chunk), separators=(",", ":"))),
             )
             connection.execute(
                 "INSERT INTO chunks_fts(rowid, workspace_key, path, content) VALUES (?, ?, ?, ?)",

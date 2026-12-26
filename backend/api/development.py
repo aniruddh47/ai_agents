@@ -1517,6 +1517,7 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             terminal_output=payload.terminal_output,
             query=payload.task,
             session_id=payload.conversation_id or payload.task_id,
+            excluded_context_ids=payload.excluded_context_ids,
         )
     except CodeIndexError as exc:
         raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc

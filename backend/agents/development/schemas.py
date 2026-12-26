@@ -706,6 +706,7 @@ class DevelopmentChatRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
+    excluded_context_ids: list[str] = Field(default_factory=list, max_length=50)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
     model_profile: str = Field(default="auto", min_length=1, max_length=64)
