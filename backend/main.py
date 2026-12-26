@@ -362,6 +362,7 @@ def create_app(
                     "supports_vision": profile.supports_vision,
                     "supports_json": profile.supports_json,
                     "supports_reasoning": profile.supports_reasoning,
+                    "available": runtime_gateway.profile_available(profile) if hasattr(runtime_gateway, "profile_available") else True,
                     "pricing": {
                         "input_per_mtok": str(profile.input_price_per_mtok),
                         "output_per_mtok": str(profile.output_price_per_mtok),

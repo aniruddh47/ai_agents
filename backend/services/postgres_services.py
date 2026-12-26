@@ -147,6 +147,59 @@ class PostgresConversationService:
             )
         return self.get(conversation_id)
 
+    def get_for_workspace(self, conversation_id: str, workspace_id: str | None) -> Conversation:
+        """Load history only when it belongs to the active workspace."""
+        conversation = self.get(conversation_id)
+        if conversation.workspace_id != workspace_id:
+            raise KeyError("conversation_workspace_mismatch")
+        return conversation
+
+    def relevant_messages(
+        self,
+        conversation_id: str | None,
+        workspace_id: str | None,
+        *,
+        current_message: str = "",
+        supplied: list[dict[str, str]] | None = None,
+        max_messages: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[dict[str, str]]:
+        """Return the same bounded, redacted request history as SQLite.
+
+        The API calls this for intent classification before every chat request;
+        PostgreSQL must therefore implement this contract as well.
+        """
+        persisted: list[dict[str, str]] = []
+        if conversation_id:
+            conversation = self.get_for_workspace(conversation_id, workspace_id)
+            persisted = [{"role": item.role, "content": redact_secrets(item.content)} for item in conversation.messages]
+        candidates = persisted + [
+            {"role": item.get("role", "user"), "content": redact_secrets(str(item.get("content", "")))}
+            for item in (supplied or [])
+            if item.get("role") in {"user", "assistant"} and str(item.get("content", "")).strip()
+        ]
+        current = " ".join(current_message.strip().split())
+        unique: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in candidates:
+            content = item["content"].strip()
+            key = (item["role"], content)
+            if not content or key in seen or (current and " ".join(content.split()) == current):
+                continue
+            seen.add(key)
+            unique.append({"role": item["role"], "content": content})
+        selected: list[dict[str, str]] = []
+        used = 0
+        for item in reversed(unique):
+            remaining = (max_chars or 12_000) - used
+            if remaining <= 0:
+                break
+            selected.append({"role": item["role"], "content": item["content"][:remaining]})
+            used += len(item["content"][:remaining])
+            if len(selected) >= (max_messages or 20):
+                break
+        return list(reversed(selected))
+
     @staticmethod
     def _from_row(row: dict[str, Any], messages: list[ConversationMessage]) -> Conversation:
         return Conversation(
