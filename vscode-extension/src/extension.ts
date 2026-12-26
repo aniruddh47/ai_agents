@@ -67,6 +67,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("mantis.addSelection", () => provider.attachSelection()),
     vscode.commands.registerCommand("mantis.editSelection", () => provider.startEditSelection()),
     vscode.commands.registerCommand("mantis.editCurrentFile", () => provider.startEditCurrentFile()),
+    vscode.commands.registerCommand("mantis.generateTestsForActiveFile", () => provider.generateTestsForActiveFile()),
     vscode.commands.registerCommand("mantis.reviewPendingChanges", () => provider.reviewPendingChanges()),
     vscode.commands.registerCommand("mantis.acceptAllChanges", () => provider.acceptAllChanges()),
     vscode.commands.registerCommand("mantis.rejectAllChanges", () => provider.rejectAllChanges()),

@@ -75,6 +75,19 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     )
     assert chat.status_code == 200
     assert chat.json()["model_used"] == "openai/gpt-oss-20b"
+    coding = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "coding-flow", "task": "Add validation to main.py", "mode": "ask", "workspace_id": workspace_id, "current_file": "main.py"},
+    )
+    assert coding.status_code == 200
+    assert coding.json()["metadata"]["workflow"] == "propose_edit"
+
+    testing = client.post(
+        "/api/v1/development/chat",
+        json={"task_id": "testing-flow", "task": "Generate tests for main.py", "mode": "ask", "workspace_id": workspace_id, "current_file": "main.py"},
+    )
+    assert testing.status_code == 200
+    assert testing.json()["metadata"]["workflow"] == "generate_tests"
     bundle = chat.json()["metadata"]["context_bundle"]
     assert bundle["mode"] == "ask"
     assert "assembled_context" in bundle["sources"]
@@ -441,6 +454,93 @@ def test_ask_auto_fallback_fails_clearly_when_required_context_does_not_fit(tmp_
     assert "Required context exceeds the hard input limit" in response.text
     assert [call.model_id for call in provider.calls] == [primary.model_id]
 
+def test_mantis_persistent_code_index_api(mock_gateway, tmp_path):
+    (tmp_path / "main.py").write_text(
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        return 42\n",
+        encoding="utf-8",
+    )
+    database = tmp_path / "code-index.sqlite3"
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway, code_index_db_path=database))
+    workspace_id = client.post(
+        "/api/v1/development/workspaces/open",
+        json={"workspace_path": str(tmp_path)},
+    ).json()["workspace_id"]
+
+    status = client.get(f"/api/v1/development/workspaces/{workspace_id}/index")
+    assert status.status_code == 200
+    assert status.json()["status"] == "ready"
+    assert status.json()["file_count"] == 1
+    assert status.json()["symbol_count"] == 2
+
+    symbols = client.get(
+        f"/api/v1/development/workspaces/{workspace_id}/index/symbols",
+        params={"query": "Worker"},
+    )
+    assert symbols.status_code == 200
+    assert symbols.json()[0]["kind"] == "class"
+
+    results = client.post(
+        f"/api/v1/development/workspaces/{workspace_id}/search",
+        json={"query": "return 42"},
+    )
+    assert results.status_code == 200
+    assert results.json()[0]["path"] == "main.py"
+
+    reopened = TestClient(create_app(settings=Settings(), gateway=mock_gateway, code_index_db_path=database))
+    reopened_workspace = reopened.post(
+        "/api/v1/development/workspaces/open",
+        json={"workspace_path": str(tmp_path)},
+    ).json()["workspace_id"]
+    assert reopened.get(f"/api/v1/development/workspaces/{reopened_workspace}/index").json()["file_count"] == 1
+
+
+def test_mantis_memory_proposal_approval_api(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway, memory_db_path=tmp_path / "memory.sqlite3"))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+
+    proposed = client.post(
+        f"/api/v1/development/workspaces/{workspace_id}/memory/proposals",
+        json={
+            "action": "add",
+            "fact": "Use pytest -q for tests",
+            "reason": "Documented in the project setup.",
+        },
+    )
+    assert proposed.status_code == 200
+    proposal_id = proposed.json()["proposal_id"]
+    assert proposed.json()["status"] == "pending"
+    assert (tmp_path / ".mantis" / "memory.md").exists() is False
+
+    approved = client.post(
+        f"/api/v1/development/workspaces/{workspace_id}/memory/proposals/{proposal_id}/approve"
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert "- Use pytest -q for tests" in (tmp_path / ".mantis" / "memory.md").read_text(encoding="utf-8")
+
+    state = client.get(f"/api/v1/development/workspaces/{workspace_id}/memory")
+    assert state.status_code == 200
+    assert state.json()["entries"] == ["Use pytest -q for tests"]
+    assert state.json()["proposals"] == []
+
+
+def test_mantis_memory_rejects_secret_and_duplicate(mock_gateway, tmp_path):
+    client = TestClient(create_app(settings=Settings(), gateway=mock_gateway, memory_db_path=tmp_path / "memory.sqlite3"))
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    payload = {"action": "add", "fact": "Use pytest -q", "reason": "Documented."}
+    assert client.post(f"/api/v1/development/workspaces/{workspace_id}/memory/proposals", json=payload).status_code == 200
+    duplicate = client.post(f"/api/v1/development/workspaces/{workspace_id}/memory/proposals", json=payload)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "memory_duplicate"
+    secret = client.post(
+        f"/api/v1/development/workspaces/{workspace_id}/memory/proposals",
+        json={"action": "add", "fact": "password=secret-value", "reason": "Observed."},
+    )
+    assert secret.status_code == 400
+    assert secret.json()["detail"]["code"] == "memory_secret"
+
 
 def test_mantis_blocks_unavailable_modes(mock_gateway):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
@@ -804,7 +904,7 @@ def test_mantis_edit_proposal_requires_approval_and_supports_undo(tmp_path):
 
 def test_mantis_agent_mode_inspects_and_waits_for_approval(tmp_path):
     (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
-    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway())) as client:
+    with TestClient(create_app(settings=Settings(), gateway=AgentModeGateway(), agent_task_db_path=tmp_path / "tasks.sqlite3")) as client:
         workspace = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)})
         workspace_id = workspace.json()["workspace_id"]
         result = client.post("/api/v1/development/agent/start", json={"task_id": "agent-1", "workspace_id": workspace_id, "task": "Update output", "current_file": "main.py"})
@@ -949,9 +1049,95 @@ def test_mantis_agent_rejects_stale_real_workspace_before_apply(tmp_path):
         assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('external change')"
 
 
+def test_mantis_pending_agent_task_survives_backend_restart(tmp_path):
+    (tmp_path / "main.py").write_text("print('original')", encoding="utf-8")
+    task_database = tmp_path / "agent_tasks.sqlite3"
+
+    with TestClient(
+        create_app(
+            settings=Settings(),
+            gateway=AgentModeGateway(),
+            agent_task_db_path=task_database,
+        )
+    ) as first:
+        workspace_id = first.post(
+            "/api/v1/development/workspaces/open",
+            json={"workspace_path": str(tmp_path)},
+        ).json()["workspace_id"]
+        first.post(
+            "/api/v1/development/agent/start",
+            json={
+                "task_id": "recover-agent",
+                "workspace_id": workspace_id,
+                "task": "Update output",
+                "current_file": "main.py",
+            },
+        )
+        for _ in range(100):
+            state = first.get("/api/v1/development/agent/recover-agent").json()
+            if state["status"] == "pending_approval":
+                break
+            time.sleep(0.01)
+        assert state["status"] == "pending_approval"
+    with TestClient(
+        create_app(
+            settings=Settings(),
+            gateway=AgentModeGateway(),
+            agent_task_db_path=task_database,
+        )
+    ) as restarted:
+        recovered = restarted.get("/api/v1/development/agent/recover-agent")
+        assert recovered.status_code == 200
+        assert recovered.json()["status"] == "pending_approval"
+        assert recovered.json()["changes"]["changes"][0]["path"] == "main.py"
+        approved = restarted.post(
+            "/api/v1/development/agent/recover-agent/approve",
+            json={"paths": []},
+        )
+        assert approved.status_code == 200
+        assert (tmp_path / "main.py").read_text(encoding="utf-8") == "print('edited')"
+
+
+def test_mantis_pending_plan_survives_backend_restart(tmp_path):
+    task_database = tmp_path / "agent_tasks.sqlite3"
+    first = TestClient(
+        create_app(
+            settings=Settings(),
+            gateway=AgentModeGateway(),
+            agent_task_db_path=task_database,
+        )
+    )
+    workspace_id = first.post(
+        "/api/v1/development/workspaces/open",
+        json={"workspace_path": str(tmp_path)},
+    ).json()["workspace_id"]
+    started = first.post(
+        "/api/v1/development/agent/start",
+        json={
+            "task_id": "recover-plan",
+            "workspace_id": workspace_id,
+            "task": "Build a feature across multiple files",
+        },
+    )
+    assert started.status_code == 200
+    assert started.json()["status"] == "pending_plan"
+
+    restarted = TestClient(
+        create_app(
+            settings=Settings(),
+            gateway=AgentModeGateway(),
+            agent_task_db_path=task_database,
+        )
+    )
+    recovered = restarted.get("/api/v1/development/agent/recover-plan")
+    assert recovered.status_code == 200
+    assert recovered.json()["status"] == "pending_plan"
+    assert recovered.json()["plan"]
+
+
 def test_mantis_agent_partial_approval_rejection_and_undo(tmp_path):
     (tmp_path / "main.py").write_text("print('original')\n", encoding="utf-8")
-    with TestClient(create_app(settings=Settings(), gateway=MultiChangeAgentGateway())) as client:
+    with TestClient(create_app(settings=Settings(), gateway=MultiChangeAgentGateway(), agent_task_db_path=tmp_path / "tasks.sqlite3")) as client:
         workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
         started = client.post("/api/v1/development/agent/start", json={"task_id": "agent-partial", "workspace_id": workspace_id, "task": "Prepare changes"})
         assert started.status_code == 200
@@ -1092,9 +1278,20 @@ def test_mantis_conversation_history_persists_and_redacts_keys(tmp_path):
     assert loaded.status_code == 200
     assert loaded.json()["messages"][0]["content"] == "[redacted]"
     assert reopened.patch(f"/api/v1/development/conversations/{conversation_id}", json={"title": "Renamed"}).json()["title"] == "Renamed"
-    cleared = reopened.post(f"/api/v1/development/conversations/{conversation_id}/clear")
+    renamed = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway(), conversation_db_path=database))
+    assert renamed.get(f"/api/v1/development/conversations/{conversation_id}").json()["title"] == "Renamed"
+    workspace_id = renamed.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    workspace_chat = renamed.post("/api/v1/development/conversations", json={"title": "Workspace chat", "workspace_id": workspace_id}).json()
+    # The unfiltered history endpoint is the database-backed history index,
+    # including conversations that were created with a workspace binding.
+    assert {item["conversation_id"] for item in renamed.get("/api/v1/development/conversations").json()} == {conversation_id, workspace_chat["conversation_id"]}
+    cleared = renamed.post(f"/api/v1/development/conversations/{conversation_id}/clear")
     assert cleared.status_code == 200
     assert cleared.json()["messages"] == []
+    assert renamed.delete(f"/api/v1/development/conversations/{conversation_id}").status_code == 200
+    restarted = TestClient(create_app(settings=Settings(), gateway=StructuredEditGateway(), conversation_db_path=database))
+    assert restarted.get(f"/api/v1/development/conversations/{conversation_id}").status_code == 404
+    assert [item["conversation_id"] for item in restarted.get("/api/v1/development/conversations").json()] == [workspace_chat["conversation_id"]]
 
 
 def test_conversation_history_is_workspace_scoped_for_open_rename_and_delete(tmp_path):

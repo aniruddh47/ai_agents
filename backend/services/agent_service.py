@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from backend.agents.development.router import IntentDecision, IntentRouter
-from backend.agents.development.schemas import AgentCommand, AgentCommandResult, AgentTaskResponse
-from backend.agents.development.config import MAX_CONTEXT_CHARS, MODEL_PROFILE
+from backend.agents.development.schemas import AgentCommand, AgentCommandResult, AgentTaskResponse, ChangeSet, MemoryProposal
+from backend.agents.development.config import MODEL_PROFILE
 from backend.core.exceptions import FrameworkError
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop
@@ -24,9 +24,11 @@ from backend.services.agent_supervisor import AgentWorkerSupervisor
 from backend.services.code_index_service import CodeIndexService
 from backend.services.edit_service import EditService
 from backend.services.memory_service import MemoryService
+from backend.services.agent_task_store import AgentTaskStore
+from backend.services.code_index_service import CodeIndexService
+from backend.services.workspace_service import WorkspaceService
 from backend.services.run_store import RunStore
 from backend.services.run_workspace import RunWorkspaceManager
-from backend.services.workspace_service import WorkspaceService
 from backend.tools.repository import RepositoryTools
 from backend.services.error_policy import error_metadata
 from backend.services.debugging_service import DebuggingEngine
@@ -34,27 +36,96 @@ from backend.services.tool_output_compression import compact_tool_output
 
 
 class AgentService:
-    def __init__(self, gateway: ModelGateway, workspace_service: WorkspaceService, edit_service: EditService, git_service: Any | None = None, task_store: AgentTaskStore | None = None, run_store: RunStore | None = None, worker_mode: bool = False, run_workspace_manager: RunWorkspaceManager | None = None, code_index: CodeIndexService | None = None, memory_service: MemoryService | None = None, conversation_service: Any | None = None):
+    def __init__(
+        self,
+        gateway: ModelGateway,
+        workspace_service: WorkspaceService,
+        edit_service: EditService,
+        git_service: Any | None = None,
+        task_store: AgentTaskStore | None = None,
+        run_store: RunStore | None = None,
+        *,
+        worker_mode: bool = False,
+        run_workspace_manager: RunWorkspaceManager | None = None,
+        code_index: CodeIndexService | None = None,
+        memory_service: MemoryService | None = None,
+    ):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.tools = RepositoryTools(workspace_service)
-        self.run_store = run_store or RunStore()
-        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, run_store=self.run_store, code_index=code_index)
+        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, code_index=code_index, run_store=run_store)
+        self.memory_service = memory_service
         self.router = IntentRouter(gateway)
         self.task_store = task_store or AgentTaskStore()
+        self.run_store = run_store or RunStore()
+        self.worker_mode = worker_mode
+        self.supervisor = AgentWorkerSupervisor(self.run_store, enabled=worker_mode)
         self.run_workspace_manager = run_workspace_manager or RunWorkspaceManager(self.run_store.db_path.parent / "runs")
         self.code_index = code_index
         self.memory_service = memory_service
-        self.conversation_service = conversation_service
         self.debugging = DebuggingEngine()
         # Kept compatible with the approve route: it reads status, workspace_id,
         # change_set, plan and progress from these state dicts.
         self.tasks: dict[str, dict[str, Any]] = {}
         self.cancelled: set[str] = set()
         self._background: set[asyncio.Task] = set()
-        self.supervisor = AgentWorkerSupervisor(self.run_store, enabled=worker_mode)
-        self._load_tasks()
+        self.task_store = task_store or AgentTaskStore()
+        self._restore_tasks()
+
+    def _restore_tasks(self) -> None:
+        for record in self.task_store.list():
+            task_id = record["task_id"]
+            raw = record["state"]
+            workspace_root = record["workspace_root"]
+            try:
+                workspace_id, _ = self.workspace_service.open_workspace(workspace_root)
+            except Exception:
+                raw["status"] = "failed"
+                raw["error"] = "The task workspace is unavailable after backend restart."
+                raw["progress"] = [*raw.get("progress", []), "Workspace unavailable"]
+                workspace_id = ""
+            raw["workspace_id"] = workspace_id
+            raw["workspace_root"] = workspace_root
+            raw["change_set"] = self._restore_change_set(raw.get("change_set"))
+            raw["pending_command"] = AgentCommand.model_validate(raw["pending_command"]) if raw.get("pending_command") else None
+            raw["command_result"] = AgentCommandResult.model_validate(raw["command_result"]) if raw.get("command_result") else None
+            raw["memory_proposals"] = [MemoryProposal.model_validate(item) for item in raw.get("memory_proposals", [])]
+            self.tasks[task_id] = raw
+            if raw.get("status") == "failed":
+                self._persist(task_id)
+
+    @staticmethod
+    def _restore_change_set(raw: dict[str, Any] | None) -> ChangeSet | None:
+        return ChangeSet.model_validate(raw) if raw else None
+
+    def _persist(self, task_id: str) -> None:
+        state = self.tasks.get(task_id)
+        if not state:
+            return
+        status = state.get("status", "failed")
+        if status == "running":
+            self.task_store.delete(task_id)
+            return
+        workspace_root = state.get("workspace_root")
+        if not workspace_root:
+            try:
+                workspace_root = str(self.workspace_service.root_for(state["workspace_id"]).resolve())
+            except Exception:
+                return
+        serializable = dict(state)
+        serializable["workspace_root"] = workspace_root
+        if serializable.get("change_set"):
+            serializable["change_set"] = serializable["change_set"].model_dump(mode="json")
+        if serializable.get("pending_command"):
+            serializable["pending_command"] = serializable["pending_command"].model_dump(mode="json")
+        if serializable.get("command_result"):
+            serializable["command_result"] = serializable["command_result"].model_dump(mode="json")
+        serializable["memory_proposals"] = [item.model_dump(mode="json") for item in serializable.get("memory_proposals", [])]
+        self.task_store.save(task_id, workspace_root, status, serializable)
+
+    def persist(self, task_id: str) -> None:
+        self._persist(task_id)
 
     def _max_token_budget(self) -> int:
         settings = getattr(self.gateway, "settings", None)
@@ -95,12 +166,12 @@ class AgentService:
     def _save(self, task_id: str) -> None:
         state = self.tasks.get(task_id)
         if state is not None:
-            self.task_store.save(state)
             self.run_store.save_state(state, phase=str(state.get("phase", "")))
+            self._persist(task_id)
 
     async def start(self, task_id: str, workspace_id: str, task: str, context: str, decision: IntentDecision | None = None, model_profile: str = MODEL_PROFILE, conversation_id: str | None = None, intake: dict[str, Any] | None = None, conversation_history: list[dict[str, str]] | None = None, context_metadata: dict[str, Any] | None = None, allow_model_fallback: bool | None = None) -> AgentTaskResponse:
         existing = self.tasks.get(task_id)
-        if existing and existing.get("status") == "running":
+        if existing and existing.get("status") != "running":
             return self._response(task_id)
 
         source_root = self.workspace_service.root_for(workspace_id)
@@ -171,10 +242,12 @@ class AgentService:
         if callable(selector):
             selector(model_profile)
         try:
-            self.workspace_service.root_for(workspace_id)
+            workspace_root = str(self.workspace_service.root_for(workspace_id).resolve())
         except FrameworkError as exc:
             state.update(status="failed", error=str(exc))
+            self._persist(task_id)
             return self._response(task_id)
+        state["workspace_root"] = workspace_root
 
         decision = decision or await self.router.classify(task, use_model=False, profile=model_profile)
         state["intent"] = decision.intent
@@ -202,16 +275,19 @@ class AgentService:
         if decision.intent == "chat" and decision.control == "none":
             state.update(status="completed", plan="Sure — I’m ready to help with your code.")
             state["progress"].append("Completed (conversation only)")
+            self._persist(task_id)
             return self._response(task_id)
         if decision.intent == "ambiguous":
             state.update(status="awaiting_user", question=decision.question, options=decision.options)
             state["progress"].append("Waiting for clarification")
+            self._persist(task_id)
             return self._response(task_id)
         if decision.intent == "multi_step_task":
             state["status"] = "pending_plan"
             state["plan"] = self._plan_for(task)
             state["checklist"] = [{"item": item, "status": "pending"} for item in self._plan_for(task).splitlines() if item.strip()]
             state["progress"].append("Waiting for plan approval")
+            self._persist(task_id)
             return self._response(task_id)
 
         self._launch(task_id, context)
@@ -266,44 +342,25 @@ class AgentService:
                 state.setdefault("errors_encountered", []).append({"message": str(exc)[:500], **error_metadata(exc, operation="model")})
                 state["remaining_blockers"] = [str(exc)[:500]]
                 progress.append("Failed")
-                self._save(task_id)
+                self._persist(task_id)
             return
-
+        await self._extract_memory(task_id, result.summary)
         self._store_result(task_id, result)
 
-    def _run_loop(self, state: dict[str, Any]) -> tuple[AgentLoop, str]:
-        run_path = state.get("run_workspace_path")
-        if not run_path:
-            return self.loop, state["workspace_id"]
-        roots = list(self.workspace_service.authorized_roots)
-        roots.append(Path(run_path).parent)
-        run_service = WorkspaceService([str(root) for root in roots])
-        run_id, _ = run_service.open_workspace(str(run_path))
-        run_edit = EditService(self.gateway, run_service)
-        run_index = self._index_for_workspace(run_service, state)
-        if run_index is not None:
-            try:
-                run_index.refresh(run_id)
-            except Exception:
-                # Indexing is derived cache data. The loop has a bounded source
-                # search/symbol fallback and should continue when refresh fails.
-                pass
-        return AgentLoop(self.gateway, run_service, run_edit, run_store=self.run_store, code_index=run_index), run_id
-
-    def _index_for_workspace(self, workspace: WorkspaceService, state: dict[str, Any]) -> CodeIndexService | None:
-        if self.code_index is None:
-            return None
-        database = getattr(self.code_index, "database", None)
-        if database is not None:
-            try:
-                return type(self.code_index)(workspace, database)
-            except Exception:
-                return self.code_index
-        db_path = getattr(self.code_index, "db_path", None) or state.get("code_index_db_path")
-        try:
-            return CodeIndexService(workspace, db_path)
-        except Exception:
-            return self.code_index
+    async def _extract_memory(self, task_id: str, answer: str) -> None:
+        state = self.tasks[task_id]
+        if self.memory_service is None:
+            return
+        proposals, error = await self.memory_service.extract(
+            self.gateway,
+            state["workspace_id"],
+            task=state["task"],
+            answer=answer,
+            context=state.get("context", ""),
+            profile=state.get("model_profile", MODEL_PROFILE),
+        )
+        state["memory_proposals"] = proposals
+        state["memory_error"] = error
 
     @staticmethod
     def _plan_for(task: str) -> str:
@@ -319,6 +376,7 @@ class AgentService:
             raise FrameworkError("Agent task is not awaiting plan approval", code="agent_not_awaiting_plan")
         state["status"] = "running"
         state["progress"] = [*state.get("progress", []), "Plan approved", "Understanding request"]
+        self._persist(task_id)
         self._launch(task_id, state.get("context", ""))
         return self._response(task_id)
 
@@ -331,10 +389,8 @@ class AgentService:
         state["status"] = "running"
         state["continuation"] = answer
         state["progress"] = [*state.get("progress", []), "Clarification received"]
-        if self.supervisor.enabled:
-            self._launch(task_id, state.get("context", ""))
-        else:
-            self._launch_with_continuation(task_id, answer)
+        self._persist(task_id)
+        self._launch_with_continuation(task_id, answer)
         return self._response(task_id)
 
     def _launch_with_continuation(self, task_id: str, answer: str) -> None:
@@ -366,8 +422,9 @@ class AgentService:
         except Exception as exc:
             state.update(status="failed", error=f"{getattr(exc, 'code', 'agent_failed')}: {exc}")
             state["progress"].append("Failed")
-            self._save(task_id)
+            self._persist(task_id)
             return
+        await self._extract_memory(task_id, result.summary)
         self._store_result(task_id, result)
 
     def _store_result(self, task_id: str, result: Any) -> None:
@@ -409,7 +466,7 @@ class AgentService:
             state["status"] = "awaiting_user"
             state["execution_status"] = "waiting"
             progress.append("Waiting for clarification")
-            self._save(task_id)
+            self._persist(task_id)
             return
         if result.pending_command:
             state["pending_command"] = result.pending_command
@@ -419,7 +476,7 @@ class AgentService:
                 result.change_set.workspace_id = state.get("workspace_id", result.change_set.workspace_id)
                 state["change_set"] = result.change_set
             progress.append("Command approval required")
-            self._save(task_id)
+            self._persist(task_id)
             return
         if result.change_set:
             result.change_set.workspace_id = state.get("workspace_id", result.change_set.workspace_id)
@@ -587,6 +644,7 @@ class AgentService:
             state["execution_status"] = "cancelled"
             state.pop("pending_command", None)
             state["progress"] = [*state.get("progress", []), "Cancelled"]
+            self._persist(task_id)
         return self._response(task_id)
 
     def pause(self, task_id: str) -> AgentTaskResponse:
@@ -659,11 +717,13 @@ class AgentService:
             state["status"] = "failed"
             state["progress"] = [*state.get("progress", []), "Command failed"]
             state.pop("pending_command", None)
+            self._persist(task_id)
             return self._response(task_id)
         state["command_result"] = result
         state.pop("pending_command", None)
         state["status"] = "running"
         state["progress"] = [*state.get("progress", []), "Command completed", "Analyzing command result"]
+        self._persist(task_id)
         staged = {
             change.path: {"type": change.change_type, "content": change.proposed_content}
             for change in (state.get("change_set").changes if state.get("change_set") else [])
@@ -706,8 +766,9 @@ class AgentService:
             state["status"] = "failed"
             state["error"] = f"{getattr(exc, 'code', 'agent_failed')}: {exc}"
             state["progress"].append("Failed")
-            self._save(task_id)
+            self._persist(task_id)
             return self._response(task_id)
+        await self._extract_memory(task_id, resumed.summary)
         self._store_result(task_id, resumed)
         return self._response(task_id)
 
@@ -719,6 +780,7 @@ class AgentService:
         state["status"] = "rejected"
         state["error"] = "The requested command was rejected by the user."
         state["progress"] = [*state.get("progress", []), "Command rejected"]
+        self._persist(task_id)
         return self._response(task_id)
 
     def _response(self, task_id: str) -> AgentTaskResponse:
@@ -750,39 +812,6 @@ class AgentService:
             options=list(state.get("options", [])),
             model_profile=state.get("model_profile", MODEL_PROFILE),
             model_used=state.get("model_used") or (state.get("change_set").model_used if state.get("change_set") else None),
-            routing_metadata=dict(state.get("routing_metadata", {})),
-            objective=state.get("objective", state.get("task", "")),
-            user_constraints=list(state.get("user_constraints", [])),
-            current_step=state.get("current_step", ""),
-            completed_steps=list(state.get("completed_steps", [])),
-            pending_steps=list(state.get("pending_steps", [])),
-            relevant_files=list(state.get("relevant_files", [])),
-            modified_files=list(state.get("modified_files", [])),
-            dependencies=list(state.get("dependencies", [])),
-            errors_encountered=list(state.get("errors_encountered", [])),
-            previous_attempts=int(state.get("previous_attempts", 0) or 0),
-            remaining_blockers=list(state.get("remaining_blockers", [])),
-            next_retry_at=state.get("next_retry_at"),
-            acceptance_record=list(state.get("acceptance_record", [])),
-            execution_status=state.get("execution_status", "queued"),
-            change_status=state.get("change_status", "not_applicable"),
-            verification_status=state.get("verification_status", "not_applicable"),
-            verification_evidence=list(state.get("verification_evidence", [])),
-            context_files_used=list(state.get("context_files_used", [])),
-            memory_used=int(state.get("memory_used", 0) or 0),
-            symbols_found=int(state.get("symbols_found", 0) or 0),
-            diagnostics=list(state.get("debugging", {}).get("diagnostics", [])),
-            debug_stage=str(state.get("debugging", {}).get("stage", "idle")),
-            correction_attempt=int(state.get("debugging", {}).get("total_correction_attempts", 0) or 0),
-            correction_budget={
-                "max_attempts_per_error": int(state.get("debugging", {}).get("max_correction_attempts", 3) or 3),
-                "max_total_attempts": int(state.get("debugging", {}).get("max_total_corrections", 8) or 8),
-                "max_identical_failed_actions": int(state.get("debugging", {}).get("max_identical_failed_actions", 2) or 2),
-                "max_tool_steps": int(state.get("debugging", {}).get("max_tool_steps", 30) or 30),
-            },
-            correction_history=list(state.get("debugging", {}).get("correction_history", [])),
-            checkpoint_available=bool(state.get("debugging", {}).get("checkpoint_available", False) or (state.get("change_set") and state.get("change_set").checkpoint_id)),
-            verification_command=list(state.get("debugging", {}).get("verification_command", [])),
-            affected_files=list(state.get("debugging", {}).get("affected_files", [])),
-            remaining_failures=list(state.get("debugging", {}).get("remaining_failures", [])),
+            memory_proposals=state.get("memory_proposals", []),
+            memory_error=state.get("memory_error"),
         )

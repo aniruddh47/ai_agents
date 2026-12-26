@@ -72,3 +72,22 @@ def test_code_index_does_not_return_all_context_when_query_has_no_hits(tmp_path)
     index.refresh(workspace_id)
 
     assert index.context_chunks(workspace_id, "missing-token") == []
+
+
+def test_code_index_persists_local_embeddings_and_returns_ranking_metadata(tmp_path):
+    (tmp_path / "auth.py").write_text(
+        "def authorize_request(credentials):\n"
+        "    return credentials.is_valid\n",
+        encoding="utf-8",
+    )
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    index = CodeIndexService(workspace, tmp_path / "code-index.sqlite3")
+    index.refresh(workspace_id)
+
+    chunks = index.context_chunks(workspace_id, "authorize request", signals={"active_file": "auth.py"})
+
+    assert chunks and chunks[0]["path"] == "auth.py"
+    assert "score" in chunks[0] and "active file" in chunks[0]["reasons"]
+    with index._connect() as connection:
+        assert connection.execute("SELECT embedding_json FROM chunks").fetchone()["embedding_json"] != "[]"

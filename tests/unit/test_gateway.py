@@ -141,7 +141,7 @@ class FailingThenMockProvider(BaseProvider):
 
 
 @pytest.mark.asyncio
-async def test_gateway_falls_back_to_second_approved_model(settings, catalog):
+async def test_gateway_never_returns_mock_text_after_a_provider_failure(settings, catalog):
     provider = FailingThenMockProvider(1, RateLimitError("limited"))
     gateway = ModelGateway(provider, settings=settings, catalog=catalog)
     response = await gateway.complete([{"role": "user", "content": "fallback"}], profile="coding")

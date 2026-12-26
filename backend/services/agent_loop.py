@@ -23,14 +23,17 @@ from backend.core.security import redact_secrets
 from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.code_index_service import CodeIndexService
-from backend.services.checkpoint_service import content_hash
-from backend.services.error_policy import error_metadata
+from backend.services.run_store import RunStore
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 from backend.services.tool_output_compression import compact_tool_output
+from backend.services.error_policy import error_metadata
 
-AGENT_PROFILE = "auto"
-MAX_STEPS = 30
-MAX_TOOL_CHARS = 12_000
+AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
+MAX_STEPS = 14
+MAX_TOOL_CHARS = 6_000
+MAX_PROMPT_CHARS = 24_000
+MAX_RECENT_ROUNDS = 2
+MAX_ACTIVITY_SUMMARY_CHARS = 2_000
 MAX_STAGED_FILES = 20
 MAX_LIST_FILES = 300
 
@@ -257,16 +260,16 @@ class AgentLoop:
         edit_service: EditService,
         command_service: AgentCommandService | None = None,
         git_service: Any | None = None,
-        run_store: Any | None = None,
         code_index: CodeIndexService | None = None,
+        run_store: RunStore | None = None,
     ):
         self.gateway = gateway
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.command_service = command_service or AgentCommandService(workspace_service)
         self.git_service = git_service
-        self.run_store = run_store
         self.code_index = code_index
+        self.run_store = run_store
 
     async def run(
         self,
@@ -899,6 +902,58 @@ class AgentLoop:
         return {"ok": True, "path": path, "note": "file deletion staged for user approval"}
 
     # ---------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _compact_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if sum(len(str(message.get("content", ""))) for message in messages) <= MAX_PROMPT_CHARS:
+            return messages
+
+        prefix = messages[:2]
+        history = messages[2:]
+        round_starts = [
+            index
+            for index, message in enumerate(history)
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        ]
+        keep_from = round_starts[-MAX_RECENT_ROUNDS] if len(round_starts) > MAX_RECENT_ROUNDS else 0
+        summary = AgentLoop._summarize_activity(history[:keep_from])
+        compacted = [*prefix]
+        if summary:
+            compacted.append(
+                {
+                    "role": "system",
+                    "content": f"Earlier agent activity (summarized to reduce context): {summary}",
+                }
+            )
+        compacted.extend(history[keep_from:])
+        return compacted
+
+    @staticmethod
+    def _summarize_activity(messages: list[dict[str, Any]]) -> str:
+        entries: list[str] = []
+        for message in messages:
+            if message.get("role") == "assistant":
+                calls = message.get("tool_calls") or []
+                names = [
+                    str(call.get("function", {}).get("name", "unknown"))
+                    for call in calls
+                    if isinstance(call, dict)
+                ]
+                if names:
+                    entries.append("calls " + ", ".join(names))
+                content = str(message.get("content", "")).strip()
+                if content:
+                    entries.append(content[:280])
+            elif message.get("role") == "tool":
+                try:
+                    result = json.loads(str(message.get("content", "{}")))
+                except json.JSONDecodeError:
+                    result = {}
+                if isinstance(result, dict) and result.get("error"):
+                    entries.append(f"tool error: {str(result['error'])[:280]}")
+                else:
+                    entries.append("tool result: ok")
+        return " | ".join(entries)[:MAX_ACTIVITY_SUMMARY_CHARS]
 
     @staticmethod
     def _normalize(raw: str) -> str | None:

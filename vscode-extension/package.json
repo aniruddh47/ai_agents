@@ -34,6 +34,7 @@
     "onCommand:mantis.addSelection",
     "onCommand:mantis.editSelection",
     "onCommand:mantis.editCurrentFile",
+    "onCommand:mantis.generateTestsForActiveFile",
     "onCommand:mantis.reviewPendingChanges",
     "onCommand:mantis.acceptAllChanges",
     "onCommand:mantis.rejectAllChanges",
@@ -125,6 +126,10 @@
         "title": "Mantis: Edit Current File"
       },
       {
+        "command": "mantis.generateTestsForActiveFile",
+        "title": "Mantis: Generate Tests for Active File"
+      },
+      {
         "command": "mantis.reviewPendingChanges",
         "title": "Mantis: Review Pending Changes"
       },
@@ -156,6 +161,11 @@
         {
           "group": "navigation@2",
           "command": "mantis.editCurrentFile",
+          "when": "editorTextFocus"
+        },
+        {
+          "group": "navigation@3",
+          "command": "mantis.generateTestsForActiveFile",
           "when": "editorTextFocus"
         }
       ]

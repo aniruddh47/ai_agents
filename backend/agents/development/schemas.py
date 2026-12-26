@@ -1,5 +1,7 @@
 """Pydantic contracts for Mantis development requests."""
 
+from __future__ import annotations
+
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -710,6 +712,7 @@ class DevelopmentChatRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
+    excluded_context_ids: list[str] = Field(default_factory=list, max_length=50)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     terminal_command: str | None = Field(default=None, max_length=4_000)
     terminal_exit_code: int | None = Field(default=None, ge=-1, le=255)
@@ -760,3 +763,32 @@ class ChatResult(BaseModel):
     usage: dict[str, int]
     latency_ms: float
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+MemoryAction = Literal["add", "update", "remove"]
+MemoryProposalStatus = Literal["pending", "approved", "rejected"]
+
+
+class MemoryProposalRequest(BaseModel):
+    action: MemoryAction
+    fact: str = Field(min_length=1, max_length=500)
+    reason: str = Field(min_length=1, max_length=2_000)
+    existing_fact: str | None = Field(default=None, max_length=500)
+
+
+class MemoryProposal(BaseModel):
+    proposal_id: str
+    workspace_key: str
+    action: MemoryAction
+    fact: str
+    reason: str
+    existing_fact: str | None = None
+    status: MemoryProposalStatus
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class MemoryState(BaseModel):
+    content: str
+    entries: list[str] = Field(default_factory=list)
+    proposals: list[MemoryProposal] = Field(default_factory=list)

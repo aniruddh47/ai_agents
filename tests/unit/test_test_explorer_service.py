@@ -35,3 +35,15 @@ async def test_run_only_accepts_discovered_test_case(tmp_path):
 
     assert result["status"] == "passed"
     assert result["exit_code"] == 0
+
+
+def test_discovery_uses_builtin_node_runner_without_package_json(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "login.test.js").write_text("import test from 'node:test';\ntest('login form', () => {});\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+
+    tests = TestExplorerService(workspace).discover(workspace_id)
+
+    assert tests["framework"] == "node"
+    assert tests["runner_available"] is True

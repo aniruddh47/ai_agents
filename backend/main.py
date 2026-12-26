@@ -41,8 +41,12 @@ from backend.services.workspace_service import WorkspaceService
 from backend.services.lsp_service import LspService
 from backend.services.debugger_service import DebuggerService
 from backend.services.test_explorer_service import TestExplorerService
+from backend.services.autonomous_testing_service import AutonomousTestingService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
+from backend.services.memory_service import MemoryService
+from backend.services.agent_task_store import AgentTaskStore
+from backend.services.code_index_service import CodeIndexService
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.services.memory_service import MemoryService
 from backend.services.optimization_metrics import OptimizationMetrics
@@ -50,6 +54,16 @@ from backend.services.planning_service import PlanningService, PlanningStore
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
+from backend.services.postgres_database import PostgresDatabase
+from backend.services.postgres_services import (
+    PostgresAgentTaskStore,
+    PostgresCheckpointService,
+    PostgresCodeIndexService,
+    PostgresConversationService,
+    PostgresDiagnosticsService,
+    PostgresHistoryService,
+    PostgresMemoryService,
+)
 
 
 def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
@@ -202,6 +216,12 @@ def create_app(
     # can use Test Explorer over HTTP and Python debugging over DAP/WebSocket.
     # They remain workspace-scoped and do not alter the existing agent loop.
     app.state.test_explorer = TestExplorerService(workspace_service)
+    app.state.autonomous_testing = AutonomousTestingService(
+        workspace_service,
+        app.state.test_explorer,
+        app.state.edit_service,
+        runtime_gateway,
+    )
     app.state.debugger_service = DebuggerService(workspace_service)
     app.state.code_index = code_index
     app.state.index_coordinator = WorkspaceIndexCoordinator(workspace_service, code_index)
@@ -209,9 +229,21 @@ def create_app(
     app.state.context_service = ContextService(workspace_service, app.state.code_index, optimization_metrics)
     app.state.context_service.set_memory_service(app.state.memory_service)
     app.state.productivity_service = ProductivityService(workspace_service)
-    app.state.history_service = HistoryService(workspace_service, history_storage_path)
-    app.state.diagnostics_service = DiagnosticsService(diagnostics_path)
-    app.state.conversation_service = ConversationService(conversation_db_path)
+    app.state.history_service = (
+        PostgresHistoryService(workspace_service, postgres)
+        if postgres
+        else HistoryService(workspace_service, history_storage_path)
+    )
+    app.state.diagnostics_service = (
+        PostgresDiagnosticsService(postgres)
+        if postgres
+        else DiagnosticsService(diagnostics_path)
+    )
+    app.state.conversation_service = (
+        PostgresConversationService(postgres)
+        if postgres
+        else ConversationService(conversation_db_path)
+    )
     app.state.development_agent = development_agent
     app.state.intent_router = IntentRouter(runtime_gateway)
     if gateway is not None and planning_db_path is None:

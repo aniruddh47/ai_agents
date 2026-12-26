@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
+    port: int = Field(default=8001, ge=1, le=65535, validation_alias=AliasChoices("PORT", "port"))
     model_provider: str = "anthropic"
     groq_api_key: str | None = Field(default=None, repr=False)
     anthropic_api_key: str | None = Field(default=None, repr=False)
@@ -151,7 +152,8 @@ class Settings(BaseSettings):
     # directory; deployments should set this explicitly.
     mantis_workspace_roots: str | None = Field(default=None, repr=False)
     mantis_allowed_origins: str | None = Field(default=None, repr=False)
-    database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "database_backend"))
+    database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "DB_TYPE", "database_backend"))
+    database_synchronization: bool = Field(default=False, validation_alias=AliasChoices("DATABASE_SYNCHRONIZATION", "database_synchronization"))
     database_url: str | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_URL", "database_url"))
     database_host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("DATABASE_HOST", "database_host"))
     database_port: int = Field(default=5432, validation_alias=AliasChoices("DATABASE_PORT", "database_port"))
@@ -196,6 +198,48 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()
+
+
+class DatabaseSettings(BaseSettings):
+    """Database-specific compatibility settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "DB_TYPE", "backend"))
+    synchronization: bool = Field(default=False, validation_alias=AliasChoices("DATABASE_SYNCHRONIZATION", "synchronization"))
+    host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("DATABASE_HOST", "DB_HOST", "host"))
+    port: int = Field(default=5432, ge=1, le=65535, validation_alias=AliasChoices("DATABASE_PORT", "DB_PORT", "port"))
+    database: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_NAME", "DB_NAME", "database"))
+    user: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_USER", "DB_USER", "user"))
+    password: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_PASSWORD", "DB_PASS", "password"))
+    database_schema: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_SCHEMA", "DB_SCHEMA", "database_schema"))
+    url: str | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_URL", "url"))
+    sslmode: str = "prefer"
+
+    @field_validator("backend")
+    @classmethod
+    def normalize_legacy_backend(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized in {"postgres", "postgresql"}:
+            return "postgresql"
+        if normalized != "sqlite":
+            raise ValueError("Database backend must be 'sqlite' or 'postgresql'")
+        return normalized
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def normalize_legacy_password(cls, value: object) -> object:
+        return None if value is None or str(value).strip() == "" else value
+
+
+@lru_cache(maxsize=1)
+def get_database_settings() -> DatabaseSettings:
+    return DatabaseSettings()
 
 
 @lru_cache(maxsize=1)

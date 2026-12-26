@@ -17,7 +17,8 @@ agents:
     agent_id: A06
     module: backend.agents.development
   testing_qa:
-    status: planned
+    status: implemented
+    module: backend.services.autonomous_testing_service
   code_review_security:
     status: planned
   knowledge_brand:

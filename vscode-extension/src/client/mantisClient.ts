@@ -160,6 +160,30 @@ export class MantisClient {
     return this.request(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}${suffix}`, { method: "DELETE", signal });
   }
 
+
+  // public async renameConversation(conversationId: string, title: string, workspaceId?: string, signal?: AbortSignal): Promise<Conversation> {
+  //   return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}`, {
+  //     method: "PATCH",
+  //     body: JSON.stringify({ title, workspace_id: workspaceId ?? null }),
+  //     signal,
+  //   });
+  // }
+
+  // public async deleteConversation(conversationId: string, workspaceId?: string, signal?: AbortSignal): Promise<{ status: string; conversation_id: string }> {
+  //   const suffix = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
+  //   return this.request(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}${suffix}`, {
+  //     method: "DELETE",
+  //     signal,
+  //   });
+  // }
+
+  public async clearConversation(conversationId: string, signal?: AbortSignal): Promise<Conversation> {
+    return this.request<Conversation>(`/api/v1/development/conversations/${encodeURIComponent(conversationId)}/clear`, {
+      method: "POST",
+      signal,
+    });
+  }
+
   public async chat(payload: {
     task_id: string;
     task: string;
@@ -173,6 +197,7 @@ export class MantisClient {
     terminal_output?: string;
     terminal_command?: string;
     terminal_exit_code?: number;
+    excluded_context_ids?: string[];
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     model_profile?: string;
   }, signal?: AbortSignal): Promise<ChatResult> {
@@ -294,6 +319,36 @@ export class MantisClient {
     const params = new URLSearchParams({ workspace_id: workspaceId });
     if (conversationId) params.set("conversation_id", conversationId);
     return this.request<EditProposal[]>(`/api/v1/development/edit?${params.toString()}`, { signal });
+  }
+
+  public async proposeAutonomousTests(workspaceId: string, payload: { changed_paths: string[]; model_profile?: string; conversation_id?: string; requirement?: string }, signal?: AbortSignal): Promise<{ workflow_id: string | null; framework: string; status: string; message?: string; test_cases: unknown[]; proposal?: EditProposal }> {
+    return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/autonomous/propose`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    });
+  }
+
+  public async runAutonomousTests(workflowId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/development/tests/autonomous/${encodeURIComponent(workflowId)}/run`, {
+      method: "POST",
+      body: "{}",
+      signal,
+    });
+  }
+
+  public async runWorkspaceTests(workspaceId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/run`, {
+      method: "POST", body: JSON.stringify({}), signal,
+    });
+  }
+
+  public async proposeAutonomousCorrection(workflowId: string, payload: { model_profile?: string }, signal?: AbortSignal): Promise<{ workflow_id: string; status: string; proposal?: EditProposal; analysis?: Record<string, unknown>; message?: string }> {
+    return this.request(`/api/v1/development/tests/autonomous/${encodeURIComponent(workflowId)}/correction`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    });
   }
 
   public async spending(signal?: AbortSignal): Promise<UsageSnapshot> {

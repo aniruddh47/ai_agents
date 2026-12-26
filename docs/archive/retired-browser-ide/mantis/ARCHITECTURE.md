@@ -37,4 +37,17 @@ React/Vite renderer
 - `POST /api/v1/development/workspaces/{workspace_id}/run`
 - `POST /api/v1/development/chat`
 
-The endpoint returns complete assistant responses in Phase 1. Streaming, explicit plans, LSP, diagnostics, and workflow graphs remain later work.
+The endpoint returns complete assistant responses in Phase 1. Streaming and workflow graphs remain later work.
+
+## Persistent code index
+
+`CodeIndexService` stores workspace metadata in a per-user SQLite database:
+
+- `files` records the workspace-relative path, language, size, modification time, and content hash.
+- `symbols` stores classes, functions, methods, interfaces, types, and enums with line/column locations.
+- `chunks` stores overlapping text windows for context retrieval.
+- `chunks_fts` provides SQLite FTS5 full-text search.
+
+The index is refreshed when a workspace opens, after Mantis file operations, and from the workspace watcher for external changes. Unchanged files are skipped by hash. Deleted files and their symbols/chunks are removed. Secret files, symlinks, ignored directories, and files above the workspace size limit are never indexed.
+
+The Search panel uses the index for ordinary text queries; regex, path, glob, case-sensitive, and whole-word queries continue to use the validated live scanner. Agent Mode search tools and `@workspace` context use ranked indexed chunks. The index is lexical and persistent; embeddings/vector retrieval and cross-language semantic analysis are separate future capabilities.

@@ -846,10 +846,42 @@ async def open_workspace(payload: WorkspaceOpenRequest, request: Request) -> Wor
             edit_recovery=recovery,
             files_complete=bool(discovery.get("complete", True)),
         )
+    except CodeIndexError as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
     except (OSError, WorkspaceError) as exc:
         if isinstance(exc, WorkspaceError):
             _raise_http(exc)
         raise HTTPException(status_code=400, detail={"code": "invalid_workspace", "message": "Workspace could not be opened"}) from exc
+
+
+@router.get("/workspaces/{workspace_id}/index", response_model=CodeIndexStatus)
+async def code_index_status(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index.status(workspace_id))
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/index/refresh", response_model=CodeIndexStatus)
+async def refresh_code_index(workspace_id: str, request: Request) -> CodeIndexStatus:
+    try:
+        return CodeIndexStatus.model_validate(request.app.state.code_index.refresh(workspace_id))
+    except (WorkspaceError, CodeIndexError) as exc:
+        if isinstance(exc, CodeIndexError):
+            raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/workspaces/{workspace_id}/index/symbols", response_model=list[CodeSymbol])
+async def code_index_symbols(workspace_id: str, request: Request, query: str = "", limit: int = 100) -> list[CodeSymbol]:
+    try:
+        symbols = request.app.state.code_index.symbols(workspace_id, query, limit=min(max(limit, 1), 500))
+        return [CodeSymbol.model_validate(item) for item in symbols]
+    except WorkspaceError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
 
 
 @router.get("/workspaces/{workspace_id}/files", response_model=list)
@@ -1220,6 +1252,7 @@ async def replace_workspace(workspace_id: str, payload: ReplaceRequest, request:
         if changes:
             checkpoint = request.app.state.checkpoint_service.apply(workspace_id, changes, task_id="global-search-replace")
             checkpoint_id = checkpoint.checkpoint_id
+            request.app.state.code_index.refresh(workspace_id)
         return ReplaceResponse(
             files=[ReplaceFileResult(path=path, replacements=count) for path, _, _, count in replacements],
             total_replacements=sum(item[3] for item in replacements),
@@ -1268,6 +1301,11 @@ async def watch_workspace(websocket: WebSocket, workspace_id: str) -> None:
                     paths.append(relative.as_posix())
                 if paths:
                     websocket.app.state.context_service.invalidate(workspace_id)
+                    for relative in sorted(set(paths)):
+                        try:
+                            await asyncio.to_thread(websocket.app.state.code_index.refresh_file, workspace_id, relative)
+                        except CodeIndexError as exc:
+                            await websocket.send_json({"type": "index_error", "code": exc.code, "message": str(exc)})
                     await websocket.send_json({"type": "changes", "paths": sorted(set(paths))})
     except asyncio.CancelledError:
         raise
@@ -1360,6 +1398,45 @@ async def run_workspace_tests(workspace_id: str, payload: dict, request: Request
     except (WorkspaceError, ExecutionError) as exc:
         _raise_http(exc)
     raise AssertionError("unreachable")
+
+
+@router.post("/workspaces/{workspace_id}/tests/autonomous/propose")
+async def propose_autonomous_tests(workspace_id: str, payload: dict, request: Request) -> dict[str, object]:
+    changed_paths = payload.get("changed_paths")
+    if not isinstance(changed_paths, list) or not all(isinstance(path, str) for path in changed_paths):
+        raise HTTPException(status_code=422, detail="changed_paths must be a list of workspace-relative file paths")
+    try:
+        return await request.app.state.autonomous_testing.propose(
+            workspace_id=workspace_id,
+            changed_paths=changed_paths[:100],
+            profile=str(payload.get("model_profile") or "auto"),
+            conversation_id=payload.get("conversation_id") if isinstance(payload.get("conversation_id"), str) else None,
+            requirement=payload.get("requirement") if isinstance(payload.get("requirement"), str) else None,
+        )
+    except (WorkspaceError, FrameworkError) as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/tests/autonomous/{workflow_id}/run")
+async def run_autonomous_tests(workflow_id: str, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.run(workflow_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/tests/autonomous/{workflow_id}/correction")
+async def propose_autonomous_correction(workflow_id: str, payload: dict, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.propose_correction(
+            workflow_id,
+            profile=str(payload.get("model_profile") or "auto"),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/workspaces/{workspace_id}/dependency-graph")
@@ -1582,7 +1659,43 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             context_files=[], usage={}, latency_ms=0,
             metadata={"intent": decision.intent, "options": decision.options, "model_profile": model_profile, "routing": routing_metadata},
         )
+    if decision.task_kind == "testing" and decision.intent in {"small_edit", "multi_step_task"} and not decision.read_only and payload.workspace_id:
+        # A request to run tests is an explicit, non-writing operation. Route it
+        # directly to Test Explorer instead of asking the general chat model.
+        if re.search(r"\b(run|execute|rerun)\b", payload.task, re.I):
+            try:
+                result = await request.app.state.test_explorer.run(payload.workspace_id)
+            except (WorkspaceError, ExecutionError) as exc:
+                _raise_http(exc)
+                raise AssertionError("unreachable")
+            status_text = "passed" if result.get("status") == "passed" else "failed"
+            return ChatResult(
+                task_id=payload.task_id, mode=payload.mode,
+                answer=f"Test execution {status_text}. See the attached execution result for output and exit code.",
+                model_used="test-explorer", context_files=[], usage={}, latency_ms=float(result.get("duration_ms", 0)),
+                metadata={"intent": decision.intent, "task_kind": decision.task_kind, "workflow": "tests_ran", "test_result": result, "model_profile": model_profile, "routing": routing_metadata},
+            )
+        # Test generation needs a concrete source file. The extension applies
+        # this directive using the same safe autonomous-testing workflow used
+        # after an approved source edit.
+        if payload.current_file:
+            return ChatResult(
+                task_id=payload.task_id, mode=payload.mode,
+                answer=f"Generating tests for {payload.current_file} from the current implementation and your requirement.",
+                model_used="test-generator", context_files=[payload.current_file], usage={}, latency_ms=0,
+                metadata={"intent": decision.intent, "task_kind": decision.task_kind, "workflow": "generate_tests", "changed_paths": [payload.current_file], "model_profile": model_profile, "routing": routing_metadata},
+            )
     if decision.intent in {"small_edit", "multi_step_task"} and payload.mode == "ask":
+        if payload.workspace_id and request.app.state.workspace_service.is_trusted(payload.workspace_id):
+            # Chat is the normal entry point in the VS Code view. Return a
+            # workflow directive so the client opens the existing approval-
+            # gated edit flow with the exact workspace/context it just sent.
+            return ChatResult(
+                task_id=payload.task_id, mode=payload.mode,
+                answer="I found a coding request. Preparing an approval-gated change proposal from the current workspace.",
+                model_used="workflow-router", context_files=[], usage={}, latency_ms=0,
+                metadata={"intent": decision.intent, "task_kind": decision.task_kind, "workflow": "propose_edit", "model_profile": model_profile, "routing": routing_metadata},
+            )
         return ChatResult(
             task_id=payload.task_id, mode=payload.mode,
             answer="Open a project folder and I can read the relevant files, prepare the code changes, show you the diff, and apply them only after you approve. I can still draft standalone code here without a workspace.",
@@ -1601,7 +1714,10 @@ async def chat(payload: DevelopmentChatRequest, request: Request) -> ChatResult:
             terminal_output=None if payload.mode == "ask" and payload.terminal_output else payload.terminal_output,
             query=payload.task,
             session_id=payload.conversation_id or payload.task_id,
+            excluded_context_ids=payload.excluded_context_ids,
         )
+    except CodeIndexError as exc:
+        raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
     except WorkspaceError as exc:
         _raise_http(exc)
         raise AssertionError("unreachable")
@@ -2349,6 +2465,7 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
     state["progress"] = [*state.get("progress", []), "Applying approved changes"]
     if not pending:
         state["progress"].append("Completed")
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 
@@ -2442,6 +2559,7 @@ async def reject_agent(task_id: str, payload: ChangeDecisionRequest, request: Re
     state["change_status"] = "partially_applied" if remaining and any(change.status == "applied" for change in proposal.changes) else "proposed" if remaining else "rejected"
     state["verification_status"] = "stale" if any(change.status == "applied" for change in proposal.changes) else "not_applicable"
     state["progress"] = [*state.get("progress", []), "Changes rejected"]
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 
@@ -2464,6 +2582,7 @@ async def undo_agent(task_id: str, request: Request) -> AgentTaskResponse:
     state["change_status"] = "proposed" if proposal.status == "pending" else "rejected"
     state["verification_status"] = "stale" if proposal.status == "pending" else "not_applicable"
     state["progress"] = [*state.get("progress", []), "AI checkpoint restored"]
+    request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)
 
 

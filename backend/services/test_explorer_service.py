@@ -45,6 +45,8 @@ class TestExplorerService:
             available = importlib_util_find("pytest" if framework == "pytest" else "unittest")
         elif framework in {"vitest", "jest"}:
             available = any((root / "node_modules" / ".bin" / name).exists() for name in ("vitest", "jest", "vitest.cmd", "jest.cmd"))
+        elif framework == "node":
+            available = shutil.which("node") is not None
         return {"framework": framework, "runner_available": available, "files": tests,
                 "message": None if available else "Install the configured test runner in this workspace before running tests."}
 
@@ -149,6 +151,15 @@ class TestExplorerService:
                 command.extend(["-t" if runner == "vitest" else "--testNamePattern", case])
             if os.name == "nt":
                 command = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline(command)]
+        elif framework == "node":
+            # node:test is included with supported Node versions and avoids an
+            # npm install for plain JavaScript/HTML projects.
+            node = shutil.which("node")
+            if not node:
+                raise ExecutionError("Node.js is required to run generated JavaScript tests", code="test_runner_unavailable")
+            command = [node, "--test", *targets]
+            if case:
+                command.extend(["--test-name-pattern", case])
         else:
             raise ExecutionError("The detected test framework is not supported by Test Explorer", code="test_runner_unsupported")
         environment = sanitized_process_environment()
@@ -227,8 +238,12 @@ class TestExplorerService:
                 text = ""
             if "pytest" in text:
                 return "pytest"
+            if "unittest" in text:
+                return "unittest"
         if any(path.casefold().endswith(".py") for path in test_files):
             return "pytest"
+        if any(path.casefold().endswith((".js", ".mjs", ".cjs")) for path in test_files):
+            return "node"
         return "unknown"
 
 

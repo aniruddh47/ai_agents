@@ -25,14 +25,18 @@ type HostMessage =
   | { type: "showDiagnostics" }
   | { type: "selectWorkspace" }
   | { type: "backend"; action: "start" | "restart" | "stop" | "check" }
+  | { type: "cancelRequest" }
   | { type: "addSelection" }
   | { type: "removeAttachment" }
+  | { type: "excludeContext"; contextId: string }
+  | { type: "webviewError"; message: string }
   | { type: "startEdit"; text: string; path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string };
 
 function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
   if (message.type === "ready" || message.type === "newChat" || message.type === "history" || message.type === "usage" || message.type === "usageClosed" || message.type === "openSettings" || message.type === "retryConnection" || message.type === "showDiagnostics" || message.type === "selectWorkspace" || message.type === "addSelection" || message.type === "removeAttachment") return true;
+  if (message.type === "excludeContext") return typeof message.contextId === "string" && message.contextId.length <= 500;
   if (message.type === "openConversation" || message.type === "deleteConversation") return typeof message.conversationId === "string";
   if (message.type === "renameConversation") return typeof message.conversationId === "string" && typeof message.title === "string";
   if (message.type === "send") return typeof message.text === "string" && ["auto", "ask", "plan", "edit", "agent"].includes(String(message.mode)) && typeof message.model === "string";
@@ -52,6 +56,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private workspacePath: string | undefined;
   private conversationId: string | undefined;
   private usageRequested = false;
+  private activeRequestController: AbortController | undefined;
   private composerContext: string | undefined;
   private connectionPromise: Promise<void> | undefined;
   private connectionGeneration = 0;
@@ -60,10 +65,12 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private readonly proposals = new Map<string, EditProposal>();
   private readonly plans = new Map<string, AgentPlan>();
   private readonly executions = new Map<string, ExecutionRecord>();
+  private readonly testingWorkflows = new Map<string, string>();
   private readonly executionTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly capturedVersions = new Map<string, { path: string; version: number; content: string; workspacePath: string; workspaceId: string }>();
   private capturedEditContext: { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string } | undefined;
   private selectionSuppressed = false;
+  private readonly excludedContextIds = new Set<string>();
 
   public constructor(
     private readonly extensionUri: vscode.Uri,
@@ -136,6 +143,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
 
   public newChat(): void {
     this.conversationId = undefined;
+    this.excludedContextIds.clear();
     this.composerContext = undefined;
     this.capturedEditContext = undefined;
     this.selectionSuppressed = false;
@@ -247,6 +255,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.reveal();
       } else if (message.type === "newChat") {
         this.newChat();
+      } else if (message.type === "excludeContext") {
+        this.excludedContextIds.add(message.contextId);
+        this.post({ type: "contextExcluded", contextId: message.contextId });
       } else if (message.type === "usageClosed") {
         this.usageRequested = false;
       } else if (message.type === "history") {
@@ -264,6 +275,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:mantis-local.mantis");
       } else if (message.type === "retryConnection") {
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
+      } else if (message.type === "cancelRequest") {
+        this.activeRequestController?.abort();
+        this.activeRequestController = undefined;
+        this.post({ type: "busy", value: false });
       } else if (message.type === "showDiagnostics") {
         await this.showDiagnostics();
       } else if (message.type === "selectWorkspace") {
@@ -274,10 +289,15 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.attachSelection();
       } else if (message.type === "removeAttachment") {
         this.composerContext = undefined; this.capturedEditContext = undefined; this.selectionSuppressed = true; this.post({ type: "attachmentRemoved" });
+      } else if (message.type === "webviewError") {
+        this.output.appendLine(`[Mantis ${new Date().toISOString()}] webview render error: ${message.message}`);
       }
     } catch (error: unknown) {
+      const cancelled = (error instanceof DOMException && error.name === "AbortError")
+        || (error instanceof Error && /cancelled|aborted/i.test(error.message))
+        || (message.type === "send" && this.activeRequestController === undefined);
       this.post({ type: "busy", value: false });
-      this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
+      if (!cancelled) this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
       if (message.type === "editAction") {
         const proposal = this.proposals.get(message.taskId);
         if (proposal) {
@@ -289,6 +309,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
           } catch { /* Preserve the original actionable decision error. */ }
         }
       }
+      if (message.type === "send") this.activeRequestController = undefined;
       if (message.type === "planAction") {
         const plan = this.plans.get(message.planId);
         if (plan) this.post({ type: "plan", plan });
@@ -334,6 +355,18 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   public async rejectAllChanges(): Promise<void> { const proposal = [...this.proposals.values()].reverse().find((item) => item.status === "pending"); if (proposal) await this.editAction({ type: "editAction", action: "rejectAll", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else this.reviewPendingChanges(); }
   public async undoLastEdit(): Promise<void> { await this.restoreProposalCards(); const proposal = [...this.proposals.values()].reverse().find((item) => item.changes.some((change) => change.status === "applied")); if (proposal) await this.editAction({ type: "editAction", action: "undo", taskId: proposal.task_id, proposalId: proposal.change_set_id }); else vscode.window.showInformationMessage("There is no Mantis edit to undo."); }
 
+  /** Propose tests for an already-written file, without modifying it. */
+  public async generateTestsForActiveFile(): Promise<void> {
+    if (!this.workspaceId || !this.workspacePath || !vscode.workspace.isTrusted) {
+      throw new Error("Trust and register a workspace before generating tests.");
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) throw new Error("Open the source file that needs tests first.");
+    const path = vscode.workspace.asRelativePath(editor.document.uri, false).replace(/\\/g, "/");
+    if (!path || path.startsWith("../")) throw new Error("The active file is outside the registered workspace.");
+    await this.proposeTests([path]);
+  }
+
   public dispose(): void { this.preview.dispose(); if (this.indexingTimer) clearInterval(this.indexingTimer); for (const timer of this.executionTimers.values()) clearInterval(timer); this.executionTimers.clear(); }
 
   private async send(message: Extract<HostMessage, { type: "send" }>): Promise<void> {
@@ -345,10 +378,17 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: "busy", value: true });
     await this.refreshConnection();
     await this.syncWorkspace();
+    this.activeRequestController?.abort();
+    const controller = new AbortController();
+    this.activeRequestController = controller;
+    this.post({ type: "user", content: text });
+    this.post({ type: "busy", value: true });
+    await this.syncWorkspace(controller.signal);
     if (!this.conversationId) {
-      const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId);
+      const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId, controller.signal);
       this.conversationId = conversation.conversation_id;
       this.post({ type: "activeConversation", conversationId: this.conversationId });
+      this.post({ type: "activeConversation", conversationId: conversation.conversation_id });
     }
     const editor = vscode.window.activeTextEditor;
     const captured = this.capturedEditContext;
@@ -358,6 +398,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const terminalDiagnostics = this.terminalCapture.diagnostics(this.workspacePath);
     this.output.appendLine(`[Mantis ${new Date().toISOString()}] terminal chain: start=${terminalDiagnostics.startEvents} end=${terminalDiagnostics.endEvents} shellIntegration=${terminalDiagnostics.shellIntegrationAvailable} cwd=${terminalDiagnostics.lastCwd ?? "none"} workspace=${terminalDiagnostics.currentWorkspace ?? "none"} matched=${Boolean(terminal)} payload_output=${Boolean(terminal?.output)} payload_ref=${Boolean(terminal)}`);
     this.post({ type: "terminalDiagnostics", diagnostics: { ...terminalDiagnostics, payload_output: Boolean(terminal?.output), payload_ref: Boolean(terminal), payload_command: Boolean(terminal?.command) } });
+    this.composerContext = undefined;
     let effectiveMode = message.mode;
     if (message.mode === "auto") {
       const decision = await this.client.classifyIntent({
@@ -393,12 +434,16 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });
       if (this.conversationId) {
-        await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
-        await this.client.appendConversationMessage(this.conversationId, { role: "assistant", content: `Agent plan created: ${plan.objective}\n${plan.steps.map((step) => `${step.order}. ${step.title}`).join("\n")}` });
+        await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
+        await this.client.appendConversationMessage(this.conversationId, {
+          role: "assistant",
+          content: `Agent plan created: ${plan.objective}\n${plan.steps.map((step) => `${step.order}. ${step.title}`).join("\n")}`,
+        }, controller.signal);
       }
       this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
+      if (this.activeRequestController === controller) this.activeRequestController = undefined;
       return;
     }
     if (effectiveMode === "edit") {
@@ -417,6 +462,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
+      if (this.activeRequestController === controller) this.activeRequestController = undefined;
       return;
     }
     const result = await this.client.chat({
@@ -433,12 +479,45 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       terminal_output: terminal?.output,
       terminal_command: terminal?.command,
       terminal_exit_code: terminal?.exitCode,
+      excluded_context_ids: [...this.excludedContextIds],
       // The active editor is sent separately as current_file. ContextService
       // decides whether it is relevant to this request; treating every active
       // editor as an explicit @file reference injected unrelated files into
       // greetings and general programming questions.
-    });
+    }, controller.signal);
     this.postResult(result);
+    const workflow = String(result.metadata?.workflow ?? "");
+    // Normal Ask/chat exchanges are persisted by the extension until the
+    // backend chat route owns persistence. Workflow responses are persisted
+    // by their approval-gated Edit/Plan/Agent endpoints to avoid duplicate turns.
+    if (!workflow && this.conversationId) {
+      await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
+      await this.client.appendConversationMessage(this.conversationId, {
+        role: "assistant",
+        content: result.answer,
+        model: result.model_used,
+        usage: result.usage,
+        latency_ms: result.latency_ms,
+      }, controller.signal);
+    }
+    if (workflow === "propose_edit" && this.workspaceId) {
+      const proposal = await this.client.proposeEdit({
+        task_id: randomUUID(), task: text, model_profile: message.model, workspace_id: this.workspaceId, conversation_id: this.conversationId,
+        current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(), selection,
+        selection_start_line: captured?.startLine ?? (editor && selection ? editor.selection.start.line : undefined),
+        selection_end_line: captured?.endLine ?? (editor && selection ? editor.selection.end.line : undefined),
+        document_version: captured?.version ?? editor?.document.version, language_id: captured?.language ?? editor?.document.languageId,
+        allow_broader_changes: Boolean(selection && /\b(outside the selection|whole file|entire file|other files as needed|broader changes)\b/i.test(text)),
+      }, controller.signal);
+      this.proposals.set(proposal.task_id, proposal);
+      this.post({ type: "proposal", proposal });
+    } else if (workflow === "generate_tests" && this.workspaceId) {
+      const paths = Array.isArray(result.metadata?.changed_paths) ? result.metadata.changed_paths.filter((item): item is string => typeof item === "string") : [];
+      await this.proposeTests(paths, text);
+    } else if (workflow === "tests_ran") {
+      const testResult = result.metadata?.test_result;
+      if (testResult) this.post({ type: "assistant", content: `Test execution result: ${JSON.stringify(testResult)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+    }
     await this.showUsage();
     if (this.conversationId) {
       await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
@@ -446,6 +525,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     }
     this.clearComposerAttachment();
     this.post({ type: "busy", value: false });
+    if (this.activeRequestController === controller) this.activeRequestController = undefined;
   }
 
   private clearComposerAttachment(): void {
@@ -543,6 +623,21 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       const result = await this.client.decideEdit(proposal.task_id, "apply", proposal, affected, unsaved) as EditProposal;
       this.proposals.set(proposal.task_id, result); this.post({ type: "proposal", proposal: result });
       await this.preview.closeProposal(proposal.change_set_id);
+      const testingWorkflow = this.testingWorkflows.get(proposal.task_id);
+      if (testingWorkflow) {
+        const report = await this.client.runAutonomousTests(testingWorkflow);
+        this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
+          const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
+          if (correction.proposal) {
+            this.proposals.set(correction.proposal.task_id, correction.proposal);
+            this.testingWorkflows.set(correction.proposal.task_id, testingWorkflow);
+            this.post({ type: "proposal", proposal: correction.proposal });
+          } else if (correction.message) {
+            this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          }
+        }
+    } else if (this.workspaceId) await this.proposeTests(affected, proposal.instruction);
     } else if (message.action === "reject" || message.action === "rejectAll" || message.action === "cancel") {
       const action = message.action === "cancel" ? "cancel" : "reject";
       const result = await this.client.decideEdit(proposal.task_id, action, proposal, paths) as EditProposal;
@@ -558,15 +653,97 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     await this.showUsage();
   }
 
+  private async proposeTests(changedPaths: string[], requirement?: string): Promise<void> {
+    if (!this.workspaceId || !changedPaths.length) return;
+    try {
+      const testPlan = await this.client.proposeAutonomousTests(this.workspaceId, {
+        changed_paths: changedPaths,
+        model_profile: "auto",
+        conversation_id: this.conversationId,
+        requirement,
+      });
+      if (testPlan.proposal) {
+        // Generated tests are restricted by the backend to new test files.
+        // The user has already approved the source edit, so apply and execute
+        // this low-impact verification step without another interaction.
+        const applied = await this.client.decideEdit(testPlan.proposal.task_id, "apply", testPlan.proposal);
+        if (!('changes' in applied)) throw new Error("The generated test proposal could not be applied.");
+        this.proposals.set(applied.task_id, applied);
+        if (testPlan.workflow_id) {
+          this.testingWorkflows.set(applied.task_id, testPlan.workflow_id);
+          const report = await this.client.runAutonomousTests(testPlan.workflow_id);
+          this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report.report ?? report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          if (["failed", "retry_limit_reached"].includes(String(report.status ?? "").toLowerCase())) {
+            const correction = await this.client.proposeAutonomousCorrection(testPlan.workflow_id, { model_profile: "auto" });
+            if (correction.proposal) { this.proposals.set(correction.proposal.task_id, correction.proposal); this.testingWorkflows.set(correction.proposal.task_id, testPlan.workflow_id); this.post({ type: "proposal", proposal: correction.proposal }); }
+          }
+        }
+      } else if (testPlan.message) {
+        this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+      }
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test proposal unavailable: ${detail}`);
+      this.post({ type: "assistant", content: `Test generation could not start: ${detail}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+    }
+  }
+
   private async showHistory(): Promise<void> {
-    const conversations = await this.client.listConversations(this.workspaceId);
+    // const conversations = await this.client.listConversations(this.workspaceId);
+    // History is durable application data.  Do not hide saved chats merely
+    // because the workspace registration ID changed after a backend restart.
+    const conversations = await this.client.listConversations();
     this.post({ type: "historyList", conversations });
   }
 
   private async openConversation(conversationId: string): Promise<void> {
-    const conversation = await this.client.getConversation(conversationId, this.workspaceId);
-    if (this.workspaceId && conversation.workspace_id !== this.workspaceId) throw new Error("Conversation belongs to a different workspace.");
-    this.conversationId = conversation.conversation_id;
+    // const conversation = await this.client.getConversation(conversationId, this.workspaceId);
+    // if (this.workspaceId && conversation.workspace_id !== this.workspaceId) throw new Error("Conversation belongs to a different workspace.");
+    // this.conversationId = conversation.conversation_id;
+    const conversation = await this.client.getConversation(conversationId);
+    if (this.workspaceId && conversation.workspace_id && conversation.workspace_id !== this.workspaceId) {
+      throw new Error("Conversation belongs to a different workspace.");
+    }
+    this.conversationId = conversationId;
+    this.post({ type: "historyLoaded", conversation });
+    await this.restoreProposalCards();
+    if (this.usageRequested) await this.showUsage();
+    this.reveal();
+  }
+
+  // private async renameConversation(conversationId: string, title: string): Promise<void> {
+  //   if (!title.trim()) throw new Error("Conversation title cannot be empty.");
+  //   await this.client.renameConversation(conversationId, title.trim(), this.workspaceId);
+  //   await this.showHistory();
+  // }
+
+  // private async deleteConversation(conversationId: string): Promise<void> {
+  //   const conversation = await this.client.getConversation(conversationId);
+  //   const choice = await vscode.window.showWarningMessage(
+  //     `Delete "${conversation.title}"?`,
+  //     { modal: true },
+  //     "Delete",
+  //     "Cancel",
+  //   );
+  //   if (choice !== "Delete") return;
+  //   await this.client.deleteConversation(conversationId, this.workspaceId);
+  //   if (this.conversationId === conversationId) {
+  //     this.conversationId = undefined;
+  //     this.post({ type: "newChat" });
+  //   }
+  //   await this.showHistory();
+  // }
+
+  /*
+    Retained as a named fallback for callers that used the old QuickPick flow.
+  */
+  private async showHistoryQuickPickLegacy(): Promise<void> {
+    const conversations = await this.client.listConversations();
+    if (!conversations.length) { vscode.window.showInformationMessage("No Mantis conversations found."); return; }
+    const picked = await vscode.window.showQuickPick(conversations.map((item) => ({ label: item.title, description: item.updated_at, item })));
+    if (!picked) return;
+    this.conversationId = picked.item.conversation_id;
+    const conversation = await this.client.getConversation(this.conversationId);
     this.post({ type: "historyLoaded", conversation });
     await this.restoreProposalCards();
     if (this.usageRequested) await this.showUsage();
@@ -782,6 +959,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       contextFiles: result.context_files,
       terminalAttachment: this.terminalAttachment(result),
       systemMessage,
+      context: result.metadata?.context,
     });
   }
 

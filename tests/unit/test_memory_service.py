@@ -21,7 +21,7 @@ class MemoryGateway:
         )
 
 
-def test_memory_proposal_is_pending_until_approval(tmp_path):
+def test_memory_proposal_persists_and_approval_updates_file(tmp_path):
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
     db_path = tmp_path / "state" / "memory.sqlite3"
@@ -41,16 +41,31 @@ def test_memory_proposal_is_pending_until_approval(tmp_path):
     assert reloaded.list_proposals(workspace_id) == []
 
 
-def test_memory_rejection_duplicate_secret_and_missing_update_are_blocked(tmp_path):
+def test_memory_rejection_does_not_modify_file(tmp_path):
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
     service = MemoryService(workspace, tmp_path / "memory.sqlite3")
-    service.propose(workspace_id, MemoryProposalRequest(action="add", fact="Use PascalCase", reason="Observed."))
+    proposal = service.propose(workspace_id, MemoryProposalRequest(
+        action="add", fact="Use PascalCase", reason="Observed in the source.",
+    ))
+
+    rejected = service.reject(workspace_id, proposal.proposal_id)
+    assert rejected.status == "rejected"
+    assert not (tmp_path / ".mantis" / "memory.md").exists()
+
+
+def test_memory_blocks_duplicates_secrets_and_missing_updates(tmp_path):
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = MemoryService(workspace, tmp_path / "memory.sqlite3")
+    service.propose(workspace_id, MemoryProposalRequest(
+        action="add", fact="Use pytest -q", reason="Documented.",
+    ))
 
     for request, code in [
-        (MemoryProposalRequest(action="add", fact="Use PascalCase", reason="Duplicate."), "memory_duplicate"),
-        (MemoryProposalRequest(action="add", fact="API key = gsk_123456789012345", reason="Secret."), "memory_sensitive_data"),
-        (MemoryProposalRequest(action="update", fact="Use npm test", existing_fact="Missing", reason="Changed."), "memory_fact_not_found"),
+        (MemoryProposalRequest(action="add", fact="Use pytest -q", reason="Duplicate."), "memory_duplicate"),
+        (MemoryProposalRequest(action="add", fact="API key = gsk_123456789012345", reason="Secret."), "memory_secret"),
+        (MemoryProposalRequest(action="update", fact="Use npm test", existing_fact="Use npm run test", reason="Project docs changed."), "memory_fact_not_found"),
     ]:
         try:
             service.propose(workspace_id, request)
@@ -60,17 +75,7 @@ def test_memory_rejection_duplicate_secret_and_missing_update_are_blocked(tmp_pa
             raise AssertionError(f"Expected {code}")
 
 
-def test_memory_rejection_does_not_modify_file(tmp_path):
-    workspace = WorkspaceService()
-    workspace_id, _ = workspace.open_workspace(str(tmp_path))
-    service = MemoryService(workspace, tmp_path / "memory.sqlite3")
-    proposal = service.propose(workspace_id, MemoryProposalRequest(action="add", fact="Use PascalCase", reason="Observed."))
-
-    assert service.reject(workspace_id, proposal.proposal_id).status == "rejected"
-    assert not (tmp_path / ".mantis" / "memory.md").exists()
-
-
-def test_memory_extracts_pending_proposals_through_provider_independent_gateway(tmp_path):
+def test_memory_extracts_verified_fact_as_pending_proposal(tmp_path):
     workspace = WorkspaceService()
     workspace_id, _ = workspace.open_workspace(str(tmp_path))
     service = MemoryService(workspace, tmp_path / "memory.sqlite3")
@@ -83,5 +88,6 @@ def test_memory_extracts_pending_proposals_through_provider_independent_gateway(
 
     assert error is None
     assert len(proposals) == 1
+    assert proposals[0].fact == "Tests are run with pytest -q"
     assert proposals[0].status == "pending"
     assert not (tmp_path / ".mantis" / "memory.md").exists()

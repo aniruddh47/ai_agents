@@ -1,9 +1,12 @@
 import pytest
+import os
 from fastapi.testclient import TestClient
 
 from backend.core.config import ModelCatalog, ModelProfile, Settings
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
+
+os.environ.setdefault("DATABASE_SYNCHRONIZATION", "false")
 
 
 class AuthorizedTestClient(TestClient):
