@@ -200,6 +200,7 @@ export class MantisClient {
   public async createPlan(payload: {
     task_id: string; request: string; workspace_id?: string; conversation_id?: string; model_profile?: string;
     current_file?: string; current_content?: string; selection?: string; context_refs?: string[];
+    terminal_output?: string; terminal_command?: string; terminal_exit_code?: number;
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
   }, signal?: AbortSignal): Promise<AgentPlan> {
     return this.request<AgentPlan>("/api/v1/development/planning", { method: "POST", body: JSON.stringify(payload), signal });

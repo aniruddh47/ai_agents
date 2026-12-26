@@ -373,6 +373,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
           : "ask";
       this.post({ type: "routing", requestedMode: "auto", selectedMode: effectiveMode, intent: decision.intent, taskKind: decision.task_kind, confidence: decision.confidence });
     }
+    this.output.appendLine(`[Mantis ${new Date().toISOString()}] terminal payload: requested_mode=${message.mode} effective_mode=${effectiveMode} output=${Boolean(terminal?.output)} command=${Boolean(terminal?.command)} exit_code=${terminal?.exitCode ?? "none"} refs=${terminal ? "@terminal" : "none"}`);
     if (effectiveMode === "edit" && (!this.workspaceId || !vscode.workspace.isTrusted)) throw new Error("Trust and register a workspace before using Edit Mode.");
     this.composerContext = undefined;
     if (effectiveMode === "agent") {
@@ -380,7 +381,14 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       const plan = await this.client.createPlan({
         task_id: randomUUID(), request: text, model_profile: message.model, workspace_id: this.workspaceId,
         conversation_id: this.conversationId, current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(),
-        selection, context_refs: selection ? ["@selection"] : undefined,
+        selection,
+        context_refs: [
+          ...(selection ? ["@selection"] : []),
+          ...(terminal ? ["@terminal"] : []),
+        ],
+        terminal_output: terminal?.output,
+        terminal_command: terminal?.command,
+        terminal_exit_code: terminal?.exitCode,
       });
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });

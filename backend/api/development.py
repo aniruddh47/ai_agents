@@ -2124,12 +2124,16 @@ async def cancel_edit(task_id: str, payload: ChangeDecisionRequest, request: Req
 @router.post("/agent/start", response_model=AgentTaskResponse)
 async def start_agent(payload: AgentStartRequest, request: Request) -> AgentTaskResponse:
     try:
+        context_refs = list(payload.context_refs)
+        if payload.terminal_output and "@terminal" not in context_refs:
+            context_refs.append("@terminal")
         context, _ = request.app.state.context_service.build_context(
             payload.workspace_id,
             current_file=payload.current_file,
             current_content=payload.current_content,
             selection=payload.selection,
-            context_refs=payload.context_refs,
+            context_refs=context_refs,
+            terminal_output=payload.terminal_output,
             query=payload.task,
             session_id=payload.conversation_id or payload.task_id,
         )

@@ -163,7 +163,13 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(extensionSource, /terminalCapture/);
   assert.match(terminalSource, /onDidStartTerminalShellExecution/);
   assert.match(terminalSource, /execution\.read\(\)/);
-  assert.match(terminalSource, /copyLastCommandOutput/);
+  assert.match(terminalSource, /workbench\.action\.terminal\.selectAll/);
+  assert.match(terminalSource, /workbench\.action\.terminal\.copySelection/);
+  assert.match(terminalSource, /workbench\.action\.terminal\.clearSelection/);
+  assert.match(terminalSource, /terminalName/);
+  assert.match(terminalSource, /active terminal buffer/);
+  assert.match(terminalSource, /terminal\.show\(\);/);
+  assert.doesNotMatch(terminalSource, /terminal\.show\(true\)/);
   assert.match(terminalSource, /env\.clipboard\.readText/);
   assert.match(terminalSource, /env\.clipboard\.writeText/);
   assert.match(terminalSource, /terminalCwd/);
@@ -173,6 +179,11 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(terminalSource, /startEvents/);
   assert.match(terminalSource, /shellIntegrationAvailable/);
   assert.match(terminalSource, /lastFilterReason/);
+  assert.match(terminalSource, /listener registration summary/);
+  assert.match(terminalSource, /api-unavailable/);
+  assert.match(terminalSource, /waitForClipboardOutput/);
+  assert.match(terminalSource, /lastClipboardRestoreSucceeded/);
+  assert.match(terminalSource, /fallback clipboard restore: succeeded/);
   assert.match(terminalSource, /cwd=missing/);
   assert.match(terminalSource, /stripAnsi/);
   assert.match(terminalSource, /redactTerminalSecrets/);
@@ -188,6 +199,19 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(appSource, /Terminal attached:/);
   assert.match(appSource, /Mantis system message/);
   assert.match(appSource, /terminalDiagnostics/);
+  assert.match(appSource, /listenerRegistration/);
+  assert.match(appSource, /lastReadTerminal/);
+  assert.match(appSource, /nothing read/);
   assert.match(clientSource, /terminal_output\?/);
   assert.doesNotMatch(terminalSource, /writeFile|appendFile|createWriteStream/);
+});
+
+test("Agent planning receives the same redacted terminal payload as Ask", () => {
+  assert.match(viewSource, /terminal payload: requested_mode=\$\{message\.mode\} effective_mode=\$\{effectiveMode\}/);
+  assert.match(viewSource, /context_refs: \[/);
+  assert.match(viewSource, /\.\.\.\(terminal \? \["@terminal"\] : \[\]\)/);
+  assert.match(viewSource, /terminal_command: terminal\?\.command/);
+  assert.match(viewSource, /terminal_exit_code: terminal\?\.exitCode/);
+  assert.match(clientSource, /terminal_command\?: string/);
+  assert.match(clientSource, /terminal_exit_code\?: number/);
 });

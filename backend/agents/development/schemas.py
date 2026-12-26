@@ -278,6 +278,9 @@ class EditRequest(BaseModel):
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
+    terminal_output: str | None = Field(default=None, max_length=20_000)
+    terminal_command: str | None = Field(default=None, max_length=4_000)
+    terminal_exit_code: int | None = Field(default=None, ge=-1, le=255)
     model_profile: str = Field(default="auto", min_length=1, max_length=64)
     intake: TaskIntake | None = None
     conversation_id: str | None = Field(default=None, max_length=128)
@@ -481,6 +484,9 @@ class PlanningCreateRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
+    terminal_output: str | None = Field(default=None, max_length=20_000)
+    terminal_command: str | None = Field(default=None, max_length=4_000)
+    terminal_exit_code: int | None = Field(default=None, ge=-1, le=255)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=20)
 
 

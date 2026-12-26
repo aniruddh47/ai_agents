@@ -353,7 +353,17 @@ class PlanningService:
         workspace_path: str | None = None
         if payload.workspace_id:
             workspace_path = str(self.workspace_service.root_for(payload.workspace_id))
-            context, context_files = await asyncio.to_thread(self.context_service.build_context, payload.workspace_id, current_file=payload.current_file, current_content=payload.current_content, selection=payload.selection, context_refs=payload.context_refs, query=payload.request, session_id=payload.conversation_id or payload.task_id)
+            context, context_files = await asyncio.to_thread(
+                self.context_service.build_context,
+                payload.workspace_id,
+                current_file=payload.current_file,
+                current_content=payload.current_content,
+                selection=payload.selection,
+                context_refs=payload.context_refs,
+                terminal_output=payload.terminal_output,
+                query=payload.request,
+                session_id=payload.conversation_id or payload.task_id,
+            )
             files, discovery = await asyncio.to_thread(self.workspace_service.list_files_with_metadata, payload.workspace_id, max_files=120, max_duration_seconds=0.2, max_total_bytes=5_000_000)
             existing = [item.path for item in files if item.kind == "file"]
             evidence = [{"type": "existing_file", "path": path, "reason": "bounded workspace discovery"} for path in context_files if path in existing]
