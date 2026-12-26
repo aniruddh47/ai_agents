@@ -130,6 +130,15 @@ test("live responses cannot be shown as a real provider when their model is mock
   assert.match(viewSource, /provider: isMockResult \? "mock"/);
 });
 
+test("a chat request is rendered and persisted only once", () => {
+  const sendHandler = viewSource.match(/private async send[\s\S]*?\n  private clearComposerAttachment/);
+  assert.ok(sendHandler, "the chat send handler should be present");
+  const source = sendHandler[0];
+  assert.equal((source.match(/this\.post\(\{ type: "user", content: text \}\);/g) ?? []).length, 1);
+  assert.equal((source.match(/appendConversationMessage\(this\.conversationId, \{ role: "user", content: text \}/g) ?? []).length, 2, "one persistence path each for Agent and Ask modes");
+  assert.equal((source.match(/appendConversationMessage\(this\.conversationId, \{\s*role: "assistant"/g) ?? []).length, 2, "one matching assistant persistence path each for Agent and Ask modes");
+});
+
 test("degraded health exposes the failing endpoint and reason in the UI", () => {
   assert.match(managerSource, /Backend \/health check failed/);
   assert.match(managerSource, /Reason: \$\{this\.lastHealthFailure/);
