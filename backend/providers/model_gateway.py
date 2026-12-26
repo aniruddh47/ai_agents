@@ -103,19 +103,28 @@ class ModelGateway:
     def select_profile(self, profile: str | None) -> str:
         selected = profile or self.settings.default_model_profile
         selected_profile = self.catalog.alias(selected)
-        configured_provider = self.settings.development_agent_provider.strip().lower()
-        if selected_profile.provider.strip().lower() != configured_provider:
-            alternate = self.provider_catalog.config_for(selected_profile.model_id)
-            cross_provider_allowed = bool(
-                self.settings.anthropic_cross_provider_fallback
-                and alternate is not None
-                and alternate.approved_for_repo_code
-            )
-            # Injected offline providers are intentionally provider-neutral so
-            # existing deterministic tests can exercise any catalog profile.
-            if (getattr(self.provider, "is_live", True) or configured_provider not in {"anthropic", "groq"}) and not cross_provider_allowed:
-                raise ConfigurationError(f"Model profile provider mismatch: {selected_profile.provider} != {configured_provider}")
+        # The configured provider is the default, not a lock. Auto routing may
+        # select another approved provider when its credentials are available.
+        if self._managed_provider and self.is_live_provider:
+            provider_config = self.provider_catalog.config_for(selected_profile.model_id)
+            if provider_config is None or not provider_config.approved_for_repo_code:
+                raise ConfigurationError(f"No approved provider is registered for model profile: {selected_profile.name}")
         return selected_profile.name
+
+    def _provider_is_available(self, provider_name: str) -> bool:
+        """Check a live provider without exposing any secret values."""
+        if not self._managed_provider or not self.is_live_provider:
+            return True
+        normalized = provider_name.strip().lower()
+        if normalized == "anthropic":
+            return bool(self.settings.anthropic_live_calls_enabled and self.settings.anthropic_api_key)
+        if normalized == "groq":
+            return bool(self.settings.groq_api_key)
+        return False
+
+    def profile_available(self, profile: ModelProfile) -> bool:
+        """Public availability check used by the VS Code model picker."""
+        return profile.approved and profile.enabled and self._provider_is_available(profile.provider)
 
     def resolve_profile(self, profile: str | None, metadata: dict[str, Any] | None = None) -> str:
         requested = (profile or self.settings.default_model_profile or self.settings.development_agent_model).strip().lower()
@@ -128,7 +137,12 @@ class ModelGateway:
             context_metadata=(metadata or {}).get("context_metadata"),
             previous_failures=int((metadata or {}).get("previous_failures", 0) or 0),
         )
-        return self.select_profile(decision.selected)
+        # Auto must not select a configured-but-credentialless provider.
+        for candidate in (decision.selected, "sonnet", "haiku", "groq", "general", "reasoning", "coding", "planning"):
+            selected = self.catalog.profiles.get(candidate)
+            if selected and self.profile_available(selected):
+                return self.select_profile(candidate)
+        raise ConfigurationError("No approved model provider is configured for Auto mode.")
 
     def _candidates(self, selected_profile: str, allow_fallback: bool, *, require_tools: bool = False) -> list[Any]:
         primary = self.catalog.profile(selected_profile)

@@ -298,7 +298,9 @@ def _resolve_model_profile(request: Request, requested: str | None, task: str, *
             resolver = getattr(gateway, "resolve_profile", None)
             selected = resolver(requested_value, {"task": task, "intent": intent, "context_metadata": context_metadata}) if callable(resolver) else requested_value
             return selected, {**decision.metadata(), "selected_model": selected, "routing_reason": f"Explicit model selection: {selected}."}
-        if requested_value == "auto" and intent == "question" and task_kind in {None, "question"} and "groq" in getattr(getattr(gateway, "catalog", None), "profiles", {}):
+        groq_profile = getattr(getattr(gateway, "catalog", None), "profiles", {}).get("groq")
+        groq_available = bool(groq_profile and (not hasattr(gateway, "profile_available") or gateway.profile_available(groq_profile)))
+        if requested_value == "auto" and intent == "question" and task_kind in {None, "question"} and groq_available:
             # General questions are cheap Groq work. Project/code questions
             # have a more specific task kind and remain on Claude.
             resolver = getattr(gateway, "resolve_profile", None)

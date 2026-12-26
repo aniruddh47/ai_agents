@@ -55,6 +55,36 @@ def test_gateway_rejects_non_groq_provider(settings, catalog):
         ModelGateway(MockProvider(), settings=settings, catalog=catalog).select_profile("general")
 
 
+def test_live_gateway_allows_an_available_secondary_provider_for_auto_routing(settings, catalog):
+    live_settings = settings.model_copy(update={
+        "model_provider": "anthropic",
+        "development_agent_provider": "anthropic",
+        "anthropic_api_key": "anthropic-test-key",
+        "anthropic_live_calls_enabled": True,
+        "groq_api_key": "groq-test-key",
+        "anthropic_cross_provider_fallback": False,
+    })
+    catalog = get_model_catalog()
+    gateway = ModelGateway(settings=live_settings, catalog=catalog)
+
+    assert gateway.select_profile("groq") == "groq"
+    assert gateway.profile_available(catalog.profile("groq")) is True
+
+
+def test_unconfigured_provider_is_not_available_to_auto_routing(settings, catalog):
+    live_settings = settings.model_copy(update={
+        "model_provider": "anthropic",
+        "development_agent_provider": "anthropic",
+        "anthropic_api_key": "anthropic-test-key",
+        "anthropic_live_calls_enabled": True,
+        "groq_api_key": None,
+    })
+    catalog = get_model_catalog()
+    gateway = ModelGateway(settings=live_settings, catalog=catalog)
+
+    assert gateway.profile_available(catalog.profile("groq")) is False
+
+
 @pytest.mark.asyncio
 async def test_gateway_runs_agent_contract_with_non_groq_mock_profile(settings, catalog):
     catalog.profiles["mock"] = ModelProfile(

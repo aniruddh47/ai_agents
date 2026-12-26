@@ -1,5 +1,9 @@
+from datetime import datetime, timezone
+
+from backend.agents.development.schemas import Conversation, ConversationMessage
 from backend.services.diagnostics_service import DiagnosticsService
 from backend.services.history_service import HistoryService
+from backend.services.postgres_services import PostgresConversationService
 from backend.services.workspace_service import WorkspaceService
 
 
@@ -40,3 +44,33 @@ def test_history_falls_back_when_storage_becomes_unwritable(tmp_path, monkeypatc
     assert record["path"] == "main.py"
     assert history.storage_path == fallback_root / "Mantis" / "history"
     assert history.list(workspace_id, "main.py")[0]["version_id"] == record["version_id"]
+
+
+def test_postgres_conversation_history_matches_the_chat_history_contract():
+    service = object.__new__(PostgresConversationService)
+    now = datetime.now(timezone.utc)
+    conversation = Conversation(
+        conversation_id="conversation",
+        title="Test",
+        workspace_id="workspace",
+        created_at=now,
+        updated_at=now,
+        messages=[ConversationMessage(role="user", content="Earlier question")],
+    )
+    service.get = lambda conversation_id: conversation  # type: ignore[method-assign]
+
+    history = service.relevant_messages(
+        "conversation",
+        "workspace",
+        current_message="Current question",
+        supplied=[
+            {"role": "user", "content": "Earlier question"},
+            {"role": "assistant", "content": "Earlier answer"},
+            {"role": "user", "content": "Current question"},
+        ],
+    )
+
+    assert history == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+    ]

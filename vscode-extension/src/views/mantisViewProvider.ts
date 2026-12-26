@@ -381,8 +381,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.activeRequestController?.abort();
     const controller = new AbortController();
     this.activeRequestController = controller;
-    this.post({ type: "user", content: text });
-    this.post({ type: "busy", value: true });
     await this.syncWorkspace(controller.signal);
     if (!this.conversationId) {
       const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId, controller.signal);
@@ -519,10 +517,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       if (testResult) this.post({ type: "assistant", content: `Test execution result: ${JSON.stringify(testResult)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
     }
     await this.showUsage();
-    if (this.conversationId) {
-      await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
-      await this.client.appendConversationMessage(this.conversationId, { role: "assistant", content: result.answer, model: result.model_used, usage: result.usage, latency_ms: result.latency_ms });
-    }
     this.clearComposerAttachment();
     this.post({ type: "busy", value: false });
     if (this.activeRequestController === controller) this.activeRequestController = undefined;
