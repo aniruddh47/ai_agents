@@ -257,3 +257,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Local scratch data and linked worktrees are not repository content.
+.tmp/
+.worktrees/
+cloned-repositories/
