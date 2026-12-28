@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +96,7 @@ except ImportError:  # pragma: no cover - optional only for stripped deployments
     awatch = None
 
 router = APIRouter(prefix="/api/v1/development", tags=["Mantis Development Agent"])
+logger = logging.getLogger(__name__)
 
 
 def _configured_model_id(request: Request) -> str:
@@ -451,10 +453,17 @@ async def create_agent_plan(payload: PlanningCreateRequest, request: Request) ->
     This endpoint never calls a write-capable workflow and never mutates the
     authorized workspace. Approval only records intent for Phase 1.4B.
     """
+    logger.info("agent planning started task_id=%s workspace_id=%s request_chars=%d", payload.task_id, payload.workspace_id, len(payload.request))
     try:
-        return await request.app.state.planning_service.create(payload)
+        plan = await request.app.state.planning_service.create(payload)
+        logger.info("agent planning completed task_id=%s plan_id=%s status=%s steps=%d proposed_files=%d", payload.task_id, plan.plan_id, plan.status, len(plan.steps), len(plan.proposed_files))
+        return plan
     except FrameworkError as exc:
+        logger.warning("agent planning failed task_id=%s code=%s reason=%s", payload.task_id, getattr(exc, "code", "planning_error"), redact_secrets(str(exc)))
         _raise_http(exc)
+    except Exception as exc:
+        logger.exception("agent planning crashed task_id=%s", payload.task_id)
+        raise HTTPException(status_code=502, detail={"code": "planning_failed", "message": redact_secrets(str(exc))}) from exc
     raise AssertionError("unreachable")
 
 
@@ -1841,7 +1850,10 @@ async def propose_edit(payload: EditRequest, request: Request) -> ChangeSet:
             if conversation.workspace_id != payload.workspace_id:
                 raise HTTPException(status_code=403, detail={"code": "conversation_workspace_mismatch", "message": "Conversation belongs to a different workspace."})
         decision = await request.app.state.intent_router.classify(payload.task, use_model=False, profile=payload.model_profile)
-        if decision.intent != "small_edit":
+        # An explicit Edit Mode request is already the user's mode choice.
+        # Multi-file work is routed to Agent only from Auto, while this
+        # endpoint must retain its approval-gated multi-file compatibility.
+        if decision.intent not in {"small_edit", "multi_step_task"}:
             raise HTTPException(
                 status_code=422,
                 detail={

@@ -10,6 +10,7 @@ import hashlib
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -203,6 +204,8 @@ class PlanningService:
         candidates = []
         for token in text.replace("`", " ").replace("\\", "/").split():
             clean = token.strip(".,:;()[]{}\"")
+            if clean.casefold() == "readme":
+                clean = "README.md"
             if "/" in clean or "." in Path(clean).name:
                 if len(clean) < 260 and not clean.startswith(("http:", "https:")):
                     candidates.append(clean.lstrip("./"))
@@ -254,16 +257,17 @@ class PlanningService:
         return list(dict.fromkeys(candidates))
 
     @staticmethod
-    def _steps(request: str, decision: IntentDecision, existing: list[str], explicit: list[str]) -> list[PlanningStep]:
+    def _steps(request: str, decision: IntentDecision, existing: list[str], explicit: list[str], proposed: list[str]) -> list[PlanningStep]:
         evidence_paths = list(dict.fromkeys([*existing[:12], *explicit]))
         steps = [PlanningStep(order=1, title="Confirm scope and constraints", description="Translate the request into an explicit objective, boundaries, assumptions, and acceptance criteria before any implementation work.", expected_result="A reviewable scope with no hidden backend, file, or command expansion.", file_paths=evidence_paths[:6], proposed_operation="review", risk="low")]
         if existing or explicit:
             steps.append(PlanningStep(order=2, title="Inspect the relevant project structure", description="Review only the identified files, symbols, project rules, and existing conventions needed for this request.", expected_result="Relevant existing files and dependencies are confirmed; no invented files are treated as existing.", file_paths=evidence_paths[:12], proposed_operation="inspect", risk="low", dependencies=[steps[0].step_id]))
         else:
             steps.append(PlanningStep(order=2, title="Define the target structure", description="For the empty or unspecified project, establish the smallest proposed file structure needed to satisfy the request without assuming a framework.", expected_result="Proposed files are explicitly marked as new and require review.", file_paths=[], proposed_operation="review", risk="medium", dependencies=[steps[0].step_id]))
-        objective = decision.task_kind.replace("_", " ")
-        operation = "test" if decision.task_kind == "testing" else "document" if decision.task_kind == "documentation" else "modify"
         lowered = request.casefold()
+        objective = decision.task_kind.replace("_", " ")
+        large_project_request = bool(re.search(r"\b(multi[- ]file|project|application|app|website|site)\b", lowered)) and bool(re.search(r"\b(create|build|scaffold|make|generate)\b", lowered))
+        operation = "modify" if decision.intent == "multi_step_task" and large_project_request else "test" if decision.task_kind == "testing" else "document" if decision.task_kind == "documentation" else "modify"
         tool_id = None
         for markers, candidate in (
             (("typecheck", "type check", "tsc"), "typescript_typecheck"),
@@ -277,8 +281,21 @@ class PlanningService:
             if any(marker in lowered for marker in markers):
                 tool_id = candidate
                 break
-        steps.append(PlanningStep(order=3, title=f"Prepare the {objective} solution", description=f"Break the requested work into the smallest implementation units for: {request.strip()[:600]}", expected_result="A concrete, dependency-ordered implementation approach ready for a later approved execution phase.", file_paths=explicit, proposed_operation="command" if tool_id else operation, risk="medium", dependencies=[steps[-1].step_id], tool_id=tool_id))
-        steps.append(PlanningStep(order=4, title="Define verification", description="Specify focused tests, checks, and acceptance evidence for the requested behavior, including error paths where relevant.", expected_result="A bounded verification checklist tied to the planned changes.", file_paths=evidence_paths[:8], proposed_operation="verify", risk="low", dependencies=[steps[-1].step_id]))
+        tool_arguments: dict[str, Any] = {}
+        python_files = [path for path in explicit if path.lower().endswith(".py")]
+        if tool_id is None and decision.reason == "request asks to execute a command" and len(python_files) == 1:
+            tool_id = "run_python_file"
+            tool_arguments = {"path": python_files[0]}
+        batch_paths = [proposed[index:index + 3] for index in range(0, len(proposed), 3)] or [explicit[:3]]
+        for batch_index, batch in enumerate(batch_paths, start=1):
+            batch_label = f" batch {batch_index}/{len(batch_paths)}" if len(batch_paths) > 1 else ""
+            batch_files = ", ".join(batch) if batch else "the smallest next set of files"
+            description = (
+                f"Prepare only{batch_label} these workspace-relative files: {batch_files}. "
+                f"Do not include files from another batch. Break the requested work into the smallest implementation units for: {request.strip()[:500]}"
+            )
+            steps.append(PlanningStep(order=len(steps) + 1, title=f"Prepare the {objective}{batch_label}", description=description, expected_result="A concrete, dependency-ordered implementation batch ready for a later approved execution phase.", file_paths=batch, proposed_operation="command" if tool_id and batch_index == 1 else operation, risk="medium", dependencies=[steps[-1].step_id], tool_id=tool_id if batch_index == 1 else None, tool_arguments=tool_arguments if batch_index == 1 else {}))
+        steps.append(PlanningStep(order=len(steps) + 1, title="Define verification", description="Specify focused tests, checks, and acceptance evidence for the requested behavior, including error paths where relevant.", expected_result="A bounded verification checklist tied to the planned changes.", file_paths=evidence_paths[:8], proposed_operation="verify", risk="low", dependencies=[steps[-1].step_id]))
         return steps
 
     @staticmethod
@@ -379,7 +396,7 @@ class PlanningService:
         # Only discovered existing files may be attached as execution context.
         # A prose target such as "website/app" is not a file reference and is
         # therefore left for the implementation step to interpret.
-        steps = self._steps(payload.request, decision, context_files, existing_explicit)
+        steps = self._steps(payload.request, decision, context_files, existing_explicit, proposed)
         self._validate_steps(steps)
         plan = AgentPlan(plan_id=uuid4().hex, task_id=payload.task_id, workspace_id=payload.workspace_id, workspace_path=workspace_path, conversation_id=payload.conversation_id, original_request=payload.request, objective=payload.request.strip(), scope=decision.scope, constraints=self._constraints(payload.request, decision), assumptions=["Only authorized, read-only project evidence was used.", "No file mutation or terminal execution is authorized in this phase."], relevant_project_evidence=evidence, existing_files=existing[:50], proposed_files=proposed, steps=steps, status="AWAITING_APPROVAL", created_at=now, updated_at=now, analysis_summary=loop_result.summary[:20_000], language=decision.language, usage=loop_result.usage or {}, context_files_used=context_files, project_snapshot=self._snapshot(payload.workspace_id, context_files, self.workspace_service))
         plan.content_hash = _hash_plan(plan)

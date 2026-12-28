@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,14 +42,8 @@ class RunStore:
         if db_path is None:
             db_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "runs.sqlite3"
         self.db_path = Path(db_path)
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            probe = self.db_path.parent / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            self.db_path = Path(tempfile.gettempdir()) / "Mantis" / "runs.sqlite3"
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another location.
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._initialize()
 

@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,14 +36,8 @@ class RunWorkspaceManager:
         if storage_root is None:
             storage_root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "runs"
         self.storage_root = Path(storage_root).expanduser().resolve()
-        try:
-            self.storage_root.mkdir(parents=True, exist_ok=True)
-            probe = self.storage_root / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            self.storage_root = Path(tempfile.gettempdir()) / "Mantis" / "runs"
-            self.storage_root.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another location.
+        self.storage_root.mkdir(parents=True, exist_ok=True)
         self.copy_size_cap = copy_size_cap
         self.retention_seconds = retention_seconds
 
@@ -138,7 +131,15 @@ class RunWorkspaceManager:
                     continue
                 if source_file.is_symlink() or WorkspaceService._is_sensitive(source_file):
                     continue
-                size = source_file.stat().st_size
+                # SQLite journals are transient and may disappear between
+                # os.walk() and stat() while the API is persisting a run.
+                # They are not workspace source and must not enter a run copy.
+                if source_file.name.lower().endswith(("-wal", "-shm")):
+                    continue
+                try:
+                    size = source_file.stat().st_size
+                except FileNotFoundError:
+                    continue
                 total += size
                 if total > self.copy_size_cap:
                     raise RunWorkspaceError("Workspace copy exceeds the configured run size cap", code="run_workspace_too_large")

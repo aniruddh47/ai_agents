@@ -15,7 +15,7 @@ from typing import Any
 
 from backend.agents.development.router import IntentDecision, IntentRouter
 from backend.agents.development.schemas import AgentCommand, AgentCommandResult, AgentTaskResponse, ChangeSet, MemoryProposal
-from backend.agents.development.config import MODEL_PROFILE
+from backend.agents.development.config import MAX_CONTEXT_CHARS, MODEL_PROFILE
 from backend.core.exceptions import FrameworkError
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop
@@ -54,11 +54,11 @@ class AgentService:
         self.workspace_service = workspace_service
         self.edit_service = edit_service
         self.tools = RepositoryTools(workspace_service)
-        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, code_index=code_index, run_store=run_store)
+        self.run_store = run_store or RunStore()
+        self.loop = AgentLoop(gateway, workspace_service, edit_service, git_service=git_service, code_index=code_index, run_store=self.run_store)
         self.memory_service = memory_service
         self.router = IntentRouter(gateway)
         self.task_store = task_store or AgentTaskStore()
-        self.run_store = run_store or RunStore()
         self.worker_mode = worker_mode
         self.supervisor = AgentWorkerSupervisor(self.run_store, enabled=worker_mode)
         self.run_workspace_manager = run_workspace_manager or RunWorkspaceManager(self.run_store.db_path.parent / "runs")
@@ -103,6 +103,10 @@ class AgentService:
         state = self.tasks.get(task_id)
         if not state:
             return
+        # The API reads durable state on every poll. Keep the run journal in
+        # sync with the task store for every terminal or approval transition;
+        # otherwise polling can restore the initial ``running`` snapshot.
+        self.run_store.save_state(state, phase=str(state.get("phase", "")))
         status = state.get("status", "failed")
         if status == "running":
             self.task_store.delete(task_id)
@@ -346,6 +350,40 @@ class AgentService:
             return
         await self._extract_memory(task_id, result.summary)
         self._store_result(task_id, result)
+
+    def _run_loop(self, state: dict[str, Any]) -> tuple[AgentLoop, str]:
+        run_path = state.get("run_workspace_path")
+        if not run_path:
+            return self.loop, state["workspace_id"]
+        roots = list(self.workspace_service.authorized_roots)
+        roots.append(Path(run_path).parent)
+        run_service = WorkspaceService([str(root) for root in roots])
+        run_id, _ = run_service.open_workspace(str(run_path))
+        run_edit = EditService(self.gateway, run_service)
+        run_index = self._index_for_workspace(run_service, state)
+        if run_index is not None:
+            try:
+                run_index.refresh(run_id)
+            except Exception:
+                # Indexing is derived cache data. The loop has a bounded source
+                # search/symbol fallback and should continue when refresh fails.
+                pass
+        return AgentLoop(self.gateway, run_service, run_edit, run_store=self.run_store, code_index=run_index), run_id
+
+    def _index_for_workspace(self, workspace: WorkspaceService, state: dict[str, Any]) -> CodeIndexService | None:
+        if self.code_index is None:
+            return None
+        database = getattr(self.code_index, "database", None)
+        if database is not None:
+            try:
+                return type(self.code_index)(workspace, database)
+            except Exception:
+                return self.code_index
+        db_path = getattr(self.code_index, "db_path", None) or state.get("code_index_db_path")
+        try:
+            return CodeIndexService(workspace, db_path)
+        except Exception:
+            return self.code_index
 
     async def _extract_memory(self, task_id: str, answer: str) -> None:
         state = self.tasks[task_id]
@@ -812,6 +850,41 @@ class AgentService:
             options=list(state.get("options", [])),
             model_profile=state.get("model_profile", MODEL_PROFILE),
             model_used=state.get("model_used") or (state.get("change_set").model_used if state.get("change_set") else None),
+            routing_metadata=dict(state.get("routing_metadata", {})),
+            objective=state.get("objective", state.get("task", "")),
+            user_constraints=list(state.get("user_constraints", [])),
+            current_step=state.get("current_step", ""),
+            completed_steps=list(state.get("completed_steps", [])),
+            pending_steps=list(state.get("pending_steps", [])),
+            relevant_files=list(state.get("relevant_files", [])),
+            modified_files=list(state.get("modified_files", [])),
+            dependencies=list(state.get("dependencies", [])),
+            errors_encountered=list(state.get("errors_encountered", [])),
+            previous_attempts=int(state.get("previous_attempts", 0) or 0),
+            remaining_blockers=list(state.get("remaining_blockers", [])),
+            next_retry_at=state.get("next_retry_at"),
+            acceptance_record=list(state.get("acceptance_record", [])),
+            execution_status=state.get("execution_status", "queued"),
+            change_status=state.get("change_status", "not_applicable"),
+            verification_status=state.get("verification_status", "not_applicable"),
+            verification_evidence=list(state.get("verification_evidence", [])),
+            context_files_used=list(state.get("context_files_used", [])),
+            memory_used=int(state.get("memory_used", 0) or 0),
+            symbols_found=int(state.get("symbols_found", 0) or 0),
+            diagnostics=list(state.get("debugging", {}).get("diagnostics", [])),
+            debug_stage=str(state.get("debugging", {}).get("stage", "idle")),
+            correction_attempt=int(state.get("debugging", {}).get("total_correction_attempts", 0) or 0),
+            correction_budget={
+                "max_attempts_per_error": int(state.get("debugging", {}).get("max_correction_attempts", 3) or 3),
+                "max_total_attempts": int(state.get("debugging", {}).get("max_total_corrections", 8) or 8),
+                "max_identical_failed_actions": int(state.get("debugging", {}).get("max_identical_failed_actions", 2) or 2),
+                "max_tool_steps": int(state.get("debugging", {}).get("max_tool_steps", 30) or 30),
+            },
+            correction_history=list(state.get("debugging", {}).get("correction_history", [])),
+            checkpoint_available=bool(state.get("debugging", {}).get("checkpoint_available", False) or (state.get("change_set") and state.get("change_set").checkpoint_id)),
+            verification_command=list(state.get("debugging", {}).get("verification_command", [])),
+            affected_files=list(state.get("debugging", {}).get("affected_files", [])),
+            remaining_failures=list(state.get("debugging", {}).get("remaining_failures", [])),
             memory_proposals=state.get("memory_proposals", []),
             memory_error=state.get("memory_error"),
         )

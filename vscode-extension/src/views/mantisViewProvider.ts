@@ -293,11 +293,16 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         this.output.appendLine(`[Mantis ${new Date().toISOString()}] webview render error: ${message.message}`);
       }
     } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] request ${message.type} failed: ${detail}`);
       const cancelled = (error instanceof DOMException && error.name === "AbortError")
         || (error instanceof Error && /cancelled|aborted/i.test(error.message))
         || (message.type === "send" && this.activeRequestController === undefined);
       this.post({ type: "busy", value: false });
-      if (!cancelled) this.post({ type: "error", message: error instanceof Error ? error.message : String(error) });
+      if (!cancelled) {
+        this.post({ type: "progress", message: "Request failed" });
+        this.post({ type: "error", message: detail });
+      }
       if (message.type === "editAction") {
         const proposal = this.proposals.get(message.taskId);
         if (proposal) {
@@ -376,13 +381,13 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     // handshake fails, the request and actionable error remain visible.
     this.post({ type: "user", content: text });
     this.post({ type: "busy", value: true });
+    this.post({ type: "progress", message: "Request received" });
     await this.refreshConnection();
+    this.post({ type: "progress", message: "Connected; preparing workspace context" });
     await this.syncWorkspace();
     this.activeRequestController?.abort();
     const controller = new AbortController();
     this.activeRequestController = controller;
-    this.post({ type: "user", content: text });
-    this.post({ type: "busy", value: true });
     await this.syncWorkspace(controller.signal);
     if (!this.conversationId) {
       const conversation = await this.client.createConversation(text.slice(0, 80), this.workspaceId, controller.signal);
@@ -413,11 +418,14 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
           ? "edit"
           : "ask";
       this.post({ type: "routing", requestedMode: "auto", selectedMode: effectiveMode, intent: decision.intent, taskKind: decision.task_kind, confidence: decision.confidence });
+      this.post({ type: "progress", message: `Routed to ${effectiveMode === "agent" ? "Agent planning" : effectiveMode === "edit" ? "approval-based Edit" : "Ask"}` });
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] routing: requested_mode=${message.mode} selected_mode=${effectiveMode} intent=${decision.intent} task_kind=${decision.task_kind}`);
     }
     this.output.appendLine(`[Mantis ${new Date().toISOString()}] terminal payload: requested_mode=${message.mode} effective_mode=${effectiveMode} output=${Boolean(terminal?.output)} command=${Boolean(terminal?.command)} exit_code=${terminal?.exitCode ?? "none"} refs=${terminal ? "@terminal" : "none"}`);
     if (effectiveMode === "edit" && (!this.workspaceId || !vscode.workspace.isTrusted)) throw new Error("Trust and register a workspace before using Edit Mode.");
     this.composerContext = undefined;
     if (effectiveMode === "agent") {
+      this.post({ type: "progress", message: "Building a reviewable implementation plan" });
       if (this.workspaceId && !vscode.workspace.isTrusted) throw new Error("Trust the workspace before creating an Agent plan.");
       const plan = await this.client.createPlan({
         task_id: randomUUID(), request: text, model_profile: message.model, workspace_id: this.workspaceId,
@@ -433,6 +441,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       });
       this.plans.set(plan.plan_id, plan);
       this.post({ type: "plan", plan });
+      this.post({ type: "progress", message: "Plan ready; waiting for your approval" });
       if (this.conversationId) {
         await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
         await this.client.appendConversationMessage(this.conversationId, {
@@ -447,6 +456,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (effectiveMode === "edit") {
+      this.post({ type: "progress", message: "Generating an approval-gated change proposal" });
       const proposal = await this.client.proposeEdit({
         task_id: randomUUID(), task: text, model_profile: message.model, workspace_id: this.workspaceId!, conversation_id: this.conversationId,
         current_file: currentFile, current_content: captured?.content ?? editor?.document.getText(), selection,
@@ -459,6 +469,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       if (captured && currentFile && this.workspacePath) this.capturedVersions.set(proposal.task_id, { path: currentFile, version: captured.version, content: captured.content, workspacePath: this.workspacePath, workspaceId: proposal.workspace_id });
       else if (editor && currentFile && this.workspacePath) this.capturedVersions.set(proposal.task_id, { path: currentFile, version: editor.document.version, content: editor.document.getText(), workspacePath: this.workspacePath, workspaceId: proposal.workspace_id });
       this.post({ type: "proposal", proposal });
+      this.post({ type: "progress", message: "Proposal ready; waiting for file approval" });
       this.clearComposerAttachment();
       await this.showUsage();
       this.post({ type: "busy", value: false });
@@ -485,7 +496,9 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       // editor as an explicit @file reference injected unrelated files into
       // greetings and general programming questions.
     }, controller.signal);
+    this.post({ type: "progress", message: "Response received" });
     this.postResult(result);
+    await this.showUsage();
     const workflow = String(result.metadata?.workflow ?? "");
     // Normal Ask/chat exchanges are persisted by the extension until the
     // backend chat route owns persistence. Workflow responses are persisted
@@ -519,10 +532,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       if (testResult) this.post({ type: "assistant", content: `Test execution result: ${JSON.stringify(testResult)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
     }
     await this.showUsage();
-    if (this.conversationId) {
-      await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text });
-      await this.client.appendConversationMessage(this.conversationId, { role: "assistant", content: result.answer, model: result.model_used, usage: result.usage, latency_ms: result.latency_ms });
-    }
     this.clearComposerAttachment();
     this.post({ type: "busy", value: false });
     if (this.activeRequestController === controller) this.activeRequestController = undefined;
@@ -669,6 +678,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         const applied = await this.client.decideEdit(testPlan.proposal.task_id, "apply", testPlan.proposal);
         if (!('changes' in applied)) throw new Error("The generated test proposal could not be applied.");
         this.proposals.set(applied.task_id, applied);
+        const count = applied.changes.length;
+        this.post({ type: "assistant", content: `Generated ${count} test file${count === 1 ? "" : "s"}.`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
         if (testPlan.workflow_id) {
           this.testingWorkflows.set(applied.task_id, testPlan.workflow_id);
           const report = await this.client.runAutonomousTests(testPlan.workflow_id);

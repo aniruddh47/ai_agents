@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -13,7 +12,11 @@ from pathlib import Path
 
 from backend.agents.development.schemas import ProposedChange
 from backend.core.security import redact_secrets, redaction_placeholder_would_replace_secret
-from backend.services.protected_storage import decode_protected_text, encode_protected_text
+from backend.services.protected_storage import (
+    decode_protected_text,
+    encode_protected_text,
+    interprocess_file_lock,
+)
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
 
@@ -61,21 +64,24 @@ class CheckpointService:
         if storage_path is None:
             storage_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "checkpoints.json"
         self.storage_path = Path(storage_path)
-        try:
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            probe = self.storage_path.parent / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            self.storage_path = Path(tempfile.gettempdir()) / "Mantis" / "checkpoints.json"
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another store.
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         self._load()
 
-    def _load(self) -> None:
+    @property
+    def _storage_lock_path(self) -> Path:
+        return self.storage_path.with_name(self.storage_path.name + ".lock")
+
+    def _load_unlocked(self) -> None:
+        self._checkpoints.clear()
+        self._restored.clear()
         try:
             data = json.loads(decode_protected_text(self.storage_path.read_text(encoding="utf-8")))
-        except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+        except FileNotFoundError:
             return
+        except ValueError as exc:
+            # A damaged store is not an empty one: the next save would erase it.
+            raise WorkspaceError("Checkpoint storage is damaged", code="checkpoint_storage_damaged") from exc
         for raw in data.get("checkpoints", []):
             files = [CheckpointFile(**item) for item in raw.get("files", [])]
             checkpoint = Checkpoint(
@@ -86,7 +92,15 @@ class CheckpointService:
             self._checkpoints[checkpoint.checkpoint_id] = checkpoint
         self._restored = set(data.get("restored", []))
 
-    def _persist(self) -> None:
+    def _load(self) -> None:
+        # Nothing to read yet, so do not leave a lock file beside the store.
+        # Every mutation still locks and reloads.
+        if not self.storage_path.exists():
+            return
+        with interprocess_file_lock(self._storage_lock_path):
+            self._load_unlocked()
+
+    def _persist_unlocked(self) -> None:
         payload = {
             "checkpoints": [
                 {
@@ -104,11 +118,31 @@ class CheckpointService:
             ],
             "restored": sorted(self._restored),
         }
-        temporary = self.storage_path.with_suffix(".tmp")
-        temporary.write_text(encode_protected_text(json.dumps(payload, ensure_ascii=False)), encoding="utf-8")
-        temporary.replace(self.storage_path)
+        temporary = self.storage_path.with_name(
+            f"{self.storage_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        )
+        try:
+            with temporary.open("w", encoding="utf-8", newline="") as target:
+                target.write(encode_protected_text(json.dumps(payload, ensure_ascii=False)))
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, self.storage_path)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _persist(self) -> None:
+        with interprocess_file_lock(self._storage_lock_path):
+            self._persist_unlocked()
 
     def create(self, workspace_id: str, changes: list[ProposedChange], *, task_id: str | None = None) -> Checkpoint:
+        with interprocess_file_lock(self._storage_lock_path):
+            self._load_unlocked()
+            return self._create_locked(workspace_id, changes, task_id=task_id)
+
+    def _create_locked(self, workspace_id: str, changes: list[ProposedChange], *, task_id: str | None = None) -> Checkpoint:
         files: list[CheckpointFile] = []
         for change in changes:
             path = self.workspace_service.safe_path(workspace_id, change.path)
@@ -133,10 +167,24 @@ class CheckpointService:
             )
         checkpoint = Checkpoint(uuid.uuid4().hex, workspace_id, files, task_id, str(self.workspace_service.root_for(workspace_id)), "applied", datetime.now(timezone.utc).isoformat(), [])
         self._checkpoints[checkpoint.checkpoint_id] = checkpoint
-        self._persist()
+        self._persist_unlocked()
         return checkpoint
 
     def apply(
+        self,
+        workspace_id: str,
+        changes: list[ProposedChange],
+        *,
+        checkpoint_id: str | None = None,
+        task_id: str | None = None,
+    ) -> Checkpoint:
+        with interprocess_file_lock(self._storage_lock_path):
+            self._load_unlocked()
+            return self._apply_locked(
+                workspace_id, changes, checkpoint_id=checkpoint_id, task_id=task_id
+            )
+
+    def _apply_locked(
         self,
         workspace_id: str,
         changes: list[ProposedChange],
@@ -205,7 +253,7 @@ class CheckpointService:
         self._checkpoints[checkpoint.checkpoint_id] = checkpoint
         # Persist the exact recovery intent before the first mutation. Startup
         # reconciliation can then distinguish Mantis writes from later edits.
-        self._persist()
+        self._persist_unlocked()
         try:
             for change in changes:
                 if change.change_type == "create":
@@ -223,7 +271,7 @@ class CheckpointService:
             checkpoint.pending_paths = [] if not rollback_errors else checkpoint.pending_paths
             if not existing and not rollback_errors:
                 checkpoint.files = snapshots
-            self._persist()
+            self._persist_unlocked()
             message = "Approved changes failed; rollback completed." if not rollback_errors else "Approved changes failed and automatic rollback was incomplete: " + "; ".join(rollback_errors)
             if isinstance(exc, WorkspaceError):
                 raise WorkspaceError(message, code="apply_failed" if not rollback_errors else "partial_apply_recovery") from exc
@@ -232,7 +280,7 @@ class CheckpointService:
         checkpoint.operation_state = "applied"
         checkpoint.recovery_errors = []
         checkpoint.pending_paths = []
-        self._persist()
+        self._persist_unlocked()
         return checkpoint
 
     def _read_current(self, workspace_id: str, relative_path: str) -> str | None:
@@ -311,6 +359,11 @@ class CheckpointService:
         return [self.inspect(item.checkpoint_id) for item in checkpoints]
 
     def undo(self, checkpoint_id: str) -> None:
+        with interprocess_file_lock(self._storage_lock_path):
+            self._load_unlocked()
+            self._undo_locked(checkpoint_id)
+
+    def _undo_locked(self, checkpoint_id: str) -> None:
         if checkpoint_id in self._restored:
             raise WorkspaceError("This AI checkpoint has already been restored", code="checkpoint_already_restored")
         try:
@@ -340,7 +393,7 @@ class CheckpointService:
         checkpoint.operation_state = "restoring"
         checkpoint.recovery_errors = []
         checkpoint.pending_paths = [item.path for item in checkpoint.files]
-        self._persist()
+        self._persist_unlocked()
         errors: list[str] = []
         for item in checkpoint.files:
             try:
@@ -361,19 +414,24 @@ class CheckpointService:
         if errors:
             checkpoint.operation_state = "recovery_required"
             checkpoint.recovery_errors = errors
-            self._persist()
+            self._persist_unlocked()
             raise WorkspaceError("Undo was incomplete and needs recovery: " + "; ".join(errors), code="restore_conflict")
         checkpoint.operation_state = "restored"
         checkpoint.recovery_errors = []
         checkpoint.pending_paths = []
         self._restored.add(checkpoint_id)
-        self._persist()
+        self._persist_unlocked()
 
     def checkpoints_for_task(self, task_id: str) -> list[Checkpoint]:
         return [checkpoint for checkpoint in self._checkpoints.values() if checkpoint.task_id == task_id]
 
     def reconcile_workspace(self, workspace_id: str) -> list[dict[str, object]]:
         """Recover interrupted apply/undo intents only when hashes prove ownership."""
+        with interprocess_file_lock(self._storage_lock_path):
+            self._load_unlocked()
+            return self._reconcile_workspace_locked(workspace_id)
+
+    def _reconcile_workspace_locked(self, workspace_id: str) -> list[dict[str, object]]:
         root = self.workspace_service.root_for(workspace_id).resolve()
         results: list[dict[str, object]] = []
         rebound = False
@@ -429,8 +487,8 @@ class CheckpointService:
                 checkpoint.operation_state = "interrupted_rolled_back"
                 checkpoint.recovery_errors = []
                 checkpoint.pending_paths = []
-            self._persist()
+            self._persist_unlocked()
             results.append({"checkpoint_id": checkpoint.checkpoint_id, "task_id": checkpoint.task_id, "operation_state": checkpoint.operation_state, "errors": list(checkpoint.recovery_errors or [])})
         if rebound:
-            self._persist()
+            self._persist_unlocked()
         return results

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import sqlite3
-import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -30,17 +29,8 @@ class ConversationService:
             data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis"
             db_path = data_dir / "conversations.sqlite3"
         self.db_path = Path(db_path)
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            probe = self.db_path.parent / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            # Restricted test runners may not expose LOCALAPPDATA. The desktop
-            # build uses the normal per-user directory; this fallback keeps
-            # startup non-fatal without writing into the target repository.
-            self.db_path = Path(tempfile.gettempdir()) / "Mantis" / "conversations.sqlite3"
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another location.
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._initialize()
 

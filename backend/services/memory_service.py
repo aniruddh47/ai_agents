@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
-import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -43,14 +43,8 @@ class MemoryService:
             data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis"
             db_path = data_dir / "memory.sqlite3"
         self.db_path = Path(db_path)
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            probe = self.db_path.parent / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            self.db_path = Path(tempfile.gettempdir()) / "Mantis" / "memory.sqlite3"
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another location.
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.workspace_service = workspace_service
         self._lock = threading.RLock()
         self._initialize()
@@ -97,6 +91,45 @@ class MemoryService:
         except (OSError, UnicodeDecodeError) as exc:
             raise MemoryError("Project memory could not be read", code="memory_read_failed") from exc
         return content, self._entries(content)
+
+    def relevant_entries(
+        self,
+        workspace_id: str,
+        query: str,
+        *,
+        limit: int = 6,
+        max_chars: int = 4_000,
+        explicit: bool = False,
+    ) -> list[str]:
+        """Return bounded, lexically relevant facts from approved project memory."""
+        _, entries = self.read(workspace_id)
+        if explicit:
+            selected = entries[-max(1, limit):]
+        else:
+            tokens = [token for token in re.findall(r"[A-Za-z0-9_./-]+", query.casefold()) if len(token) > 1]
+            query_text = query.casefold()
+            scored: list[tuple[int, int, str]] = []
+            for index, entry in enumerate(entries):
+                value = entry.casefold()
+                score = sum(4 for token in tokens if token in value)
+                score += sum(2 for token in tokens if token.rsplit("/", 1)[-1] in value)
+                if any(marker in query_text and marker in value for marker in ("react", "python", "fastapi", "typescript", "database", "postgres", "sqlite")):
+                    score += 3
+                if score:
+                    scored.append((score, index, entry))
+            selected = [entry for _, _, entry in sorted(scored, key=lambda item: (-item[0], -item[1]))[:max(1, limit)]]
+        result: list[str] = []
+        used = 0
+        for entry in selected:
+            if entry in result:
+                continue
+            remaining = max_chars - used
+            if remaining <= 0:
+                break
+            clipped = entry[:remaining]
+            result.append(clipped)
+            used += len(clipped)
+        return result
 
     def list_proposals(self, workspace_id: str, *, include_resolved: bool = False) -> list[MemoryProposal]:
         workspace_key, _ = self._workspace_key(workspace_id)

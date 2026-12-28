@@ -49,6 +49,7 @@ class ControlledToolService:
             "production_build": ToolSpec("production_build", "Run the project production build script.", "PROJECT_MUTATION", 180, True, "May create generated build output inside the workspace."),
             "python_compile": ToolSpec("python_compile", "Compile Python files for syntax validation.", "PROJECT_MUTATION", 120, True, "May create Python bytecode caches inside the workspace."),
             "dependency_check": ToolSpec("dependency_check", "Check installed Python dependency consistency.", "READ_ONLY", 60, False, "Reads installed dependency metadata; does not install packages."),
+            "run_python_file": ToolSpec("run_python_file", "Run one Python file from the workspace.", "PROJECT_MUTATION", 30, True, "Executes the file's code with your user permissions (not sandboxed)."),
         }
 
     def list_tools(self) -> list[ToolSpec]:
@@ -75,6 +76,13 @@ class ControlledToolService:
             return command, False
         if tool_id == "project_file_list":
             return ["mantis", "workspace-file-list"], True
+        if tool_id == "run_python_file":
+            path = arguments.get("path")
+            if set(arguments) != {"path"} or not isinstance(path, str) or path.startswith("-") or not path.lower().endswith(".py"):
+                raise ControlledToolError("run_python_file needs one workspace-relative .py path.", code="invalid_tool_arguments")
+            if not self.workspace_service.safe_path(workspace_id, path).is_file():
+                raise ControlledToolError("The Python file was not found in the workspace.", code="invalid_tool_arguments")
+            return ["python", path], False
         if tool_id == "project_tests":
             if (root / "package.json").is_file():
                 return ["npm", "test"], False
@@ -94,6 +102,12 @@ class ControlledToolService:
         canonical = json.dumps({"tool_id": tool_id, "arguments": arguments, "command": command, "cwd": cwd, "timeout_seconds": timeout_seconds}, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _file_digest(self, workspace_id: str, path: str) -> str:
+        target = self.workspace_service.safe_path(workspace_id, path)
+        if not target.is_file():
+            raise ControlledToolError("The Python file was not found in the workspace.", code="command_payload_mismatch")
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+
     def create_record(self, *, execution_id: str, step_id: str, workspace_id: str, conversation_id: str | None, tool_id: str, arguments: dict[str, Any] | None = None, command_id: str | None = None) -> CommandRecord:
         spec = self.spec(tool_id)
         arguments = dict(arguments or {})
@@ -102,6 +116,8 @@ class ControlledToolService:
         if not internal:
             validated = self.command_service.validate(workspace_id, command, spec.timeout_seconds)
             command = validated.command
+        if tool_id == "run_python_file":
+            arguments = {"path": command[1], "sha256": self._file_digest(workspace_id, command[1])}
         payload_hash = self._hash(tool_id=tool_id, arguments=arguments, command=command, cwd=str(root), timeout_seconds=spec.timeout_seconds)
         return CommandRecord(
             command_id=command_id or uuid4().hex,
@@ -137,6 +153,12 @@ class ControlledToolService:
             files = await __import__("asyncio").to_thread(self.workspace_service.list_files, record.workspace_id, max_files=5000, max_duration_seconds=5, max_total_bytes=20_000_000)
             output = "\n".join(item.path for item in files)
             return AgentCommandResult(command=record.command, exit_code=0, stdout=output[:20_000], stderr="", duration_ms=0, truncated=len(output) > 20_000)
+        if record.tool_id == "run_python_file":
+            # The approval covers the file content, so a later edit needs a new approval.
+            arguments = {"path": record.command[1], "sha256": self._file_digest(record.workspace_id, record.command[1])}
+            current = self._hash(tool_id=record.tool_id, arguments=arguments, command=record.command, cwd=record.cwd, timeout_seconds=self.spec(record.tool_id).timeout_seconds)
+            if current != record.payload_hash:
+                raise ControlledToolError("The file changed after it was approved. Request the run again.", code="command_payload_mismatch")
         command = AgentCommand(command=record.command, cwd=record.cwd, timeout_seconds=record.timeout_seconds, approval_key=record.payload_hash, risk=record.risk, tool_id=record.tool_id, expected_effects=record.expected_effects, can_modify_files=record.can_modify_files)
         return await self.command_service.run(record.workspace_id, command, request_id=record.command_id)
 

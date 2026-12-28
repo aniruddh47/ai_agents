@@ -20,6 +20,7 @@ from backend.providers.model_gateway import ModelGateway
 from backend.core.exceptions import ProviderError
 from backend.services.agent_command_service import AgentCommandError, AgentCommandService
 from backend.core.security import redact_secrets
+from backend.services.checkpoint_service import content_hash
 from backend.services.edit_service import EditService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.code_index_service import CodeIndexService
@@ -753,7 +754,7 @@ class AgentLoop:
                     continue
             except Exception:
                 continue
-            for item in CodeIndexService._extract_symbols(relative, content):
+            for item in CodeIndexService._symbols(relative, content):
                 if query_folded not in str(item.get("name", "")).casefold():
                     continue
                 if kind and item.get("kind") != kind:

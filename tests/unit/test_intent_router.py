@@ -33,6 +33,7 @@ async def test_router_identifies_question_and_edit_without_model_call():
     assert (await router.classify("check and the project and tell me about it")).intent == "question"
     assert (await router.classify("Add validation to main.py")).intent == "small_edit"
     assert (await router.classify("Build a todo CLI app")).intent == "multi_step_task"
+    assert (await router.classify("Create a basic multi-file web project with index.html and styles.css")).intent == "multi_step_task"
     assert (await router.classify("Work on UI/login.html and add client-side validation")).intent == "small_edit"
     assert (await router.classify("make some changes in main.py")).intent == "ambiguous"
     assert (await router.classify("bhai main.py me kuch badal do")).intent == "ambiguous"

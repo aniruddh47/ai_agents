@@ -680,7 +680,17 @@ class AgentExecutionService:
             "This is a controlled Phase 1.4B execution step. Do not run commands, install dependencies, or modify files directly."
         )
         if planned.proposed_operation in {"create", "modify", "document"}:
+            if planned.file_paths:
+                instruction += f"\n\nBatch boundary: return changes for these files only: {', '.join(planned.file_paths)}. Return no other file changes."
             proposal = await asyncio.wait_for(self.edit_service.propose(f"{record.execution_id}:{step.step_id}", record.workspace_id or "", instruction, context), timeout=120)
+            if planned.file_paths:
+                allowed = {path.replace("\\", "/") for path in planned.file_paths}
+                proposal.changes = [change for change in proposal.changes if change.path.replace("\\", "/") in allowed]
+                if not proposal.changes:
+                    raise AgentExecutionError(
+                        f"The model returned no changes for the approved batch ({', '.join(planned.file_paths)}).",
+                        code="empty_batch_proposal",
+                    )
             latest = self.store.get(record.execution_id)
             if latest is None or latest.cancellation_requested or latest.status == "CANCELLED":
                 return

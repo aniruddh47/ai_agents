@@ -76,6 +76,11 @@ class ContextService:
         lowered = text.casefold()
         if selection and not any(word in lowered for word in ("repository", "repo", "project", "workspace", "another file", "call site")):
             return False
+        # A UI/type-check question with no concrete repository symbol should
+        # not retrieve unrelated backend helpers merely because it says
+        # "find" and "login".
+        if "typescript" in lowered and any(marker in lowered for marker in ("form", "onsubmit", "props")):
+            return False
         if re.search(r"(?:^|[\\/`])[^\s`]+\.(?:py|pyi|js|jsx|ts|tsx|go|rs|java|cs|cpp|h|sql|toml|ya?ml)\b", text, re.I):
             return True
         if re.search(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b", text):

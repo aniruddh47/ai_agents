@@ -149,6 +149,16 @@ def test_explicit_new_files_are_distinguished(planning_env):
     assert not (planning_env[1] / "src/login.tsx").exists()
 
 
+def test_multi_file_project_plan_uses_small_disjoint_implementation_batches(planning_env):
+    plan = create_plan(planning_env, "Create a basic multi-file web project with index.html, styles.css, script.js, and README")
+    implementation_steps = [step for step in plan["steps"] if step["proposed_operation"] == "modify"]
+    assert plan["proposed_files"] == ["index.html", "styles.css", "script.js", "README.md"]
+    assert len(implementation_steps) == 2
+    assert all(len(step["file_paths"]) <= 3 for step in implementation_steps)
+    assert set(implementation_steps[0]["file_paths"]).isdisjoint(implementation_steps[1]["file_paths"])
+    assert {path for step in implementation_steps for path in step["file_paths"]} == set(plan["proposed_files"])
+
+
 def test_conceptual_slash_phrase_is_not_treated_as_missing_file(planning_env):
     plan = create_plan(
         planning_env,

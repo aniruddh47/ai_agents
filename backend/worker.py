@@ -33,7 +33,12 @@ from backend.services.postgres_services import PostgresCodeIndexService
 
 def _save(store: RunStore, task_store: AgentTaskStore, state: dict) -> None:
     workspace_root = str(state.get("workspace_root") or state.get("workspace_path") or state.get("run_workspace_path") or "")
-    task_store.save(str(state["task_id"]), workspace_root, str(state.get("status", "running")), state)
+    task_store.save(
+        str(state["task_id"]),
+        workspace_root,
+        str(state.get("status", "running")),
+        RunStore._sanitize(state),
+    )
     store.save_state(state, phase=str(state.get("phase", "")))
 
 

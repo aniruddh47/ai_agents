@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { SessionManager } from "../auth/session";
-import { fetchWithTimeout, transportFor } from "./http";
+import { fetchWithTimeout, HttpTimeoutError, transportFor } from "./http";
 import { request as nodeRequest } from "node:http";
 import type { AgentPlan, ChatResult, CommandRecord, Conversation, ExecutionRecord, OptimizationSnapshot, UsageSnapshot, WorkspaceResponse } from "../types";
 
@@ -384,7 +384,7 @@ export class MantisClient {
       const response = await fetchWithTimeout(target, {
         ...init,
         headers: { Accept: "application/json", "Content-Type": "application/json", "X-Development-Token": token, ...(init.headers ?? {}) }
-      }, 30_000);
+      }, 180_000);
       if (response.status === 401) throw new AuthenticationError("Mantis session expired.");
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP response received: ${response.status} ${path}`);
       if (!response.ok) {
@@ -395,6 +395,7 @@ export class MantisClient {
       return await response.json() as T;
     } catch (error: unknown) {
       if (error instanceof DOMException && error.name === "AbortError") throw new Error("Mantis request was cancelled.");
+      if (error instanceof HttpTimeoutError) throw new Error(`Mantis backend timed out while handling ${path} (180 seconds). Check the backend log for the provider/model reason.`);
       throw error;
     }
   }

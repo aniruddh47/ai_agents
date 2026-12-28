@@ -42,7 +42,8 @@ class IntentRouter:
     _chat = re.compile(r"^(hi|hello|hey|thanks|thank you|thx|ok|okay|good|great|cool|nice)(\s+(bhai|bro|yaar))?[!. ]*$", re.I)
     _question = re.compile(r"^(what|why|how|where|when|which|who|can you|could you|explain|describe|is |are |does |tell me)", re.I)
     _edit = re.compile(r"\b(add|change|edit|fix|update|rename|remove|delete|hatao|refactor|implement|modify|create|write|generate|run|test)\b", re.I)
-    _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|full feature|full[- ]stack|end[- ]to[- ]end|implement .*feature|architecture)\b", re.I)
+    _multi = re.compile(r"\b(build|scaffold|migrate|across|multiple files|multi[- ]file(?:s)?|full feature|full[- ]stack|end[- ]to[- ]end|implement .*feature|architecture)\b", re.I)
+    _project_build = re.compile(r"\b(create|build|scaffold|make|generate)\b[^.!?\n]{0,100}\b(project|application|app|website|site)\b", re.I)
     _cancel = re.compile(r"^(stop|cancel|abort|ruk jao|roko|band karo|बस करो|रोक दो)$", re.I)
     _pause = re.compile(r"^(wait|pause|hold on|ruk|ठहरो)$", re.I)
     _continue = re.compile(r"^(continue|resume|carry on|aage karo|जारी रखो)$", re.I)
@@ -62,6 +63,11 @@ class IntentRouter:
     _plan = re.compile(r"\b(plan|planning|steps|approach|roadmap|how should we implement)\b", re.I)
     _analysis = re.compile(r"\b(analy[sz]e|architecture|codebase|repository|project understanding|keep .* unchanged|check|inspect|look at|tell me about)\b", re.I)
     _hinglish_question = re.compile(r"\b(ye code kya karta|isme kya problem|isko kyu|tune kyu|pehle analysis|samjha|samjhao|batao|kaise kaam|kya kar raha)\b", re.I)
+
+    # A request to execute something, not to change files.
+    _run = re.compile(r"^(?:(?:please|pls|bhai|can you|could you)\s+)*(?:run|execute)\b|\b(?:run|execute)\s+(?:kro|karo|kr do|kar do|krdo|kardo)\b", re.I)
+    _negated = re.compile(r"\b(?:do not|don't|without)\b[^.!?]*", re.I)
+    _changes = re.compile(r"\b(add|change|edit|fix|update|rename|remove|delete|hatao|refactor|implement|modify|create|write|generate|test|tests)\b", re.I)
 
     def __init__(self, gateway: ModelGateway | None = None):
         self.gateway = gateway
@@ -86,6 +92,10 @@ class IntentRouter:
             return IntentDecision(intent="small_edit", task_kind="undo_request", reason="explicit undo request", control="undo", language=language, requires_context=True)
         if text.casefold() in {"wait", "prepare changes", "escape"}:
             return IntentDecision(intent="small_edit", task_kind="feature_implementation", reason="explicit work request", scope=scope, language=language, requires_context=True)
+        # Only Agent mode can run commands, with the user's approval.
+        wanted = self._negated.sub(" ", text)
+        if self._run.search(wanted) and not self._changes.search(wanted):
+            return IntentDecision(intent="multi_step_task", task_kind="testing", reason="request asks to execute a command", scope=scope, language=language, requires_context=True)
         correction = bool(self._correction.search(text))
         follow_up = bool(self._follow_up.search(text)) or (bool(history) and text.lower() in {"do it", "implement now", "fix it", "ab karo", "isko karo"})
         if correction:
@@ -108,7 +118,7 @@ class IntentRouter:
         testing_action = task_kind == "testing" and bool(re.search(r"\b(run|add|write|create|generate)\b", text, re.I))
         if task_kind in {"project_analysis", "bug_investigation", "code_review", "status_request"} or (task_kind == "testing" and not testing_action) or self._question.match(text) or self._hinglish_question.search(text):
             return IntentDecision(intent="question", task_kind=task_kind, reason="request asks for explanation, evidence or review", scope=scope, language=language, read_only=True if task_kind != "documentation" else read_only, requires_context=task_kind != "question")
-        if self._multi.search(text):
+        if self._multi.search(text) or self._project_build.search(text):
             return IntentDecision(intent="multi_step_task", task_kind=task_kind, reason="request spans multiple implementation steps", scope=scope, language=language, read_only=read_only, requires_context=True)
         if self._edit.search(text) or documentation_action or task_kind in {"feature_implementation", "bug_fixing", "refactoring"} or testing_action:
             return IntentDecision(intent="small_edit", task_kind=task_kind, reason="request names a concrete change", scope=scope, language=language, read_only=read_only, requires_context=task_kind in {"bug_fixing", "feature_implementation", "refactoring"})

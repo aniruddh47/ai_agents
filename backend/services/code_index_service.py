@@ -8,7 +8,6 @@ import json
 import os
 import re
 import sqlite3
-import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,14 +71,8 @@ class CodeIndexService:
             data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis"
             db_path = data_dir / "code-index.sqlite3"
         self.db_path = Path(db_path)
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            probe = self.db_path.parent / ".write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except (OSError, PermissionError):
-            self.db_path = Path(tempfile.gettempdir()) / "Mantis" / "code-index.sqlite3"
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # No shared probe file and no silent switch to another location.
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.workspace_service = workspace_service
         self._lock = threading.RLock()
         self._initialize()

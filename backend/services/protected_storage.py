@@ -8,7 +8,8 @@ import os
 from ctypes import wintypes
 import hashlib
 import hmac
-import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -22,6 +23,59 @@ _DPAPI_UNAVAILABLE = False
 
 class ProtectedStorageError(RuntimeError):
     pass
+
+
+class ProtectedStorageLockError(ProtectedStorageError):
+    pass
+
+
+@contextmanager
+def interprocess_file_lock(path: str | Path, *, timeout: float = 10.0):
+    """Acquire an exclusive lock that works across Windows processes."""
+    lock_path = Path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    acquired = False
+    deadline = time.monotonic() + timeout
+    try:
+        # Do not write to the lock file: another process may already hold byte 0,
+        # and Windows rejects that write. Locking past end-of-file is allowed.
+        handle.seek(0)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    raise ProtectedStorageLockError(
+                        f"Timed out acquiring protected storage lock: {lock_path}"
+                    )
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+        else:
+            handle.close()
 
 
 class _DataBlob(ctypes.Structure):
@@ -66,8 +120,7 @@ def protect(value: bytes) -> bytes:
     if _DPAPI_UNAVAILABLE:
         # Restricted Windows processes may run without a loaded DPAPI profile.
         # Use a local encrypt-then-MAC envelope with separate derived keys in
-        # that case; the key file lives under the user's application data when
-        # available and falls back to the OS temporary directory.
+        # that case; the key file lives under the user's application data.
         key = _fallback_key()
         encryption_key = hmac.new(key, b"Mantis proposal encryption key v1", hashlib.sha256).digest()
         authentication_key = hmac.new(key, b"Mantis proposal authentication key v1", hashlib.sha256).digest()
@@ -93,42 +146,35 @@ def unprotect(value: bytes) -> bytes:
             if not hmac.compare_digest(tag, expected):
                 raise ProtectedStorageError("Protected Mantis state authentication failed.")
             return _xor_stream(ciphertext, encryption_key, nonce)
+        except ProtectedStorageLockError:
+            raise
         except Exception as exc:
             raise ProtectedStorageError("Protected Mantis state could not be authenticated.") from exc
     return _windows_transform(value, decrypt=True)
 
 
 def _fallback_key() -> bytes:
-    # USER/USERNAME are intentionally ignored: the supervisor passes
-    # USERPROFILE, while POSIX-like test shells may also expose a different
-    # USER value in the parent process.
-    user_identity = os.environ.get("USERPROFILE") or str(Path.home())
-    user = hashlib.sha256(user_identity.casefold().encode("utf-8", errors="replace")).hexdigest()[:16]
-    app_data = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "state.key"
-    temporary_key = Path(tempfile.gettempdir()) / f"mantis-local-{user}" / "state.key"
-    for key_path in (app_data, temporary_key):
-        try:
-            key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Mantis" / "state.key"
+    # Never switch to a second key on an I/O error: data written with one key
+    # cannot be authenticated with another.
+    try:
+        with interprocess_file_lock(key_path.with_name(key_path.name + ".lock")):
             try:
                 key = key_path.read_bytes()
-                if len(key) != 32:
-                    raise ProtectedStorageError("The local Mantis protection key is invalid.")
-                return key
             except FileNotFoundError:
-                candidate = os.urandom(32)
-                try:
-                    descriptor = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                except FileExistsError:
-                    key = key_path.read_bytes()
-                    if len(key) != 32:
-                        raise ProtectedStorageError("The local Mantis protection key is invalid.")
-                    return key
+                key = os.urandom(32)
+                # O_BINARY stops Windows from expanding 0x0A bytes to CR LF.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                descriptor = os.open(key_path, flags, 0o600)
                 with os.fdopen(descriptor, "wb") as target:
-                    target.write(candidate)
-                return candidate
-        except OSError:
-            continue
-    raise ProtectedStorageError("A protected local Mantis key could not be created.")
+                    target.write(key)
+                    target.flush()
+                    os.fsync(target.fileno())
+            if len(key) != 32:
+                raise ProtectedStorageError("The local Mantis protection key is invalid.")
+            return key
+    except OSError as exc:
+        raise ProtectedStorageError("The local Mantis protection key could not be accessed.") from exc
 
 
 def _xor_stream(value: bytes, key: bytes, nonce: bytes) -> bytes:
