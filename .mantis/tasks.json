@@ -6,18 +6,6 @@
       "command": "python",
       "args": ["-m", "pytest", "-q"],
       "problemMatcher": "pytest"
-    },
-    {
-      "label": "Frontend typecheck",
-      "command": "npm",
-      "args": ["--prefix", "frontend/mantis", "run", "typecheck"],
-      "problemMatcher": "tsc"
-    },
-    {
-      "label": "Frontend build",
-      "command": "npm",
-      "args": ["--prefix", "frontend/mantis", "run", "build"],
-      "problemMatcher": "tsc"
     }
   ]
 }
