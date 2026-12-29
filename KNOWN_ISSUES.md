@@ -11,3 +11,11 @@
 - The backend suite emits existing FastAPI and LangGraph deprecation warnings.
   They do not currently fail tests, but should be addressed during a future
   dependency/lifecycle maintenance pass.
+- `tests/unit/test_protected_storage_concurrency.py::test_key_creation_race_returns_one_shared_key`
+  can intermittently fail on Windows when a spawned worker cannot access the
+  temporary `LOCALAPPDATA` protection-key directory. The observed error is
+  `ProtectedStorageError: The local Mantis protection key could not be
+  accessed.` while the other worker succeeds. This has reproduced as an
+  environment permission/access failure, not as two different keys being
+  created; 20 isolated reruns passed and the subsequent full backend suite
+  passed. Manual verification also passed.
