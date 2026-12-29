@@ -61,6 +61,36 @@ export interface EditProposal {
   changes: Array<{ change_id: string; path: string; change_type: "create" | "modify" | "delete"; original_hash?: string | null; proposed_content: string; additions: number; deletions: number; status: string; validation_errors: string[] }>;
 }
 
+export interface ContextPreviewItem {
+  item_id: string;
+  source: string;
+  path?: string | null;
+  content: string;
+  required: boolean;
+  selected: boolean;
+  token_estimate: number;
+  truncated: boolean;
+  exclusion_reason?: string | null;
+  content_hash: string;
+}
+
+export interface ContextPreview {
+  request_id: string;
+  items: ContextPreviewItem[];
+  token_budget: { model_capacity: number; hard_input_limit: number; estimated_input_tokens: number; allocated_input_tokens: number };
+  selected_count: number;
+}
+
+export interface PromptSuggestion {
+  request_id: string;
+  original_prompt: string;
+  understanding: string;
+  suggested_prompt: string;
+  changed: boolean;
+}
+
+export interface AdditionalContextFile { path: string; content: string; dirty: boolean }
+
 export class MantisClient {
   private readonly session: SessionManager;
 
@@ -198,6 +228,8 @@ export class MantisClient {
     terminal_command?: string;
     terminal_exit_code?: number;
     excluded_context_ids?: string[];
+    additional_context?: AdditionalContextFile[];
+    context_item_hashes?: Record<string, string>;
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     model_profile?: string;
   }, signal?: AbortSignal): Promise<ChatResult> {
@@ -205,6 +237,26 @@ export class MantisClient {
       method: "POST",
       body: JSON.stringify(payload),
       signal
+    });
+  }
+
+  public async suggestPrompt(payload: { task_id: string; task: string; mode?: "auto" | "ask" | "plan" | "edit" | "agent"; workspace_id?: string; conversation_id?: string; active_language?: string; active_file?: string; selection?: string; model_profile?: string }, signal?: AbortSignal): Promise<PromptSuggestion> {
+    return this.request<PromptSuggestion>("/api/v1/development/chat/prompt-suggestion", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    });
+  }
+
+  public async previewContext(payload: {
+    task_id: string; task: string; mode: "auto" | "ask" | "plan";
+    workspace_id?: string; conversation_id?: string; current_file?: string; current_content?: string;
+    selection?: string; context_refs?: string[]; terminal_output?: string; terminal_command?: string;
+    terminal_exit_code?: number; additional_context?: AdditionalContextFile[];
+    prior_messages?: Array<{ role: "user" | "assistant"; content: string }>; model_profile?: string;
+  }, signal?: AbortSignal): Promise<ContextPreview> {
+    return this.request<ContextPreview>("/api/v1/development/chat/context-preview", {
+      method: "POST", body: JSON.stringify(payload), signal,
     });
   }
 
@@ -226,6 +278,7 @@ export class MantisClient {
     task_id: string; request: string; workspace_id?: string; conversation_id?: string; model_profile?: string;
     current_file?: string; current_content?: string; selection?: string; context_refs?: string[];
     terminal_output?: string; terminal_command?: string; terminal_exit_code?: number;
+    excluded_context_ids?: string[]; additional_context?: AdditionalContextFile[];
     prior_messages?: Array<{ role: "user" | "assistant"; content: string }>;
   }, signal?: AbortSignal): Promise<AgentPlan> {
     return this.request<AgentPlan>("/api/v1/development/planning", { method: "POST", body: JSON.stringify(payload), signal });
@@ -296,6 +349,7 @@ export class MantisClient {
     task_id: string; workspace_id: string; conversation_id?: string; task: string; current_file?: string;
     current_content?: string; selection?: string; selection_start_line?: number; selection_end_line?: number;
     document_version?: number; language_id?: string; allow_broader_changes?: boolean; model_profile?: string;
+    context_refs?: string[]; excluded_context_ids?: string[]; additional_context?: AdditionalContextFile[];
   }, signal?: AbortSignal): Promise<EditProposal> {
     return this.request<EditProposal>("/api/v1/development/edit/propose", { method: "POST", body: JSON.stringify(payload), signal });
   }
@@ -389,7 +443,12 @@ export class MantisClient {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] HTTP response received: ${response.status} ${path}`);
       if (!response.ok) {
         const payload = await response.json().catch(() => ({ detail: "Mantis request failed." })) as { detail?: unknown };
-        const detail = typeof payload.detail === "string" ? payload.detail : typeof payload.detail === "object" && payload.detail && "message" in payload.detail ? String((payload.detail as { message: unknown }).message) : `Mantis request failed (${response.status}).`;
+        const value = payload.detail;
+        const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+        const nested = record?.error && typeof record.error === "object" && !Array.isArray(record.error) ? record.error as Record<string, unknown> : undefined;
+        const detail = typeof value === "string" ? value
+          : [record?.message, record?.error, record?.reason, nested?.message, nested?.code].find((item) => typeof item === "string" && item.trim()) as string | undefined
+            ?? (value ? JSON.stringify(value).slice(0, 600) : `Mantis request failed (${response.status}).`);
         throw new Error(detail);
       }
       return await response.json() as T;

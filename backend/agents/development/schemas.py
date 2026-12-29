@@ -279,6 +279,8 @@ class EditRequest(BaseModel):
     current_file: str | None = Field(default=None, max_length=4_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
+    excluded_context_ids: list[str] = Field(default_factory=list, max_length=100)
+    additional_context: list[EditorFileContext] = Field(default_factory=list, max_length=20)
     current_content: str | None = Field(default=None, max_length=2_000_000)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     terminal_command: str | None = Field(default=None, max_length=4_000)
@@ -486,6 +488,8 @@ class PlanningCreateRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
+    excluded_context_ids: list[str] = Field(default_factory=list, max_length=100)
+    additional_context: list[EditorFileContext] = Field(default_factory=list, max_length=20)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     terminal_command: str | None = Field(default=None, max_length=4_000)
     terminal_exit_code: int | None = Field(default=None, ge=-1, le=255)
@@ -712,7 +716,9 @@ class DevelopmentChatRequest(BaseModel):
     current_content: str | None = Field(default=None, max_length=2_000_000)
     selection: str | None = Field(default=None, max_length=20_000)
     context_refs: list[str] = Field(default_factory=list, max_length=20)
-    excluded_context_ids: list[str] = Field(default_factory=list, max_length=50)
+    excluded_context_ids: list[str] = Field(default_factory=list, max_length=100)
+    additional_context: list[EditorFileContext] = Field(default_factory=list, max_length=20)
+    context_item_hashes: dict[str, str] = Field(default_factory=dict, max_length=100)
     terminal_output: str | None = Field(default=None, max_length=20_000)
     terminal_command: str | None = Field(default=None, max_length=4_000)
     terminal_exit_code: int | None = Field(default=None, ge=-1, le=255)
@@ -727,6 +733,21 @@ class IntentClassifyRequest(BaseModel):
     workspace_id: str | None = Field(default=None, max_length=128)
     conversation_id: str | None = Field(default=None, max_length=128)
     prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=100)
+    model_profile: str = Field(default="auto", min_length=1, max_length=64)
+
+
+class PromptSuggestionRequest(BaseModel):
+    """An explicit, side-effect-free request to optimize composer wording."""
+
+    task_id: str = Field(min_length=1, max_length=128)
+    task: str = Field(min_length=1, max_length=20_000)
+    mode: DevelopmentMode = "ask"
+    active_language: str | None = Field(default=None, max_length=64)
+    active_file: str | None = Field(default=None, max_length=4_000)
+    selection: str | None = Field(default=None, max_length=20_000)
+    workspace_id: str | None = Field(default=None, max_length=128)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    prior_messages: list[ConversationMessageRequest] = Field(default_factory=list, max_length=20)
     model_profile: str = Field(default="auto", min_length=1, max_length=64)
 
 

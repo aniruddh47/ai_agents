@@ -32,6 +32,12 @@ test("shell integration is available on the declared VS Code engine", () => {
   assert.ok(Number(match[1]) > 1 || Number(match[1]) === 1 && Number(match[2]) >= 93, `Shell integration requires VS Code >= 1.93: ${engine}`);
 });
 
+test("terminal capture shuts down safely after VS Code closes its output channel", () => {
+  assert.match(terminalSource, /private disposed = false/);
+  assert.match(terminalSource, /if \(this\.disposed\) return/);
+  assert.match(terminalSource, /try \{\s*this\.output\.appendLine/);
+});
+
 test("extension uses the real session and development chat contracts", () => {
   assert.match(sessionSource, /\/api\/v1\/session/);
   assert.match(clientSource, /\/api\/v1\/development\/chat/);
@@ -118,10 +124,52 @@ test("offline mode is workspace-scoped and ignores a global test setting", () =>
 test("sending during the connection handshake is not silently disabled", () => {
   assert.match(appSource, /const canAttemptSend = \["initializing", "starting", "waiting", "connecting", "authenticating", "registering-workspace", "connected", "degraded", "recovering", "reconnecting"\]/);
   assert.match(appSource, /if \(!text \|\| busy \|\| !canAttemptSend\) return/);
-  assert.match(appSource, /disabled=\{\(!input\.trim\(\) && !busy\) \|\| !canAttemptSend\}/);
+  assert.match(appSource, /disabled=\{!busy && \(!input\.trim\(\) \|\| !canAttemptSend\)\}/);
   const userPost = viewSource.indexOf('this.post({ type: "user", content: text });');
   const refresh = viewSource.indexOf("await this.refreshConnection();", userPost);
   assert.ok(userPost >= 0 && refresh > userPost, "the request is rendered before connection preflight");
+});
+
+test("explicit open-page requests open a unique workspace HTML page in the browser", () => {
+  assert.match(viewSource, /private async openRequestedPage\(/);
+  assert.match(viewSource, /findFiles\("\*\*\/\*\.html"/);
+  assert.match(viewSource, /findFiles\("\*\*\/\*\.htm"/);
+  assert.match(viewSource, /vscode\.env\.openExternal\(uri\)/);
+  assert.match(viewSource, /matches\.length !== 1/);
+  assert.match(viewSource, /message\.mode !== "edit" && message\.mode !== "agent" && message\.mode !== "plan"/);
+});
+
+test("chat response delivery reports empty provider output and preserves visible errors", () => {
+  assert.match(viewSource, /backend returned an empty assistant response/);
+  assert.match(viewSource, /if \(!this\.postResult\(result\)\)/);
+  assert.doesNotMatch(appSource, /case "usage": setUsageSnapshot\([^;]+; setError\(undefined\)/);
+  assert.match(clientSource, /prompt-optimize|JSON\.stringify\(value\)\.slice\(0, 600\)/);
+});
+
+test("context is selected automatically and validated without a review dialog", () => {
+  assert.doesNotMatch(appSource, /Review context|contextPreviewDecision|ContextPreviewDialog/);
+  assert.match(viewSource, /private async selectDefaultContext\(/);
+  assert.match(viewSource, /item\.required \|\| item\.selected/);
+  assert.match(viewSource, /!item\.required && !item\.selected/);
+  assert.match(viewSource, /contextItemHashes: Object\.fromEntries\(included/);
+  assert.match(viewSource, /const reviewed = await this\.selectDefaultContext\(previewPayload, controller\.signal\)/);
+  assert.match(viewSource, /context_item_hashes: effectiveMode === "ask" \? reviewed\.contextItemHashes/);
+});
+
+test("live prompt suggestions are mode-aware and model optimization is user-triggered", () => {
+  assert.match(clientSource, /\/chat\/prompt-suggestion/);
+  assert.match(appSource, /Optimize/);
+  assert.match(appSource, /buildLivePromptSuggestion\(original, mode\)/);
+  assert.match(appSource, /}, 450\)/);
+  assert.match(appSource, /setInput\(accepted\)/);
+  assert.match(appSource, /type: "optimizePrompt"/);
+  assert.match(viewSource, /message\.type === "optimizePrompt"/);
+  assert.match(viewSource, /mode: message\.mode/);
+  assert.match(viewSource, /const reviewed = await this\.selectDefaultContext\(previewPayload, controller\.signal\)/);
+  assert.doesNotMatch(viewSource, /reviewPromptSuggestion/);
+  const sendStart = viewSource.indexOf("private async send(message:");
+  const contextReview = viewSource.indexOf("private async reviewContext(", sendStart);
+  assert.doesNotMatch(viewSource.slice(sendStart, contextReview), /suggestPrompt/);
 });
 
 test("live responses cannot be shown as a real provider when their model is mock", () => {

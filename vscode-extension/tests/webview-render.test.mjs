@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, PromptSuggestionInline, buildLivePromptSuggestion } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -39,6 +39,61 @@ test("isolated Webview rendering produces one compact proposal heading and actio
   assert.match(html, /Accept index\.html and styles\.css before accepting script\.js/);
   assert.match(html, /aria-label="Accept script\.js"/);
   assert.match(html, /aria-label="Reject script\.js"/);
+});
+
+test("chat sends without rendering a context review dialog", () => {
+  const html = renderToStaticMarkup(React.createElement(App));
+  assert.doesNotMatch(html, /Review context|Add Context|Show content/);
+  assert.match(source, /case "sendStarted"/);
+  assert.match(source, /vscode\.postMessage\(\{ type: "send", text, mode, model \}\)/);
+});
+
+test("live local suggestions match the prompt intent without model calls", () => {
+  const login = buildLivePromptSuggestion("Write a code for Login page", "auto");
+  const python = buildLivePromptSuggestion("Fix my Python error", "edit");
+  const project = buildLivePromptSuggestion("Explain this project", "ask");
+  const darkMode = buildLivePromptSuggestion("Add dark mode", "edit");
+  const database = buildLivePromptSuggestion("Optimize database queries", "plan");
+  const shortPrompt = buildLivePromptSuggestion("Hi", "auto");
+  const unrecognized = buildLivePromptSuggestion("Open login page", "auto");
+  const alreadyDetailed = buildLivePromptSuggestion("Create a responsive login page with email and password fields, accessible labels, validation, and clear error feedback.", "auto");
+  assert.match(login.text, /login page.*email and password.*validation.*error messages/i);
+  assert.match(python.text, /Python error and traceback.*root cause.*smallest focused fix/i);
+  assert.match(project.text, /project's architecture.*main directories.*important files.*components interact/i);
+  assert.match(darkMode.text, /dark and light theme toggle.*adapt the main UI components/i);
+  assert.match(database.text, /database queries.*performance bottlenecks.*preserving their behavior/i);
+  assert.notEqual(login.text, buildLivePromptSuggestion("Write code for login page", "plan").text);
+  assert.equal(shortPrompt.text, "Hi");
+  assert.equal(shortPrompt.original, "Hi");
+  assert.equal(unrecognized.text, "Open login page");
+  assert.match(unrecognized.reason, /direct action request/i);
+  assert.equal(alreadyDetailed.text, alreadyDetailed.original);
+  assert.ok(alreadyDetailed.reason.length > 0);
+  assert.equal(buildLivePromptSuggestion("   ", "auto"), undefined);
+  assert.ok(buildLivePromptSuggestion("Explain the project's architecture, main directories, important files, and how its major components interact.", "ask"));
+});
+
+test("prompt optimization is explicit, shows original and suggestion, and does not submit", () => {
+  const appHtml = renderToStaticMarkup(React.createElement(App));
+  assert.match(appHtml, /Optimize/);
+  assert.match(source, /buildLivePromptSuggestion\(original, mode\)/);
+  assert.match(source, /}, 450\)/);
+  assert.match(source, /setInput\(accepted\)/);
+  const suggestion = { original: "Create a login page", text: "Create a responsive login page with validated email and password fields.", reason: "Added concrete login form details based on the request.", mode: "edit" };
+  const html = renderToStaticMarkup(React.createElement(PromptSuggestionInline, {
+    suggestion, draft: suggestion.text, editing: true, optimizing: false,
+    onDraftChange: () => undefined, onUse: () => undefined, onEdit: () => undefined,
+    onDismiss: () => undefined, onKeepOriginal: () => undefined,
+  }));
+  assert.match(html, /Prompt suggestion · edit mode/);
+  assert.match(html, /aria-label="Edit prompt suggestion"/);
+  assert.match(html, /Original prompt/);
+  assert.match(html, /Create a login page/);
+  assert.match(html, /Suggested prompt/);
+  assert.match(html, /Use Suggestion/);
+  assert.match(html, /Dismiss/);
+  assert.match(html, /Keep Original/);
+  assert.doesNotMatch(html, /Send prompt/);
 });
 
 test("applied Webview card separates dependency and status and reports accurate restore text", () => {

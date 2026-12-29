@@ -90,7 +90,7 @@ def test_mantis_development_routes(mock_gateway, tmp_path):
     assert testing.json()["metadata"]["workflow"] == "generate_tests"
     bundle = chat.json()["metadata"]["context_bundle"]
     assert bundle["mode"] == "ask"
-    assert "assembled_context" in bundle["sources"]
+    assert "active_file" in bundle["sources"]
     assert bundle["workspace_id"] == workspace_id
     assert "hello" not in json.dumps(bundle)
 
@@ -124,7 +124,173 @@ def test_ask_model_prompt_is_rendered_once_from_context_bundle(tmp_path):
     assert "[redacted]" in encoded
     bundle_items = response.json()["metadata"]["context_bundle"]["items"]
     assert all(item["truncated"] is False for item in bundle_items)
-    assert {item["source"] for item in bundle_items if item["included"]} >= {"user_request", "conversation", "assembled_context"}
+    assert {item["source"] for item in bundle_items if item["included"]} >= {"user_request", "conversation", "active_file"}
+    assert "content" not in response.json()["metadata"]["context"]["items"][0]
+
+
+def test_context_preview_matches_send_and_respects_removed_file(tmp_path):
+    provider = MockProvider(response_text="grounded answer")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway, conversation_db_path=tmp_path / "conversations.sqlite3"))
+    (tmp_path / "main.py").write_text("print('active marker')\n", encoding="utf-8")
+    (tmp_path / "other.py").write_text("print('removed marker')\n", encoding="utf-8")
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(tmp_path)}).json()["workspace_id"]
+    payload = {
+        "task_id": "context-preview-send",
+        "task": "Explain the active file",
+        "mode": "ask",
+        "workspace_id": workspace_id,
+        "current_file": "main.py",
+        "context_refs": ["@file:other.py"],
+    }
+
+    preview = client.post("/api/v1/development/chat/context-preview", json=payload)
+    assert preview.status_code == 200, preview.text
+    preview_data = preview.json()
+    assert preview_data["request_id"] == payload["task_id"]
+    assert any(item["path"] == "other.py" and "removed marker" in item["content"] for item in preview_data["items"])
+    removed = next(item for item in preview_data["items"] if item["path"] == "other.py")
+    selected_hashes = {item["item_id"]: item["content_hash"] for item in preview_data["items"] if item["item_id"] != removed["item_id"]}
+
+    response = client.post("/api/v1/development/chat", json={
+        **payload,
+        "excluded_context_ids": [removed["item_id"]],
+        "context_item_hashes": selected_hashes,
+    })
+    assert response.status_code == 200, response.text
+    sent = "\n".join(str(message.get("content", "")) for message in provider.calls[-1].messages)
+    assert "active marker" in sent
+    assert "removed marker" not in sent
+
+
+def test_explicit_prompt_optimization_is_mode_and_editor_context_aware(tmp_path):
+    provider = MockProvider(scripted_responses=[{
+        "content": json.dumps({
+            "understanding": "You want the login form to validate email input.",
+            "suggested_prompt": "Add email validation to the existing login form and keep its current layout.",
+        }),
+    }])
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+
+    response = client.post("/api/v1/development/chat/prompt-suggestion", json={
+        "task_id": "prompt-coach-test",
+        "task": "make login email validation keep layout",
+        "mode": "edit",
+        "active_language": "typescript",
+        "active_file": "src/login.ts",
+        "selection": "const login = () => null;",
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["understanding"] == "You want the login form to validate email input."
+    assert response.json()["suggested_prompt"].startswith("Add email validation")
+    assert response.json()["changed"] is True
+    assert len(provider.calls) == 1
+    sent = "\n".join(str(message.get("content", "")) for message in provider.calls[-1].messages)
+    assert "selected Mantis mode is edit" in sent
+    assert "Active editor language: typescript" in sent
+    assert "Active file: src/login.ts" in sent
+    assert "const login = () => null;" in sent
+    assert provider.calls[-1].response_format == {"type": "json_object"}
+
+
+def test_prompt_optimization_provider_failure_is_reported_not_faked():
+    class FailingProvider(BaseProvider):
+        name = "anthropic"
+        is_live = False
+
+        async def complete(self, request: ProviderRequest) -> ProviderResponse:
+            raise ProviderError("synthetic authentication failure", code="authentication", category="authentication")
+
+    gateway = ModelGateway(FailingProvider(), settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat/prompt-suggestion", json={
+        "task_id": "prompt-provider-failure",
+        "task": "Create a login page",
+        "mode": "edit",
+    })
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "all_approved_models_unavailable"
+    assert "synthetic authentication failure" in response.json()["detail"]["message"]
+
+
+@pytest.mark.parametrize(("prompt", "mode", "suggested", "changed"), [
+    ("Create a login page", "edit", "Create a responsive login page with email and password fields, validation, and clear errors.", True),
+    ("Fix my Python error", "ask", "Inspect the Python traceback, identify the root cause, and make the smallest relevant fix.", True),
+    ("Explain this project", "ask", "Explain the workspace architecture, key files, and how its components interact.", True),
+    ("Add dark mode", "edit", "Add a dark and light theme toggle and adapt the existing UI components to the selected theme.", True),
+    ("Optimize database queries", "plan", "Identify database query bottlenecks and propose efficient alternatives that preserve behavior.", True),
+    ("Explain what this function does", "ask", "Explain what this function does", False),
+])
+def test_prompt_optimization_preserves_each_prompt_intent(prompt, mode, suggested, changed):
+    provider = MockProvider(scripted_responses=[{
+        "content": json.dumps({"understanding": "The request is already clear." if not changed else f"The request is about: {prompt}", "suggested_prompt": suggested}),
+    }])
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=ModelGateway(provider, settings=Settings(model_max_retries=0))))
+    response = client.post("/api/v1/development/chat/prompt-suggestion", json={
+        "task_id": "prompt-specific-test", "task": prompt, "mode": mode,
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["suggested_prompt"] == suggested
+    assert response.json()["original_prompt"] == prompt
+    assert response.json()["changed"] is changed
+    messages = provider.calls[0].messages
+    assert len(messages) == 2, "optimization should not inherit prior conversation wording"
+    assert any(message.get("role") == "user" and prompt in str(message.get("content", "")) for message in messages)
+    system = str(messages[0].get("content", ""))
+    assert "reusable generic opening" in system
+    assert f"selected Mantis mode is {mode}" in system
+
+
+def test_prompt_optimization_rejects_invalid_provider_suggestion():
+    provider = MockProvider(response_text="not valid json")
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=ModelGateway(provider, settings=Settings(model_max_retries=0))))
+    response = client.post("/api/v1/development/chat/prompt-suggestion", json={
+        "task_id": "invalid-prompt-suggestion", "task": "Add dark mode", "mode": "edit",
+    })
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "invalid_prompt_suggestion"
+    assert "original prompt is unchanged" in response.json()["detail"]["message"]
+
+
+def test_code_request_returns_provider_answer_instead_of_asking_which_files(tmp_path):
+    provider = MockProvider(response_text="Here is a standalone login page example.")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "code-answer-request",
+        "task": "Give me the code for a login page",
+        "mode": "ask",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"] == "Here is a standalone login page example."
+    assert len(provider.calls) == 1
+    assert "Give me the code for a login page" in json.dumps(provider.calls[0].messages)
+
+
+def test_project_explanation_prompt_requests_a_substantive_answer(tmp_path):
+    provider = MockProvider(response_text="A substantive architecture explanation covering the requested components.")
+    gateway = ModelGateway(provider, settings=Settings(model_max_retries=0))
+    client = TestClient(create_app(settings=Settings(model_max_retries=0), gateway=gateway))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    workspace_id = client.post("/api/v1/development/workspaces/open", json={"workspace_path": str(workspace)}).json()["workspace_id"]
+
+    response = client.post("/api/v1/development/chat", json={
+        "task_id": "project-explanation-depth",
+        "task": "Explain the project's architecture, main directories, important files, and how its major components interact.",
+        "mode": "ask",
+        "workspace_id": workspace_id,
+    })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"] == provider.response_text
+    system = "\n".join(str(message.get("content", "")) for message in provider.calls[-1].messages if message.get("role") == "system")
+    assert "Give the user a substantive explanation, not a brief activity summary" in system
+    assert "main flow of calls or data between components" in system
+    assert "No files changed" in system
 
 
 def test_ask_prompt_preserves_latin_script_for_hinglish_request(tmp_path):

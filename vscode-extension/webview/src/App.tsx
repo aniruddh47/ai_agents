@@ -23,6 +23,9 @@ type CommandRecord = { command_id: string; execution_id: string; step_id: string
 type ExecutionRecord = { execution_id: string; plan_id: string; status: string; current_step_id?: string | null; steps: ExecutionStep[]; commands?: CommandRecord[]; error?: string | null; logs: string[]; retry_count: number };
 type ContextItem = { id: string; source: string; path?: string | null; line_start?: number | null; line_end?: number | null; chars?: number; score?: number | null; reasons?: string[] };
 type ContextManifest = { items?: ContextItem[] };
+type PromptSuggestion = { request_id: string; original_prompt: string; understanding: string; suggested_prompt: string; changed: boolean };
+type EditorContext = { language?: string; path?: string; hasSelection?: boolean };
+type LivePromptSuggestion = { original: string; text: string; reason: string; mode: Mode };
 type Message = { role: "user" | "assistant"; content: string; proposal?: EditProposal; plan?: AgentPlan; execution?: ExecutionRecord; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number; terminalAttachment?: { command: string; exitCode?: number }; systemMessage?: boolean; context?: ContextManifest };
 type ConversationSummary = { conversation_id: string; title: string; workspace_id?: string | null; created_at: string; updated_at: string };
 type TerminalDiagnostics = { build?: string; enabled?: boolean; startEvents?: number; endEvents?: number; startListenerAttached?: boolean; endListenerAttached?: boolean; integrationListenerAttached?: boolean; listenerRegistration?: string; shellIntegrationAvailable?: boolean; capturedCommands?: number; fallbackAttempts?: number; fallbackCaptured?: number; lastFilterReason?: string; lastCwd?: string; lastWorkspace?: string; currentWorkspace?: string; activeTerminalName?: string; lastReadTerminal?: string; lastCaptureMethod?: string; lastClipboardRestoreSucceeded?: boolean; payload_output?: boolean; payload_ref?: boolean; payload_command?: boolean };
@@ -33,6 +36,59 @@ type LocalUsage = { input: number; output: number; total: number; requests: numb
 
 const vscode = acquireVsCodeApi();
 const initialLocalUsage: LocalUsage = { input: 0, output: 0, total: 0, requests: 0, latency: 0 };
+
+export function buildLivePromptSuggestion(prompt: string, mode: Mode): LivePromptSuggestion | undefined {
+  const original = prompt.trim();
+  const normalized = original.replace(/\s+/g, " ");
+  if (!normalized) return undefined;
+  const finish = (suggested: string, reason: string): LivePromptSuggestion => {
+    const text = suggested.trim() || normalized;
+    return {
+      original,
+      text,
+      reason,
+      mode,
+    };
+  };
+
+  if (/^(?:please\s+)?(?:open|view|preview|launch)\b/i.test(normalized)) {
+    return finish(normalized, "This is a direct action request; Mantis can follow it as written.");
+  }
+
+  if (/\b(login|log in|sign[- ]?in|authentication)\b.*\b(page|screen|form)\b|\b(page|screen|form)\b.*\b(login|log in|sign[- ]?in|authentication)\b/i.test(normalized)) {
+    if (/responsive/i.test(normalized) && /e-?mail/i.test(normalized) && /password/i.test(normalized) && /validat/i.test(normalized) && /error|feedback/i.test(normalized)) return finish(normalized, "Your login page request already includes the main requirements.");
+    const loginTask = mode === "plan"
+      ? "Plan a responsive login page with email and password fields, accessible labels, input validation, and clear error messages."
+      : mode === "ask"
+        ? "Provide code for a responsive login page with email and password fields, accessible labels, input validation, and clear error messages."
+        : mode === "agent"
+          ? "Build a responsive login page with email and password fields, accessible labels, input validation, and clear error messages. Keep the changes reviewable."
+          : "Create a responsive login page with email and password fields, accessible labels, input validation, and clear error messages.";
+    return finish(loginTask, "Adds concrete login form details while keeping your page request.");
+  }
+
+  if (/\bpython\b/i.test(normalized) && /\b(error|exception|traceback|bug|fix)\b/i.test(normalized)) {
+    if (/traceback/i.test(normalized) && /root cause/i.test(normalized) && /smallest|focused|minimal/i.test(normalized)) return finish(normalized, "Your debugging request already states the evidence and scope.");
+    return finish("Inspect the Python error and traceback, identify the root cause, and implement the smallest focused fix without changing unrelated behavior.", "Makes the Python debugging goal and desired fix clear.");
+  }
+
+  if (/\b(explain|describe|understand|overview)\b.*\b(project|workspace|codebase|repository|repo)\b/i.test(normalized)) {
+    if (/architect|main director|important files|key files|components interact/i.test(normalized)) return finish(normalized, "Your project explanation request is already specific.");
+    return finish("Explain the project's architecture, main directories, important files, and how its major components interact.", "Adds the architecture and component details relevant to your project explanation.");
+  }
+
+  if (/\b(add|implement|enable|create)\b.*\bdark mode\b|\bdark mode\b/i.test(normalized)) {
+    if (/light theme|light mode/i.test(normalized) && /toggle|switch/i.test(normalized) && /components|layout|ui/i.test(normalized)) return finish(normalized, "Your theme request already describes the expected behavior.");
+    return finish("Add a dark and light theme toggle, preserve the current layout, and adapt the main UI components to the selected theme.", "Adds the theme toggle and the UI behavior that goes with it.");
+  }
+
+  if (/\b(database|sql)\b.*\b(query|queries|performance|optimi[sz])\b|\boptimi[sz]e\b.*\b(database|queries)\b/i.test(normalized)) {
+    if (/bottleneck/i.test(normalized) && /preserv/i.test(normalized) && /efficient|alternative|index/i.test(normalized)) return finish(normalized, "Your database request already includes the performance goal and constraint.");
+    return finish("Inspect the existing database queries, identify performance bottlenecks, and recommend or implement efficient alternatives while preserving their behavior.", "Focuses the database request on bottlenecks and behavior-preserving improvements.");
+  }
+
+  return finish(normalized, "Keeps your request intact and ready to send.");
+}
 
 class WebviewErrorBoundary extends React.Component<{ children: React.ReactNode }, { error?: Error }> {
   state: { error?: Error } = {};
@@ -200,13 +256,23 @@ function modelLabel(provider: unknown, value: unknown): string {
 }
 
 export function App(): JSX.Element {
-  const [messages, setMessages] = useState<Message[]>([]); const [input, setInput] = useState(""); const [mode, setMode] = useState<Mode>("auto"); const [model, setModel] = useState("auto");
+  const [messages, setMessages] = useState<Message[]>([]); const [input, setInput] = useState(""); const [mode, setMode] = useState<Mode>("auto"); const modeRef = useRef<Mode>("auto"); modeRef.current = mode; const [model, setModel] = useState("auto");
   const [backend, setBackend] = useState<BackendState>({ state: "initializing", url: "", offlineTestMode: true }); const [workspace, setWorkspace] = useState("No workspace selected"); const [indexing, setIndexing] = useState<string>();
   const [busy, setBusy] = useState(false); const [error, setError] = useState<string>(); const [usageOpen, setUsageOpen] = useState(false); const [historyOpen, setHistoryOpen] = useState(false); const [settingsOpen, setSettingsOpen] = useState(false); const [modeOpen, setModeOpen] = useState(false); const [modelOpen, setModelOpen] = useState(false);
   const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot>(); const [optimizationSnapshot, setOptimizationSnapshot] = useState<OptimizationSnapshot>(); const [localUsage, setLocalUsage] = useState<LocalUsage>(initialLocalUsage); const [models, setModels] = useState<ModelOption[]>([]); const [terminalDiagnostics, setTerminalDiagnostics] = useState<TerminalDiagnostics>(); const inputRef = useRef<HTMLTextAreaElement>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]); const [historyQuery, setHistoryQuery] = useState(""); const [activeConversationId, setActiveConversationId] = useState<string>();
   const [renamingConversationId, setRenamingConversationId] = useState<string>(); const [renameTitle, setRenameTitle] = useState("");
   const [attachment, setAttachment] = useState<Attachment>();
+  const [pendingSend, setPendingSend] = useState(false);
+  const [editorContext, setEditorContext] = useState<EditorContext>({});
+  const [livePromptSuggestion, setLivePromptSuggestion] = useState<LivePromptSuggestion>();
+  const [promptSuggestionDraft, setPromptSuggestionDraft] = useState("");
+  const [editingPromptSuggestion, setEditingPromptSuggestion] = useState(false);
+  const [optimizePending, setOptimizePending] = useState(false);
+  const [optimizeError, setOptimizeError] = useState<string>();
+  const optimizeRequestId = useRef(0);
+  const composerInputRef = useRef(input);
+  composerInputRef.current = input;
   const chatRef = useRef<HTMLElement>(null);
   const followLatest = useRef(true);
 
@@ -225,19 +291,40 @@ export function App(): JSX.Element {
         case "user": setMessages((current) => [...current, { role: "user", content: String(message.content ?? "") }]); break;
         case "assistant": { const responseUsage = message.usage as Message["usage"]; const rawAttachment = message.terminalAttachment as { command?: unknown; exitCode?: unknown } | undefined; const terminalAttachment = rawAttachment && typeof rawAttachment.command === "string" ? { command: rawAttachment.command, ...(typeof rawAttachment.exitCode === "number" ? { exitCode: rawAttachment.exitCode } : {}) } : undefined; setMessages((current) => [...current, { role: "assistant", content: String(message.content ?? ""), model: message.model ? String(message.model) : undefined, provider: message.provider ? String(message.provider) : undefined, offline: Boolean(message.offline), responseSource: String(message.responseSource ?? "backend"), usage: responseUsage, latencyMs: Number(message.latencyMs ?? 0), terminalAttachment, systemMessage: Boolean(message.systemMessage), context: message.context as ContextManifest | undefined }]); if (responseUsage) setLocalUsage((current) => ({ input: current.input + Number(responseUsage.prompt_tokens ?? 0), output: current.output + Number(responseUsage.completion_tokens ?? 0), total: current.total + Number(responseUsage.total_tokens ?? 0), requests: current.requests + 1, latency: Number(message.latencyMs ?? 0) })); break; }
         case "terminalDiagnostics": setTerminalDiagnostics(message.diagnostics as TerminalDiagnostics); break;
+        case "editorContext": setEditorContext(message.context as EditorContext); break;
+        case "promptOptimizationResult": {
+          if (message.requestId !== optimizeRequestId.current) break;
+          setOptimizePending(false);
+          const suggestion = message.suggestion as PromptSuggestion;
+          if (suggestion.original_prompt.trim() !== composerInputRef.current.trim()) break;
+          const suggestionMode = message.mode as Mode;
+          if (!["auto", "ask", "plan", "edit", "agent"].includes(suggestionMode) || suggestionMode !== modeRef.current) break;
+          const next = { original: suggestion.original_prompt, text: suggestion.suggested_prompt, reason: suggestion.understanding, mode: suggestionMode };
+          setLivePromptSuggestion(next);
+          setPromptSuggestionDraft(next.text);
+          setOptimizeError(undefined);
+          break;
+        }
+        case "promptOptimizationError": {
+          if (message.requestId !== optimizeRequestId.current) break;
+          setOptimizePending(false);
+          setOptimizeError(String(message.message ?? "Prompt optimization failed."));
+          break;
+        }
+        case "sendStarted": setPendingSend(false); setInput(""); setAttachment(undefined); setBusy(true); break;
         case "proposal": { const proposal = normalizeProposal(message.proposal); if (!proposal) { setError("Mantis received an invalid edit proposal. The conversation remains available."); setBusy(false); break; } setMessages((current) => { const existing = current.findIndex((item) => item.proposal?.task_id === proposal.task_id); const card = { role: "assistant" as const, content: "", proposal }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === proposal.instruction) { userIndex = index; break; } const next = [...current]; let insertAt = userIndex >= 0 ? userIndex + 1 : next.length; if (userIndex >= 0) { for (let index = userIndex + 1; index < next.length && next[index].role !== "user"; index += 1) if (next[index].role === "assistant") { insertAt = index + 1; break; } } next.splice(insertAt, 0, card); return next; }); setBusy(false); break; }
         case "plan": { const plan = message.plan as AgentPlan; setMessages((current) => { const existing = current.findIndex((item) => item.plan?.plan_id === plan.plan_id); const card = { role: "assistant" as const, content: "", plan }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } let userIndex = -1; for (let index = current.length - 1; index >= 0; index -= 1) if (current[index].role === "user" && current[index].content === plan.original_request) { userIndex = index; break; } const next = [...current]; next.splice(userIndex >= 0 ? userIndex + 1 : next.length, 0, card); return next; }); setBusy(false); break; }
         case "execution": { const execution = message.execution as ExecutionRecord; setMessages((current) => { const existing = current.findIndex((item) => item.execution?.execution_id === execution.execution_id); const card = { role: "assistant" as const, content: "", execution }; if (existing >= 0) { const next = [...current]; next[existing] = { ...next[existing], ...card }; return next; } const planIndex = current.findIndex((item) => item.plan?.plan_id === execution.plan_id); const next = [...current]; next.splice(planIndex >= 0 ? planIndex + 1 : next.length, 0, card); return next; }); break; }
         case "proposalStatus": { setMessages((current) => current.map((item) => item.proposal?.task_id === message.taskId ? { ...item, content: "", proposal: { ...item.proposal, status: "undone" } } : item)); break; }
-        case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); setError(undefined); break;
+        case "usage": setUsageSnapshot(message.snapshot as UsageSnapshot); break;
         case "optimization": setOptimizationSnapshot(message.snapshot as OptimizationSnapshot); break;
         case "usageError": setError(String(message.message ?? "Usage data is unavailable.")); break;
-        case "busy": setBusy(Boolean(message.value)); break;
-        case "error": setError(String(message.message ?? "Mantis request failed.")); setBusy(false); break;
-        case "newChat": setActiveConversationId(undefined); setMessages([]); setError(undefined); setInput(""); setAttachment(undefined); setUsageOpen(false); setHistoryOpen(false); setSettingsOpen(false); setModeOpen(false); setModelOpen(false); setLocalUsage(initialLocalUsage); setOptimizationSnapshot(undefined); break;
+        case "busy": setBusy(Boolean(message.value)); if (!message.value) setPendingSend(false); break;
+        case "error": setError(String(message.message ?? "Mantis request failed.")); setBusy(false); setPendingSend(false); setOptimizePending(false); break;
+        case "newChat": setActiveConversationId(undefined); setMessages([]); setError(undefined); setInput(""); setAttachment(undefined); setLivePromptSuggestion(undefined); setPendingSend(false); setBusy(false); setUsageOpen(false); setHistoryOpen(false); setSettingsOpen(false); setModeOpen(false); setModelOpen(false); setLocalUsage(initialLocalUsage); setOptimizationSnapshot(undefined); break;
         case "historyList": setConversations((message.conversations as ConversationSummary[]) ?? []); setHistoryOpen(true); break;
         case "activeConversation": setActiveConversationId(String(message.conversationId ?? "")); break;
-        case "historyLoaded": { const conversation = message.conversation as { conversation_id?: string; messages?: Message[] }; followLatest.current = true; setActiveConversationId(conversation.conversation_id); setMessages(conversation.messages ?? []); setHistoryOpen(false); setUsageOpen(false); setSettingsOpen(false); setAttachment(undefined); break; }
+        case "historyLoaded": { const conversation = message.conversation as { conversation_id?: string; messages?: Message[] }; followLatest.current = true; setActiveConversationId(conversation.conversation_id); setMessages(conversation.messages ?? []); setHistoryOpen(false); setUsageOpen(false); setSettingsOpen(false); setAttachment(undefined); setLivePromptSuggestion(undefined); setPendingSend(false); setBusy(false); break; }
         case "proposalsCleared": setMessages((current) => current.filter((item) => !item.proposal)); break;
         case "composerContext": { const value = String(message.value ?? ""); if (value) setInput((current) => current || `${value}\n`); if (message.mode === "edit") setMode("edit"); if (message.attachment) setAttachment(message.attachment as Attachment); inputRef.current?.focus(); break; }
         case "attachmentRemoved": setAttachment(undefined); break;
@@ -245,6 +332,29 @@ export function App(): JSX.Element {
     };
     window.addEventListener("message", listener); vscode.postMessage({ type: "ready" }); return () => window.removeEventListener("message", listener);
   }, []);
+
+  useEffect(() => {
+    const original = input.trim();
+    setLivePromptSuggestion(undefined);
+    setEditingPromptSuggestion(false);
+    if (!original) return;
+    const timer = window.setTimeout(() => {
+      const suggestion = buildLivePromptSuggestion(original, mode);
+      setLivePromptSuggestion(suggestion);
+      if (suggestion) {
+        setPromptSuggestionDraft(suggestion.text);
+        setOptimizeError(undefined);
+      }
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [input, mode]);
+
+  useEffect(() => {
+    if (livePromptSuggestion && (livePromptSuggestion.original.trim() !== input.trim() || livePromptSuggestion.mode !== mode)) {
+      setLivePromptSuggestion(undefined);
+      setEditingPromptSuggestion(false);
+    }
+  }, [input, mode, livePromptSuggestion]);
 
   useEffect(() => { if (followLatest.current && chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight; }, [messages, busy, error]);
   useEffect(() => { if (settingsOpen) { setUsageOpen(false); setHistoryOpen(false); } }, [settingsOpen]);
@@ -255,15 +365,36 @@ export function App(): JSX.Element {
   // The host performs the handshake itself. Keep the composer usable while
   // that handshake is in flight instead of silently dropping the request.
   const canAttemptSend = ["initializing", "starting", "waiting", "connecting", "authenticating", "registering-workspace", "connected", "degraded", "recovering", "reconnecting"].includes(backend.state);
-  const send = (): void => { const text = input.trim(); if (!text || busy || !canAttemptSend) return; setError(undefined); setInput(""); setAttachment(undefined); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
-  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && busy) { vscode.postMessage({ type: "backend", action: "check" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } };
+  const send = (): void => { const text = input.trim(); if (!text || busy || !canAttemptSend) return; if (pendingSend) return; setError(undefined); setOptimizeError(undefined); setPendingSend(true); setModeOpen(false); setModelOpen(false); vscode.postMessage({ type: "send", text, mode, model }); };
+  const optimizePrompt = (): void => {
+    const text = input.trim();
+    if (!text || optimizePending) return;
+    const requestId = ++optimizeRequestId.current;
+    setOptimizePending(true);
+    setOptimizeError(undefined);
+    vscode.postMessage({ type: "optimizePrompt", requestId, text, mode, model, activeLanguage: attachment?.language ?? editorContext.language, activeFile: attachment?.path ?? editorContext.path, selection: attachment?.selection });
+  };
+  const usePromptSuggestion = (): void => {
+    const accepted = promptSuggestionDraft.trim();
+    if (!accepted) return;
+    setInput(accepted);
+    setLivePromptSuggestion(undefined);
+    setEditingPromptSuggestion(false);
+    setOptimizeError(undefined);
+    inputRef.current?.focus();
+  };
+  const dismissPromptSuggestion = (): void => {
+    setLivePromptSuggestion(undefined);
+    setEditingPromptSuggestion(false);
+  };
+  const keyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => { if (event.key === "Escape" && (busy || pendingSend)) { event.preventDefault(); event.stopPropagation(); vscode.postMessage({ type: "cancelRequest" }); return; } if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); send(); } };
   const refreshUsage = (): void => { setUsageOpen(true); setSettingsOpen(false); setHistoryOpen(false); vscode.postMessage({ type: "usage" }); }; const session = usageSnapshot?.session_usage; const month = usageSnapshot?.month_usage; const sessionTokens = backend.offlineTestMode ? localUsage.total : numberOf(session, "total_tokens"); const budgetLimit = Number(usageSnapshot?.limits_usd?.total ?? 0); const budgetUsed = Number(usageSnapshot?.total_cost_usd ?? 0); const budgetPercent = budgetLimit > 0 ? Math.min(100, Math.round((budgetUsed / budgetLimit) * 100)) : 0;
   const modeItems = [{ value: "auto", label: "Auto", description: "Choose Ask, Edit, or Agent automatically" }, { value: "ask", label: "Ask", description: "Understand and explain" }, { value: "plan", label: "Plan", description: "Create a plan" }, { value: "edit", label: "Edit - approval required", description: "Review before files change" }, { value: "agent", label: "Agent", description: "Plan, inspect, and request approval" }];
 
   return <WebviewErrorBoundary><main className="app">
     <header className="header"><div className="brand"><span className="brand-mark"><MantisMark size={22} /></span><strong>Mantis</strong></div><div className="header-actions"><button className="icon-button" title="New chat" aria-label="New chat" onClick={() => vscode.postMessage({ type: "newChat" })}><Icon name="plus" /></button><button className={`icon-button ${historyOpen ? "active" : ""}`} title="Conversation history" aria-label="Conversation history" onClick={() => { setHistoryOpen((value) => !value); setSettingsOpen(false); vscode.postMessage({ type: "history" }); }}><Icon name="history" /></button><button className={`icon-button ${usageOpen ? "active" : ""}`} title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`icon-button ${settingsOpen ? "active" : ""}`} title="Settings" aria-label="Settings" onClick={() => setSettingsOpen((value) => !value)}><Icon name="settings" /></button></div></header>
     <section className="status-strip" aria-label="Mantis status"><span className={`status-dot ${backend.state === "connected" ? "online" : ""}`} /><span className="status-primary">{statusLabel}</span><span className="status-divider">•</span><span className="workspace-name" title={workspace}>{workspaceLabel}</span>{indexing && <span className="status-indexing">{indexing}…</span>}<span className={`provider-label ${backend.offlineTestMode || backend.provider === "mock" ? "simulated-mode" : "live-mode"}`} role="status" aria-label={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. Responses use MockProvider and are not billable." : `Live provider: ${providerLabel(effectiveProvider)}`} title={backend.offlineTestMode || backend.provider === "mock" ? "Offline simulation. MockProvider responses are simulated and non-billable." : `Configured provider: ${providerLabel(effectiveProvider)}`}>{backend.offlineTestMode || backend.provider === "mock" ? "MockProvider · simulated" : providerLabel(effectiveProvider)}</span>{backend.state !== "connected" && !busy && <button className="status-action" onClick={() => vscode.postMessage({ type: "retryConnection" })}>Retry</button>}</section>
-    {backend.state !== "connected" && backend.message && <div className="backend-notice" role="status">{backend.message}</div>}{terminalDiagnostics && <div className="capture-diagnostic" role="status" title={terminalDiagnostics.lastFilterReason}>Terminal capture: build {terminalDiagnostics.build ?? "unknown"} · {terminalDiagnostics.startEvents ?? 0} start / {terminalDiagnostics.endEvents ?? 0} end · fallback {terminalDiagnostics.fallbackCaptured ?? 0}/{terminalDiagnostics.fallbackAttempts ?? 0} · listeners {terminalDiagnostics.listenerRegistration ?? "unknown"} · terminal {terminalDiagnostics.lastReadTerminal ?? terminalDiagnostics.activeTerminalName ?? "none"} · {terminalDiagnostics.payload_output ? "payload attached" : "nothing read"}</div>}
+    {backend.state !== "connected" && backend.message && <div className="backend-notice" role="status">{backend.message}</div>}{pendingSend && !busy && <div className="prompt-coach-loading" role="status">Preparing Context Preview…</div>}{terminalDiagnostics && <div className="capture-diagnostic" role="status" title={terminalDiagnostics.lastFilterReason}>Terminal capture: build {terminalDiagnostics.build ?? "unknown"} · {terminalDiagnostics.startEvents ?? 0} start / {terminalDiagnostics.endEvents ?? 0} end · fallback {terminalDiagnostics.fallbackCaptured ?? 0}/{terminalDiagnostics.fallbackAttempts ?? 0} · listeners {terminalDiagnostics.listenerRegistration ?? "unknown"} · terminal {terminalDiagnostics.lastReadTerminal ?? terminalDiagnostics.activeTerminalName ?? "none"} · {terminalDiagnostics.payload_output ? "payload attached" : "nothing read"}</div>}
     {usageOpen && <UsagePanel snapshot={usageSnapshot} offline={backend.offlineTestMode || backend.provider === "mock"} onClose={() => { setUsageOpen(false); vscode.postMessage({ type: "usageClosed" }); }} />}
     {settingsOpen && <section className="popover settings-panel" role="dialog" aria-label="Mantis settings"><div className="panel-heading"><strong>Settings</strong><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><Icon name="close" /></button></div><div className="settings-row"><span>Provider</span><strong>{providerLabel(effectiveProvider)}</strong></div><div className="settings-row"><span>Backend</span><strong>{statusLabel}</strong></div><div className="settings-row"><span>Mode</span><strong>{backend.offlineTestMode ? "Offline testing" : "Configured"}</strong></div><div className="panel-actions"><button onClick={() => vscode.postMessage({ type: "openSettings" })}>Open VS Code settings</button><button onClick={() => vscode.postMessage({ type: "showDiagnostics" })}>Show diagnostics</button></div></section>}
     {historyOpen && <aside className="history-drawer" aria-label="Conversation history">
@@ -284,8 +415,12 @@ export function App(): JSX.Element {
       {messages.map((message, index) => <article className={`message ${message.role}`} key={`${index}-${message.content.slice(0, 12)}`}><div className="message-label">{message.role === "user" ? "You" : <><span className="message-mark"><MantisMark size={13} /></span> Mantis</>}</div>{!message.proposal && !message.plan && !message.execution && message.content && <div className="message-body"><Markdown content={message.content} /></div>}{message.proposal && <ProposalCard proposal={message.proposal} />}{message.plan && <AgentPlanCard plan={message.plan} />}{message.execution && <ExecutionCard execution={message.execution} />}{message.terminalAttachment && <div className="message-attachment">Terminal attached: <code>{message.terminalAttachment.command}</code>{message.terminalAttachment.exitCode !== undefined ? ` (exit code ${message.terminalAttachment.exitCode})` : ""}</div>}{message.role === "assistant" && message.systemMessage && <div className="message-meta">Mantis system message</div>}{message.role === "assistant" && !message.systemMessage && message.model && <div className="message-meta">{message.offline ? `Simulated ${tokens(message.usage?.total_tokens)} tokens · $0.00` : `${providerLabel(message.provider)}${String(message.provider).toLowerCase() === "agent" ? "" : ` · ${modelLabel(message.provider, message.model)}`} · ${tokens(message.usage?.total_tokens)}`}{message.latencyMs ? ` · ${Math.round(message.latencyMs)} ms` : ""}</div>}</article>)}
       {busy && <div className="typing" role="status"><span /><span /><span /> Mantis is thinking</div>}{error && <div className="error" role="alert">{error}<button className="text-button" onClick={() => setError(undefined)}>Dismiss</button></div>}
     </section>
-    <footer className="composer-wrap">{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : (backend.message ?? "Waiting for the backend…")} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={modeItems} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={send} disabled={(!input.trim() && !busy) || !canAttemptSend} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
+    <footer className="composer-wrap">{livePromptSuggestion && <PromptSuggestionInline suggestion={livePromptSuggestion} draft={promptSuggestionDraft} editing={editingPromptSuggestion} optimizing={optimizePending} error={optimizeError} onDraftChange={setPromptSuggestionDraft} onUse={usePromptSuggestion} onEdit={() => { setPromptSuggestionDraft(livePromptSuggestion.text); setEditingPromptSuggestion(true); }} onDismiss={dismissPromptSuggestion} onKeepOriginal={dismissPromptSuggestion} />}{optimizeError && !livePromptSuggestion && <div className="prompt-optimize-error" role="alert">{optimizeError}</div>}{attachment && <div className="attachment-chip" title={attachment.selection ? `${attachment.path} · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : attachment.path}><span>{attachment.path}{attachment.selection ? ` · Lines ${(attachment.startLine ?? 0) + 1}–${(attachment.endLine ?? attachment.startLine ?? 0) + 1}` : ""}</span><button aria-label="Remove code attachment" onClick={() => vscode.postMessage({ type: "removeAttachment" })}>×</button></div>}<div className="composer"><textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={keyDown} placeholder={backend.state === "connected" ? "Ask Mantis anything…" : (backend.message ?? "Waiting for the backend…")} rows={2} aria-label="Ask Mantis anything" /><div className="composer-toolbar"><div className="composer-left"><button className="toolbar-button" title="Add the active selection" aria-label="Add selection" onClick={() => vscode.postMessage({ type: "addSelection" })}><Icon name="plus" /></button><Selector open={modeOpen} setOpen={setModeOpen} label={modeLabel} items={modeItems} onSelect={(value) => setMode(value as Mode)} /></div><div className="composer-right"><button className="toolbar-button prompt-optimize-button" title="Generate a model-powered suggestion for this prompt" aria-label="Suggest or optimize prompt" onClick={optimizePrompt} disabled={!input.trim() || optimizePending}>{optimizePending ? "Optimizing…" : "Optimize"}</button><Selector open={modelOpen} setOpen={setModelOpen} label={selectedModel?.display_name ?? (model === "auto" ? "Auto" : model === "haiku" ? "Claude Haiku" : model === "sonnet" ? "Claude Sonnet" : "Claude Opus")} items={(models.length ? models : [{ name: "auto", display_name: "Auto", purpose: "Automatic routing" }, { name: "haiku", display_name: "Claude Haiku", purpose: "Lightweight tasks" }, { name: "sonnet", display_name: "Claude Sonnet", purpose: "General development" }, { name: "opus", display_name: "Claude Opus", purpose: "Complex reasoning", approved: false }]).map((item) => ({ value: item.alias ?? item.name, label: item.display_name ?? item.name, description: item.purpose ?? "Model profile", disabled: item.name === "opus" && item.approved === false }))} onSelect={setModel} /><button className="toolbar-button usage-mini" title="Usage and cost" aria-label="Usage and cost" onClick={refreshUsage}><Icon name="usage" /></button><button className={`send-button ${busy ? "stop" : ""}`} onClick={busy ? () => vscode.postMessage({ type: "cancelRequest" }) : send} disabled={!busy && (!input.trim() || !canAttemptSend)} aria-label={busy ? "Stop" : "Send"}>{busy ? <Icon name="stop" /> : <Icon name="send" />}</button></div></div></div><div className="composer-meta"><span>{mode === "edit" ? "File changes require your approval" : mode === "agent" ? "Agent planning only · no files or commands will run" : `Mode: ${modeLabel}`}</span><span title="Context window usage is unavailable until the backend provides a verified estimate">Context —</span></div></footer>
   </main></WebviewErrorBoundary>;
+}
+
+export function PromptSuggestionInline({ suggestion, draft, editing, error, onDraftChange, onUse, onEdit, onDismiss, onKeepOriginal }: { suggestion: LivePromptSuggestion; draft: string; editing: boolean; optimizing?: boolean; error?: string; onDraftChange: (value: string) => void; onUse: () => void; onEdit: () => void; onDismiss: () => void; onKeepOriginal: () => void }): JSX.Element {
+  return <section className="live-prompt-suggestion" aria-label="Prompt suggestion"><div className="live-prompt-heading"><strong>Prompt suggestion · {suggestion.mode} mode</strong><span>{suggestion.reason}</span></div><div className="live-prompt-original"><strong>Original prompt</strong><p>{suggestion.original}</p></div><div className="live-prompt-improved"><strong>Suggested prompt</strong>{editing ? <textarea className="live-prompt-editor" aria-label="Edit prompt suggestion" value={draft} onChange={(event) => onDraftChange(event.target.value)} rows={3} /> : <p className="live-prompt-text">{suggestion.text}</p>}</div><div className="live-prompt-actions"><button className="primary-action" onClick={onUse} disabled={!draft.trim()}>Use Suggestion</button>{!editing && <button onClick={onEdit}>Edit Suggestion</button>}{editing && <button onClick={onUse} disabled={!draft.trim()}>Use Edited Suggestion</button>}<button onClick={onDismiss}>Dismiss</button><button onClick={onKeepOriginal}>Keep Original</button></div>{error && <div className="prompt-optimize-error" role="alert">{error}</div>}</section>;
 }
 
 export function AgentPlanCard({ plan }: { plan: AgentPlan }): JSX.Element {
@@ -352,7 +487,16 @@ function CommandApprovalCard({ command }: { command: CommandRecord }): JSX.Eleme
   </section>;
 }
 
-export function ProposalCard({ proposal }: { proposal: EditProposal }): JSX.Element {
+export function ProposalCard({ proposal: input }: { proposal: EditProposal }): JSX.Element {
+  const proposal: EditProposal = {
+    ...input,
+    summary: String(input.summary ?? ""),
+    changes: Array.isArray(input.changes) ? input.changes.map((change) => ({
+      ...change,
+      depends_on: Array.isArray(change.depends_on) ? change.depends_on : [],
+      validation_errors: Array.isArray(change.validation_errors) ? change.validation_errors : [],
+    })) : [],
+  };
   const minus = "\u2212";
   const send = (action: string, path?: string): void => vscode.postMessage({ type: "editAction", action, taskId: proposal.task_id, proposalId: proposal.change_set_id, path });
   const pendingChanges = proposal.changes.filter((item) => item.status === "pending");
