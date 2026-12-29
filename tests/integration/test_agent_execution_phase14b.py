@@ -17,7 +17,10 @@ from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_execution_service import AgentExecutionError, AgentExecutionService, AgentExecutionStore
 from backend.services.checkpoint_service import CheckpointService, content_hash
+from backend.services.agent_loop import AgentLoop
+from backend.services.edit_service import EditService
 from backend.services.planning_service import PlanningService
+from backend.services.run_store import RunStore
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
 
@@ -216,6 +219,55 @@ async def test_empty_batch_proposal_fails_the_step_and_never_completes_execution
     assert failed.steps[1].status == "FAILED"
     assert "no changes" in (failed.steps[1].error or "").lower()
     assert failed.status != "COMPLETED"
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_execution_resumes_after_approved_file_proposal(tmp_path):
+    gateway = ModelGateway(
+        MockProvider(scripted_responses=[
+            {"tool_calls": [{"id": "create-a", "type": "function", "function": {"name": "create_file", "arguments": '{"path":"a.py","content":"VALUE = 1\\n"}'}}]},
+            {"tool_calls": [{"id": "finish-a", "type": "function", "function": {"name": "finish", "arguments": '{"summary":"First file staged."}'}}]},
+            {"tool_calls": [{"id": "create-b", "type": "function", "function": {"name": "create_file", "arguments": '{"path":"b.py","content":"VALUE = 2\\n"}'}}]},
+            {"tool_calls": [{"id": "finish-b", "type": "function", "function": {"name": "finish", "arguments": '{"summary":"Second file staged."}'}}]},
+        ]),
+        settings=Settings(model_provider="groq", model_max_retries=0),
+    )
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path), trusted=True)
+    plan = make_plan(workspace_id)
+    planning = FakePlanning(plan)
+    edit = EditService(gateway, workspace)
+    loop = AgentLoop(gateway, workspace, edit, run_store=RunStore(tmp_path / "agent-loop-runs.sqlite3"))
+    store = AgentExecutionStore(tmp_path / "agent-loop-executions.sqlite3")
+    checkpoints = CheckpointService(workspace, tmp_path / "agent-loop-checkpoints.json")
+    service = AgentExecutionService(
+        workspace, FakeContext(), planning, loop, edit, store,
+        checkpoint_service=checkpoints, execution_engine="agent_loop",
+    )
+
+    record = await service.start(plan.plan_id, workspace_id, None)
+    first_waiting = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+    first_step = first_waiting.steps[0]
+    first_proposal = next(item for item in edit.proposals.values() if item.change_set_id == first_step.proposal_id)
+    assert [item.path for item in first_proposal.changes] == ["a.py"]
+    assert not (tmp_path / "a.py").exists()
+
+    checkpoints.apply(workspace_id, first_proposal.changes, task_id=record.execution_id)
+    for change in first_proposal.changes:
+        change.status = "applied"
+    first_proposal.status = "applied"
+    edit.register(first_proposal)
+    await service.on_edit_decision(first_proposal, True)
+
+    second_waiting = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+    second_step = second_waiting.steps[0]
+    second_proposal = next(item for item in edit.proposals.values() if item.change_set_id == second_step.proposal_id)
+    assert [item.path for item in second_proposal.changes] == ["b.py"]
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (tmp_path / "b.py").exists()
+    assert second_waiting.execution_engine == "agent_loop"
+    assert any("resuming the same loop" in item for item in second_waiting.logs)
     service.close()
 
 

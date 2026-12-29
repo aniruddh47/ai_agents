@@ -605,6 +605,8 @@ class ExecutionRecord(BaseModel):
     plan_revision: int
     plan_content_hash: str
     original_request: str
+    execution_engine: Literal["legacy", "agent_loop"] = "legacy"
+    approve_once: bool = False
     status: ExecutionStatus = "PENDING"
     current_step_id: str | None = None
     steps: list[ExecutionStep] = Field(default_factory=list)
@@ -625,6 +627,7 @@ class ExecutionStartRequest(BaseModel):
     conversation_id: str | None = Field(default=None, max_length=128)
     revision: int | None = Field(default=None, ge=1)
     content_hash: str | None = Field(default=None, min_length=16, max_length=128)
+    approve_once: bool = False
 
 
 class ExecutionControlRequest(BaseModel):

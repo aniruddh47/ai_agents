@@ -256,6 +256,12 @@
           "default": false,
           "description": "Use MockProvider for this workspace only; global user settings do not change other workspaces."
         },
+        "mantis.agent.approveOnceForTask": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": false,
+          "description": "After the execution is approved, automatically approve non-destructive file edits for that task. Deletes and commands remain separately gated."
+        },
         "mantis.terminalCapture.enabled": {
           "type": "boolean",
           "scope": "resource",

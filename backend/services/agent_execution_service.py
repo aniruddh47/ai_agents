@@ -33,6 +33,7 @@ from backend.core.exceptions import FrameworkError
 from backend.services.agent_loop import AgentLoop
 from backend.services.context_service import ContextService
 from backend.services.edit_service import EditService
+from backend.services.checkpoint_service import CheckpointService
 from backend.services.planning_service import PlanningService
 from backend.services.workspace_service import WorkspaceService, WorkspaceError
 from backend.services.controlled_tool_service import ControlledToolError, ControlledToolService
@@ -187,6 +188,8 @@ class AgentExecutionService:
         edit_service: EditService,
         store: AgentExecutionStore,
         tool_service: ControlledToolService | None = None,
+        checkpoint_service: CheckpointService | None = None,
+        execution_engine: str = "legacy",
     ):
         self.workspace_service = workspace_service
         self.context_service = context_service
@@ -195,6 +198,8 @@ class AgentExecutionService:
         self.edit_service = edit_service
         self.store = store
         self.tool_service = tool_service or ControlledToolService(workspace_service)
+        self.checkpoint_service = checkpoint_service
+        self.execution_engine = execution_engine if execution_engine in {"legacy", "agent_loop"} else "legacy"
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._command_tasks: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
@@ -239,7 +244,7 @@ class AgentExecutionService:
     def _active_for_plan(self, plan_id: str) -> ExecutionRecord | None:
         return next((item for item in self.store.list() if item.plan_id == plan_id and item.status in self._active), None)
 
-    async def start(self, plan_id: str, workspace_id: str | None, conversation_id: str | None, *, revision: int | None = None, content_hash: str | None = None) -> ExecutionRecord:
+    async def start(self, plan_id: str, workspace_id: str | None, conversation_id: str | None, *, revision: int | None = None, content_hash: str | None = None, approve_once: bool = False) -> ExecutionRecord:
         plan = self.planning_service.get(plan_id)
         self._validate_plan_scope(plan, workspace_id, conversation_id)
         if plan.status != "APPROVED_PENDING_EXECUTION":
@@ -254,12 +259,25 @@ class AgentExecutionService:
             existing = self._active_for_plan(plan_id)
             if existing is not None:
                 return existing
+            engine = self.execution_engine
+            execution_steps = [
+                ExecutionStep(
+                    step_id=f"{plan.plan_id}:agent-loop",
+                    plan_id=plan.plan_id,
+                    title="AgentLoop execution",
+                    description="The AgentLoop will inspect the workspace, choose actions, and resume after each approval.",
+                    approval_required=True,
+                )
+            ] if engine == "agent_loop" else [
+                ExecutionStep(step_id=item.step_id, plan_id=plan.plan_id, title=item.title, description=item.description, dependencies=list(item.dependencies), approval_required=item.approval_required)
+                for item in plan.steps
+            ]
             record = ExecutionRecord(
                 plan_id=plan.plan_id, task_id=plan.task_id, workspace_id=plan.workspace_id,
                 workspace_path=plan.workspace_path, conversation_id=plan.conversation_id,
                 plan_revision=plan.revision, plan_content_hash=plan.content_hash,
-                original_request=plan.original_request, status="READY",
-                steps=[ExecutionStep(step_id=item.step_id, plan_id=plan.plan_id, title=item.title, description=item.description, dependencies=list(item.dependencies), approval_required=item.approval_required) for item in plan.steps],
+                original_request=plan.original_request, status="READY", execution_engine=engine,
+                approve_once=approve_once, steps=execution_steps,
             )
             self.store.save(record)
             self._tasks[record.execution_id] = asyncio.create_task(self._run(record.execution_id), name=f"mantis-agent-execution-{record.execution_id}")
@@ -623,6 +641,17 @@ class AgentExecutionService:
             step = next((item for item in record.steps if item.proposal_id == proposal.change_set_id or item.step_id == proposal.task_id), None)
             if step is None:
                 continue
+            if record.execution_engine == "agent_loop":
+                if applied and proposal.status in {"applied", "partial"}:
+                    await self._resume_agent_loop_after_approval(record, step, proposal)
+                elif not applied:
+                    step.status = "BLOCKED"
+                    step.error = "The required AgentLoop file proposal was rejected or cancelled."
+                    record.status = "BLOCKED"
+                    record.error = step.error
+                    record.updated_at = _now()
+                    self.store.save(record)
+                continue
             if applied and proposal.status in {"applied", "partial"}:
                 is_test_correction = ":test-fix:" in proposal.task_id
                 step.status = "READY" if is_test_correction and proposal.status == "applied" else "COMPLETED" if proposal.status == "applied" else "BLOCKED"
@@ -648,10 +677,198 @@ class AgentExecutionService:
                 record.updated_at = _now()
                 self.store.save(record)
 
+    def _agent_loop_store(self):
+        return getattr(self.agent_loop, "run_store", None)
+
+    def _agent_loop_messages(self, execution_id: str) -> list[dict[str, Any]]:
+        store = self._agent_loop_store()
+        if store is None:
+            return []
+        messages: list[dict[str, Any]] = []
+        for item in store.messages(execution_id):
+            message = item.get("message")
+            if not isinstance(message, dict):
+                continue
+            restored = dict(message)
+            restored.setdefault("role", item.get("role", "user"))
+            messages.append(restored)
+        return messages
+
+    @staticmethod
+    def _agent_loop_guidance(plan: AgentPlan) -> str:
+        milestones = "\n".join(f"- {item.title}: {item.description}" for item in plan.steps[:20])
+        return (
+            "The approved plan is guidance, not a fixed execution script. Inspect the current workspace before every "
+            "action, choose the next safe tool based on the observed result, and re-plan when the workspace or a tool "
+            "result differs from the plan. Keep all edits staged for approval and never claim completion without real "
+            "verification evidence.\n\n"
+            f"Objective: {plan.objective}\nConstraints: {'; '.join(plan.constraints) or 'none'}\n"
+            f"Guidance milestones:\n{milestones}"
+        )
+
+    def _agent_loop_budgets(self) -> dict[str, int | float]:
+        settings = getattr(self.agent_loop.gateway, "settings", None)
+        return {
+            "max_steps": 14,
+            "max_wall_time_seconds": 300,
+            "max_tokens": int(getattr(settings, "agent_max_token_budget", 100_000)),
+            "max_tool_calls": 30,
+            "max_repeated_failures": 2,
+        }
+
+    async def _run_agent_loop(self, execution_id: str, *, continuation: str = "") -> None:
+        record = self.store.get(execution_id)
+        if record is None or record.status in {"CANCELLED", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "WAITING_FOR_APPROVAL"}:
+            return
+        step = record.steps[0] if record.steps else None
+        if step is None:
+            record.status = "FAILED"
+            record.error = "AgentLoop execution has no execution step."
+            self.store.save(record)
+            return
+        step.status = "RUNNING"
+        step.started_at = step.started_at or _now()
+        record.current_step_id = step.step_id
+        record.status = "RUNNING"
+        record.started_at = record.started_at or _now()
+        record.updated_at = _now()
+        self.store.save(record)
+        plan = self.planning_service.get(record.plan_id)
+        messages = self._agent_loop_messages(execution_id)
+        progress: list[str] = []
+        try:
+            result = await self.agent_loop.run(
+                task_id=execution_id,
+                workspace_id=record.workspace_id or "",
+                task=record.original_request,
+                context=self._agent_loop_guidance(plan),
+                progress=progress,
+                is_cancelled=lambda: bool((self.store.get(execution_id) or record).cancellation_requested),
+                initial_messages=messages,
+                initial_messages_complete=bool(messages),
+                continuation=continuation,
+                allow_edits=True,
+                budgets=self._agent_loop_budgets(),
+                profile="auto",
+                session_id=execution_id,
+            )
+        except Exception as exc:
+            latest = self.store.get(execution_id) or record
+            step = next((item for item in latest.steps if item.step_id == latest.current_step_id), latest.steps[0])
+            step.status = "FAILED"
+            step.error = str(exc)[:2_000]
+            latest.status = "FAILED"
+            latest.error = step.error
+            latest.completed_at = _now()
+            latest.logs.append(f"AgentLoop failed: {step.error}")
+            latest.updated_at = _now()
+            self.store.save(latest)
+            return
+
+        latest = self.store.get(execution_id) or record
+        step = next((item for item in latest.steps if item.step_id == latest.current_step_id), latest.steps[0])
+        latest.logs.extend(progress[-20:])
+        step.output_summary = result.summary[:4_000]
+        if result.change_set is not None:
+            proposal = result.change_set.model_copy(deep=True)
+            proposal.task_id = step.step_id
+            proposal.conversation_id = latest.conversation_id
+            proposal.request_id = latest.execution_id
+            proposal.workspace_id = latest.workspace_id or proposal.workspace_id
+            invalid = [change.path for change in proposal.changes if change.validation_errors]
+            if not proposal.changes or invalid:
+                reason = "AgentLoop produced no valid file changes."
+                if invalid:
+                    reason = f"AgentLoop produced invalid changes: {', '.join(invalid)}"
+                step.status = "FAILED"
+                step.error = reason
+                latest.status = "FAILED"
+                latest.error = reason
+                latest.completed_at = _now()
+                latest.logs.append(reason)
+                latest.updated_at = _now()
+                self.store.save(latest)
+                return
+            self.edit_service.register(proposal)
+            step.proposal_id = proposal.change_set_id
+            step.affected_files = [item.path for item in proposal.changes]
+            step.status = "WAITING_FOR_APPROVAL"
+            latest.status = "WAITING_FOR_APPROVAL"
+            latest.error = None
+            latest.logs.append("AgentLoop staged file changes; waiting for explicit approval.")
+            latest.updated_at = _now()
+            self.store.save(latest)
+            if latest.approve_once and all(item.change_type in {"create", "modify"} for item in proposal.changes):
+                await self._apply_agent_loop_proposal(latest, step, proposal)
+            return
+        if result.pending_command is not None:
+            reason = "AgentLoop requested a command; command continuation is enabled in the next execution slice."
+        elif result.pending_question:
+            reason = f"AgentLoop needs clarification: {result.pending_question}"
+        elif result.budget_reason:
+            reason = result.budget_reason
+        else:
+            reason = "AgentLoop stopped without a file proposal or verified test result."
+        step.status = "FAILED"
+        step.error = reason[:2_000]
+        latest.status = "FAILED"
+        latest.error = step.error
+        latest.completed_at = _now()
+        latest.logs.append(step.error)
+        latest.updated_at = _now()
+        self.store.save(latest)
+
+    async def _apply_agent_loop_proposal(self, record: ExecutionRecord, step: ExecutionStep, proposal: ChangeSet) -> None:
+        if self.checkpoint_service is None:
+            step.status = "FAILED"
+            step.error = "Approve-once is unavailable because checkpoint storage is not configured."
+            record.status = "FAILED"
+            record.error = step.error
+            self.store.save(record)
+            return
+        try:
+            checkpoint = self.checkpoint_service.apply(record.workspace_id or "", proposal.changes, task_id=record.execution_id)
+            for change in proposal.changes:
+                change.status = "applied"
+            proposal.status = "applied"
+            proposal.checkpoint_id = checkpoint.checkpoint_id
+            self.edit_service.register(proposal)
+            await self._resume_agent_loop_after_approval(record, step, proposal)
+        except Exception as exc:
+            step.status = "FAILED"
+            step.error = str(exc)[:2_000]
+            record.status = "FAILED"
+            record.error = step.error
+            record.completed_at = _now()
+            self.store.save(record)
+
+    async def _resume_agent_loop_after_approval(self, record: ExecutionRecord, step: ExecutionStep, proposal: ChangeSet) -> None:
+        store = self._agent_loop_store()
+        if store is not None:
+            store.checkpoint(record.execution_id, "file_approval_applied", len(store.messages(record.execution_id)), {})
+        step.status = "READY"
+        step.proposal_id = None
+        step.completed_at = None
+        step.error = None
+        step.output_summary = proposal.summary[:4_000]
+        record.status = "READY"
+        record.error = None
+        record.logs.append(f"Applied AgentLoop proposal {proposal.change_set_id}; resuming the same loop.")
+        record.updated_at = _now()
+        self.store.save(record)
+        current = self._tasks.get(record.execution_id)
+        if current is None or current.done():
+            self._tasks[record.execution_id] = asyncio.create_task(
+                self._run(record.execution_id), name=f"mantis-agent-loop-execution-{record.execution_id}"
+            )
+
     async def _run(self, execution_id: str) -> None:
         try:
             record = self.store.get(execution_id)
             if record is None or record.status in {"CANCELLED", "COMPLETED"}:
+                return
+            if record.execution_engine == "agent_loop":
+                await self._run_agent_loop(execution_id)
                 return
             if record.status == "PAUSED":
                 return

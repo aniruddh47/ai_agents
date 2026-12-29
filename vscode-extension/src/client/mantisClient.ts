@@ -247,10 +247,10 @@ export class MantisClient {
     return this.request<AgentPlan>(`/api/v1/development/planning/${encodeURIComponent(plan.plan_id)}/${action}`, { method: "POST", body: JSON.stringify({ revision: plan.revision, content_hash: plan.content_hash, workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null }) });
   }
 
-  public async executePlan(plan: AgentPlan): Promise<ExecutionRecord> {
+  public async executePlan(plan: AgentPlan, approveOnce = false): Promise<ExecutionRecord> {
     return this.request<ExecutionRecord>(`/api/v1/development/planning/${encodeURIComponent(plan.plan_id)}/execute`, {
       method: "POST",
-      body: JSON.stringify({ workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null, revision: plan.revision, content_hash: plan.content_hash })
+      body: JSON.stringify({ workspace_id: plan.workspace_id ?? null, conversation_id: plan.conversation_id ?? null, revision: plan.revision, content_hash: plan.content_hash, approve_once: approveOnce })
     });
   }
 

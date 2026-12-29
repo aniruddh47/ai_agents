@@ -133,6 +133,8 @@ export interface AgentPlan {
   workspace_id?: string | null;
   conversation_id?: string | null;
   original_request: string;
+  execution_engine?: "legacy" | "agent_loop";
+  approve_once?: boolean;
   objective: string;
   scope: string;
   constraints: string[];

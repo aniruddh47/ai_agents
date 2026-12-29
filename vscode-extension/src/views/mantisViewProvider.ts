@@ -561,7 +561,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     if (message.action === "start") {
       const plan = message.planId ? this.plans.get(message.planId) : undefined;
       if (!plan) throw new Error("The approved Agent plan is no longer available.");
-      const execution = await this.client.executePlan(plan);
+      const approveOnce = vscode.workspace.getConfiguration("mantis.agent").get<boolean>("approveOnceForTask", false);
+      const execution = await this.client.executePlan(plan, approveOnce);
       this.executions.set(execution.execution_id, execution);
       this.post({ type: "execution", execution });
       this.watchExecution(execution.execution_id);

@@ -528,6 +528,7 @@ async def execute_agent_plan(plan_id: str, payload: ExecutionStartRequest, reque
         return await request.app.state.agent_execution_service.start(
             plan_id, payload.workspace_id, payload.conversation_id,
             revision=payload.revision, content_hash=payload.content_hash,
+            approve_once=payload.approve_once,
         )
     except FrameworkError as exc:
         _raise_http(exc)

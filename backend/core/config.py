@@ -146,6 +146,10 @@ class Settings(BaseSettings):
     model_timeout: float = 60.0
     model_max_retries: int = Field(default=2, ge=0, le=5)
     agent_max_token_budget: int = Field(default=100_000, ge=1_000, le=200_000, validation_alias=AliasChoices("MANTIS_AGENT_MAX_TOKENS", "AGENT_MAX_TOKEN_BUDGET", "agent_max_token_budget"))
+    agent_execution_engine: str = Field(
+        default="legacy",
+        validation_alias=AliasChoices("MANTIS_AGENT_EXECUTION_ENGINE", "agent_execution_engine"),
+    )
     development_api_token: str | None = Field(default=None, repr=False)
     # Optional semicolon-separated roots that browser users may open. When unset,
     # development mode keeps the existing local workflow and accepts any local
@@ -183,6 +187,14 @@ class Settings(BaseSettings):
                 "PostgreSQL is required (MANTIS_REQUIRE_POSTGRES=true), "
                 "but DATABASE_BACKEND is not set to 'postgresql'."
             )
+
+    @field_validator("agent_execution_engine")
+    @classmethod
+    def validate_agent_execution_engine(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"legacy", "agent_loop"}:
+            raise ValueError("MANTIS_AGENT_EXECUTION_ENGINE must be 'legacy' or 'agent_loop'")
+        return normalized
 
     @field_validator("database_schema")
     @classmethod

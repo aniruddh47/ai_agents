@@ -276,6 +276,8 @@ def create_app(
         app.state.agent_service.loop,
         app.state.edit_service,
         app.state.agent_execution_store,
+        checkpoint_service=app.state.checkpoint_service,
+        execution_engine=runtime_settings.agent_execution_engine,
     )
     app.state.startup_ready = False
     app.include_router(development_router)
