@@ -9,13 +9,15 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.agents.development.schemas import AgentPlan, ChangeSet, ExecutionRecord, ExecutionStep, PlanningStep, ProposedChange
+from backend.agents.development.router import IntentDecision
+from backend.agents.development.schemas import AgentPlan, ChangeSet, CommandApprovalRequest, ExecutionRecord, ExecutionStep, PlanningStep, ProposedChange
 from backend.core.config import Settings
 from backend.main import create_app
 from backend.providers.mock_provider import MockProvider
 from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_execution_service import AgentExecutionError, AgentExecutionService, AgentExecutionStore
 from backend.services.checkpoint_service import CheckpointService, content_hash
+from backend.services.planning_service import PlanningService
 from backend.services.workspace_service import WorkspaceError, WorkspaceService
 
 
@@ -70,6 +72,58 @@ class FakeEdit:
         self.proposals[proposal.task_id] = proposal
 
 
+class EmptyEdit(FakeEdit):
+    async def propose(self, task_id: str, workspace_id: str, task: str, context: str) -> ChangeSet:
+        proposal = ChangeSet(
+            task_id=task_id,
+            workspace_id=workspace_id,
+            instruction=task,
+            summary="No changes returned by the scripted model.",
+            changes=[],
+            model_used="mock",
+            usage={},
+            latency_ms=1,
+        )
+        self.proposals[task_id] = proposal
+        return proposal
+
+
+EXACT_EXPENSE_PROMPT = (
+    "Is khali folder mein Python ka ek simple Expense Tracker banao. Sirf standard library use karo. "
+    "Files: 1. models.py: Expense dataclass (id, title, amount, category, date) 2. storage.py: expenses.json "
+    "mein save aur load. File na ho toh khali list. 3. service.py: add, list, delete, total, category-wise total. "
+    "4. main.py: command line commands: add, list, delete, total 5. tests/test_service.py: unit tests, jo temporary "
+    "file use karein. 6. README.md: chalane ka tarika aur amount 0 se bada hona chahiye, khali title allowed nahi, "
+    "galat id par saaf error. Pehle plan dikhao. Approval ke baad files banao, phir tests chalao. Koi test fail ho "
+    "to fix karke dobara test chalao. Aakhir mein batao kya bana aur test ka asli result kya aaya."
+)
+
+
+class ScriptedExpenseEdit(FakeEdit):
+    contents = {
+        "models.py": "from dataclasses import dataclass\n\n@dataclass\nclass Expense:\n    id: int\n    title: str\n    amount: float\n    category: str\n    date: str\n",
+        "storage.py": "import json\nfrom pathlib import Path\n\ndef save_expenses(expenses, path):\n    Path(path).write_text(json.dumps([item.__dict__ for item in expenses]), encoding='utf-8')\n\ndef load_expenses(path):\n    target = Path(path)\n    if not target.exists():\n        return []\n    return json.loads(target.read_text(encoding='utf-8'))\n",
+        "service.py": "from models import Expense\n\nclass ExpenseService:\n    def __init__(self):\n        self.items = []\n\n    def add(self, title, amount, category, date):\n        if not title.strip():\n            raise ValueError('title cannot be empty')\n        if amount <= 0:\n            raise ValueError('amount must be greater than zero')\n        item = Expense(len(self.items) + 1, title, amount, category, date)\n        self.items.append(item)\n        return item\n\n    def list(self):\n        return list(self.items)\n\n    def delete(self, item_id):\n        for index, item in enumerate(self.items):\n            if item.id == item_id:\n                return self.items.pop(index)\n        raise KeyError(f'unknown expense id: {item_id}')\n\n    def total(self):\n        return sum(item.amount for item in self.items)\n\n    def category_total(self, category):\n        return sum(item.amount for item in self.items if item.category == category)\n",
+        "main.py": "from service import ExpenseService\n\nif __name__ == '__main__':\n    print('Expense Tracker')\n",
+        "tests/test_service.py": "from service import ExpenseService\n\ndef test_expense_operations():\n    service = ExpenseService()\n    service.add('Lunch', 10, 'food', '2026-12-29')\n    service.add('Book', 20, 'study', '2026-12-29')\n    assert service.total() == 30\n    assert service.category_total('food') == 10\n    assert service.delete(1).title == 'Lunch'\n\ndef test_validation():\n    service = ExpenseService()\n    try:\n        service.add('', 10, 'food', '2026-12-29')\n    except ValueError:\n        pass\n    else:\n        raise AssertionError('empty title should fail')\n",
+        "README.md": "# Expense Tracker\n\nRun `python main.py`. Amounts must be greater than zero and titles cannot be empty.\n",
+    }
+
+    async def propose(self, task_id: str, workspace_id: str, task: str, context: str) -> ChangeSet:
+        changes = [
+            ProposedChange(path=path, change_type="create", proposed_content=content)
+            for path, content in self.contents.items()
+            if path in task
+        ]
+        proposal = ChangeSet(
+            task_id=task_id, workspace_id=workspace_id, instruction=task,
+            summary=f"Scripted proposal for {len(changes)} Expense Tracker file(s).",
+            changes=changes, model_used="scripted-model", usage={}, latency_ms=1,
+        )
+        self.proposals[task_id] = proposal
+        return proposal
+
+
 def make_plan(workspace_id: str, *, status: str = "APPROVED_PENDING_EXECUTION", steps: list[PlanningStep] | None = None) -> AgentPlan:
     now = datetime.now(timezone.utc)
     return AgentPlan(
@@ -95,8 +149,8 @@ def service_for(tmp_path, plan: AgentPlan, edit: FakeEdit | None = None) -> tupl
     return service, store, workspace
 
 
-async def wait_for(service: AgentExecutionService, execution_id: str, status: str) -> ExecutionRecord:
-    for _ in range(100):
+async def wait_for(service: AgentExecutionService, execution_id: str, status: str, *, attempts: int = 100) -> ExecutionRecord:
+    for _ in range(attempts):
         record = service.store.get(execution_id)
         if record and record.status == status:
             return record
@@ -146,6 +200,119 @@ async def test_edit_step_waits_for_explicit_proposal_decision(tmp_path):
     proposal.changes[0].status = "applied"
     await service.on_edit_decision(proposal, True)
     assert (await wait_for(service, record.execution_id, "COMPLETED")).steps[1].status == "COMPLETED"
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_batch_proposal_fails_the_step_and_never_completes_execution(tmp_path):
+    plan = make_plan("placeholder")
+    plan.steps[1].file_paths = ["src/app.py"]
+    service, _, workspace = service_for(tmp_path, plan, edit=EmptyEdit())
+    workspace_id = next(iter(workspace._workspaces))
+    record = await service.start("plan-1", workspace_id, None)
+    failed = await wait_for(service, record.execution_id, "FAILED")
+
+    assert failed.status == "FAILED"
+    assert failed.steps[1].status == "FAILED"
+    assert "no changes" in (failed.steps[1].error or "").lower()
+    assert failed.status != "COMPLETED"
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_running_or_waiting_steps_cannot_be_reported_completed(tmp_path):
+    service, store, workspace = service_for(tmp_path, make_plan("placeholder"))
+    workspace_id = next(iter(workspace._workspaces))
+    record = ExecutionRecord(
+        plan_id="plan-1", task_id="task-1", workspace_id=workspace_id,
+        plan_revision=1, plan_content_hash="a" * 64, original_request="x",
+        status="RUNNING", current_step_id="edit",
+        steps=[
+            ExecutionStep(step_id="review", plan_id="plan-1", title="Review", description="Review", status="COMPLETED"),
+            ExecutionStep(step_id="edit", plan_id="plan-1", title="Batch 1", description="Batch", status="RUNNING", dependencies=["review"]),
+            ExecutionStep(step_id="later", plan_id="plan-1", title="Batch 2", description="Batch", status="BLOCKED", dependencies=["edit"], error="Waiting for a dependency to complete."),
+        ],
+    )
+    store.save(record)
+    await service._run(record.execution_id)
+
+    current = store.get(record.execution_id)
+    assert current is not None
+    assert current.status == "RUNNING"
+    assert current.status != "COMPLETED"
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_expense_tracker_prompt_runs_batches_then_approved_tests(tmp_path):
+    """End-to-end scripted-model coverage for the real multi-file workflow."""
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path), trusted=True)
+    explicit = PlanningService._explicit_paths(EXACT_EXPENSE_PROMPT)
+    proposed = PlanningService._new_file_candidates(explicit, [])
+    decision = IntentDecision(
+        intent="multi_step_task", task_kind="feature_implementation",
+        reason="scripted exact-prompt fixture", language="hinglish",
+    )
+    now = datetime.now(timezone.utc)
+    plan = AgentPlan(
+        plan_id="expense-plan", task_id="expense-task", workspace_id=workspace_id,
+        workspace_path=str(tmp_path), conversation_id="expense-conversation",
+        original_request=EXACT_EXPENSE_PROMPT, objective="Build an expense tracker",
+        status="APPROVED_PENDING_EXECUTION", created_at=now, updated_at=now,
+        content_hash="b" * 64, proposed_files=proposed,
+        steps=PlanningService._steps(EXACT_EXPENSE_PROMPT, decision, [], explicit, proposed),
+    )
+    assert len(plan.steps) == 6
+    assert [step.proposed_operation for step in plan.steps[2:5]] == ["modify", "modify", "modify"]
+    assert plan.steps[-1].tool_id == "project_tests"
+
+    edit = ScriptedExpenseEdit()
+    edit._workspace_service = workspace
+    store = AgentExecutionStore(tmp_path / "expense-executions.sqlite3")
+    service = AgentExecutionService(
+        workspace, FakeContext(), FakePlanning(plan), FakeLoop(), edit, store,
+    )
+    checkpoint = CheckpointService(workspace, tmp_path / "expense-checkpoints.json")
+
+    async def approve_file_proposal(record: ExecutionRecord) -> ExecutionRecord:
+        step = next(item for item in record.steps if item.status == "WAITING_FOR_APPROVAL" and item.proposal_id)
+        proposal = next(item for item in edit.proposals.values() if item.change_set_id == step.proposal_id)
+        checkpoint.apply(workspace_id, proposal.changes, task_id=record.execution_id)
+        for change in proposal.changes:
+            change.status = "applied"
+        proposal.status = "applied"
+        await service.on_edit_decision(proposal, True)
+        return await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+
+    record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
+    record = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+    approved_batches = 0
+    while approved_batches < 3:
+        step = next(item for item in record.steps if item.status == "WAITING_FOR_APPROVAL")
+        assert step.proposal_id, "each implementation batch must expose a file proposal"
+        record = await approve_file_proposal(record)
+        approved_batches += 1
+
+    verification_step = next(item for item in record.steps if item.title == "Define verification")
+    assert verification_step.status == "WAITING_FOR_APPROVAL"
+    command = record.commands[-1]
+    assert command.tool_id == "project_tests"
+    assert command.approval_state == "PENDING"
+    assert all((tmp_path / path).is_file() for path in ScriptedExpenseEdit.contents)
+
+    await service.approve_command(
+        command.command_id,
+        CommandApprovalRequest(
+            workspace_id=workspace_id,
+            conversation_id=plan.conversation_id,
+            payload_hash=command.payload_hash,
+        ),
+    )
+    completed = await wait_for(service, record.execution_id, "COMPLETED", attempts=1000)
+    assert completed.steps[-1].status == "COMPLETED"
+    assert completed.commands[-1].execution_state == "COMPLETED"
+    assert "passed" in completed.commands[-1].stdout.lower() or "passed" in completed.commands[-1].stderr.lower()
     service.close()
 
 

@@ -528,6 +528,9 @@ class AgentExecutionService:
                 latest.error = current.error
             latest.updated_at = _now()
             self.store.save(latest)
+            if current.execution_state == "FAILED" and current.tool_id == "project_tests":
+                await self._propose_test_correction(latest, step, current)
+                return
             if current.execution_state == "COMPLETED":
                 self._tasks[execution_id] = asyncio.create_task(self._run(execution_id), name=f"mantis-agent-execution-{execution_id}")
         except Exception as exc:
@@ -544,6 +547,51 @@ class AgentExecutionService:
                 self.store.save(latest)
         finally:
             self._command_tasks.pop(command_id, None)
+
+    async def _propose_test_correction(self, record: ExecutionRecord, step: ExecutionStep, command: CommandRecord) -> None:
+        """Turn a failed approved test run into an approval-gated fix proposal."""
+        output = self._redact((command.stdout or "") + ("\n" + command.stderr if command.stderr else ""))[:12_000]
+        instruction = (
+            "The approved project test command failed. Read the exact test output, identify the smallest safe correction, "
+            "and propose only the necessary workspace file changes. Do not run commands or edit files directly.\n\n"
+            f"Command: {' '.join(command.command)}\nExit code: {command.exit_code}\nTest output:\n{output}"
+        )
+        try:
+            context, _ = await asyncio.to_thread(
+                self.context_service.build_context,
+                record.workspace_id,
+                query=instruction,
+                session_id=record.execution_id,
+            )
+            proposal = await asyncio.wait_for(
+                self.edit_service.propose(
+                    f"{record.execution_id}:{step.step_id}:test-fix:{uuid4().hex}",
+                    record.workspace_id or "",
+                    instruction,
+                    context,
+                ),
+                timeout=120,
+            )
+            if not proposal.changes:
+                raise AgentExecutionError("Tests failed and the model produced no correction proposal.", code="empty_test_correction")
+            proposal.conversation_id = record.conversation_id
+            proposal.request_id = record.execution_id
+            self.edit_service.register(proposal)
+            step.proposal_id = proposal.change_set_id
+            step.affected_files = [item.path for item in proposal.changes]
+            step.status = "WAITING_FOR_APPROVAL"
+            step.error = "Tests failed; review and approve the correction proposal before tests are run again."
+            record.status = "WAITING_FOR_APPROVAL"
+            record.error = step.error
+            record.logs.append("Tests failed; a correction proposal is waiting for explicit approval.")
+        except Exception as exc:
+            step.status = "FAILED"
+            step.error = str(exc)[:2_000]
+            record.status = "FAILED"
+            record.error = step.error
+            record.logs.append(f"Test correction proposal failed: {step.error}")
+        record.updated_at = _now()
+        self.store.save(record)
 
     async def retry(self, execution_id: str, workspace_id: str | None, conversation_id: str | None, step_id: str | None = None) -> ExecutionRecord:
         record = await self.get(execution_id, workspace_id, conversation_id)
@@ -576,11 +624,17 @@ class AgentExecutionService:
             if step is None:
                 continue
             if applied and proposal.status in {"applied", "partial"}:
-                step.status = "COMPLETED" if proposal.status == "applied" else "BLOCKED"
+                is_test_correction = ":test-fix:" in proposal.task_id
+                step.status = "READY" if is_test_correction and proposal.status == "applied" else "COMPLETED" if proposal.status == "applied" else "BLOCKED"
                 step.output_summary = proposal.summary
                 step.affected_files = [item.path for item in proposal.changes if item.status == "applied"]
-                step.completed_at = _now()
+                step.error = None
+                step.proposal_id = None if is_test_correction else step.proposal_id
+                step.completed_at = None if is_test_correction else _now()
                 record.status = "READY" if step.status == "COMPLETED" else "BLOCKED"
+                if is_test_correction and step.status == "READY":
+                    record.status = "READY"
+                    record.error = None
                 record.logs.append(f"Edit proposal {proposal.change_set_id} was {proposal.status}.")
                 record.updated_at = _now()
                 self.store.save(record)
@@ -616,8 +670,22 @@ class AgentExecutionService:
                     return
                 step = next((item for item in record.steps if item.status in {"PENDING", "READY"}), None)
                 if step is None:
-                    record.status = "COMPLETED"
-                    record.completed_at = _now()
+                    statuses = {item.status for item in record.steps}
+                    if statuses and statuses <= {"COMPLETED"}:
+                        record.status = "COMPLETED"
+                        record.completed_at = _now()
+                    elif "WAITING_FOR_APPROVAL" in statuses:
+                        record.status = "WAITING_FOR_APPROVAL"
+                        record.error = "Execution is waiting for an explicit approval."
+                    elif "RUNNING" in statuses:
+                        record.status = "RUNNING"
+                        record.error = "Execution is still running; no later step may be completed yet."
+                    elif "BLOCKED" in statuses:
+                        record.status = "BLOCKED"
+                        record.error = next((item.error for item in record.steps if item.status == "BLOCKED" and item.error), "A required execution step is blocked.")
+                    else:
+                        record.status = "FAILED"
+                        record.error = "Execution stopped with unfinished steps and no actionable next step."
                     record.updated_at = _now()
                     self.store.save(record)
                     return
@@ -642,8 +710,19 @@ class AgentExecutionService:
         except Exception as exc:
             record = self.store.get(execution_id)
             if record is not None and record.status not in {"COMPLETED", "CANCELLED"}:
+                reason = str(exc)[:2_000]
+                current = next((item for item in record.steps if item.step_id == record.current_step_id), None)
+                if current is not None and current.status in {"RUNNING", "READY", "PENDING", "WAITING_FOR_APPROVAL"}:
+                    current.status = "FAILED"
+                    current.error = reason
+                    current.completed_at = _now()
+                    for dependent in record.steps:
+                        if current.step_id in dependent.dependencies and dependent.status in {"PENDING", "READY"}:
+                            dependent.status = "BLOCKED"
+                            dependent.error = f"Blocked because {current.title} failed: {reason}"
                 record.status = "FAILED"
-                record.error = str(exc)[:2_000]
+                record.error = reason
+                record.completed_at = _now()
                 record.updated_at = _now()
                 self.store.save(record)
         finally:

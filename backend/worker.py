@@ -68,6 +68,7 @@ async def run_worker(run_id: str) -> int:
         return 2
 
     settings = get_settings()
+    settings.validate_database_requirement()
     roots = [item.strip() for item in (settings.mantis_workspace_roots or "").split(";") if item.strip()]
     run_path = str(state.get("run_workspace_path") or state.get("workspace_path") or "")
     if not run_path:

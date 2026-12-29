@@ -152,6 +152,10 @@ class Settings(BaseSettings):
     # directory; deployments should set this explicitly.
     mantis_workspace_roots: str | None = Field(default=None, repr=False)
     mantis_allowed_origins: str | None = Field(default=None, repr=False)
+    mantis_require_postgres: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("MANTIS_REQUIRE_POSTGRES", "mantis_require_postgres"),
+    )
     database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "DB_TYPE", "database_backend"))
     database_synchronization: bool = Field(default=False, validation_alias=AliasChoices("DATABASE_SYNCHRONIZATION", "database_synchronization"))
     database_url: str | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_URL", "database_url"))
@@ -171,6 +175,14 @@ class Settings(BaseSettings):
         if normalized != "sqlite":
             raise ValueError("DATABASE_BACKEND must be 'sqlite' or 'postgresql'")
         return normalized
+
+    def validate_database_requirement(self) -> None:
+        """Fail startup instead of silently falling back to SQLite."""
+        if self.mantis_require_postgres and self.database_backend != "postgresql":
+            raise ConfigurationError(
+                "PostgreSQL is required (MANTIS_REQUIRE_POSTGRES=true), "
+                "but DATABASE_BACKEND is not set to 'postgresql'."
+            )
 
     @field_validator("database_schema")
     @classmethod

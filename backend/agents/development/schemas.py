@@ -343,7 +343,7 @@ class ChangeDecisionRequest(BaseModel):
 class AgentCommand(BaseModel):
     command: list[str] = Field(min_length=1, max_length=20)
     cwd: str
-    timeout_seconds: float = Field(default=30, ge=1, le=60)
+    timeout_seconds: float = Field(default=30, ge=1, le=120)
     approval_key: str
     risk: Literal["READ_ONLY", "PROJECT_MUTATION", "HIGH_RISK", "BLOCKED"] = "PROJECT_MUTATION"
     tool_id: str | None = None
@@ -751,6 +751,7 @@ class DevelopmentHealth(BaseModel):
     protocol_version: str = "1"
     backend_version: str | None = None
     offline_mode: bool | None = None
+    database_backend: str = "sqlite"
 
 
 class ChatResult(BaseModel):

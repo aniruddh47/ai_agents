@@ -4,6 +4,7 @@ from backend.core.config import (
     get_database_settings,
     get_model_catalog,
 )
+from backend.core.exceptions import ConfigurationError
 
 
 def test_configured_profiles_are_approved():
@@ -15,6 +16,17 @@ def test_configured_profiles_are_approved():
 def test_sqlite_is_default_and_empty_postgres_password_is_unset():
     assert Settings(database_backend="sqlite").database_backend == "sqlite"
     assert Settings(database_password="").database_password is None
+
+
+def test_required_postgres_rejects_sqlite_configuration():
+    settings = Settings(mantis_require_postgres=True, database_backend="sqlite")
+
+    try:
+        settings.validate_database_requirement()
+    except ConfigurationError as exc:
+        assert "DATABASE_BACKEND" in str(exc)
+    else:
+        raise AssertionError("PostgreSQL requirement did not reject SQLite")
 
 
 def test_database_environment_values_override_defaults(monkeypatch):

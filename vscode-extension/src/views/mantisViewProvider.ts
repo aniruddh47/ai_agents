@@ -395,6 +395,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: "activeConversation", conversationId: this.conversationId });
       this.post({ type: "activeConversation", conversationId: conversation.conversation_id });
     }
+    // Persist the user turn before routing or model work. A timeout, provider
+    // error, or failed tool request must not make the user's prompt vanish
+    // from chat history.
+    await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
     const editor = vscode.window.activeTextEditor;
     const captured = this.capturedEditContext;
     const currentFile = captured?.path ?? (editor ? vscode.workspace.asRelativePath(editor.document.uri, false) : undefined);
@@ -443,7 +447,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: "plan", plan });
       this.post({ type: "progress", message: "Plan ready; waiting for your approval" });
       if (this.conversationId) {
-        await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
         await this.client.appendConversationMessage(this.conversationId, {
           role: "assistant",
           content: `Agent plan created: ${plan.objective}\n${plan.steps.map((step) => `${step.order}. ${step.title}`).join("\n")}`,
@@ -504,7 +507,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     // backend chat route owns persistence. Workflow responses are persisted
     // by their approval-gated Edit/Plan/Agent endpoints to avoid duplicate turns.
     if (!workflow && this.conversationId) {
-      await this.client.appendConversationMessage(this.conversationId, { role: "user", content: text }, controller.signal);
       await this.client.appendConversationMessage(this.conversationId, {
         role: "assistant",
         content: result.answer,

@@ -8,7 +8,9 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 from contextlib import suppress
+from pathlib import Path
 from time import perf_counter
 
 from backend.agents.development.schemas import AgentCommand, AgentCommandResult
@@ -34,10 +36,14 @@ class AgentCommandService:
             raise AgentCommandError("Command must be a non-empty argument array", code="invalid_command")
         normalized = [item.strip() for item in command]
         executable = os.path.basename(normalized[0]).lower()
-        if executable.endswith(".cmd"):
-            executable = executable[:-4]
+        if executable.endswith((".cmd", ".exe")):
+            executable = executable.rsplit(".", 1)[0]
         allowed = {"pytest", "python", "py", "npm", "node", "tsc", "ruff", "mypy", "git", "pip"}
-        if executable not in allowed:
+        backend_python = False
+        if executable == "python" and os.path.dirname(normalized[0]):
+            with suppress(OSError):
+                backend_python = Path(normalized[0]).resolve() == Path(sys.executable).resolve()
+        if executable not in allowed or (os.path.dirname(normalized[0]) and executable == "python" and not backend_python):
             raise AgentCommandError("This command is not allowlisted for Agent Mode", code="command_not_allowed")
         if executable == "npm":
             if len(normalized) < 2 or normalized[1] not in {"test", "run"} or (normalized[1] == "run" and len(normalized) < 3) or any(item.startswith("-") and item not in {"--", "--if-present"} for item in normalized[2:]):

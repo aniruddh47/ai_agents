@@ -181,7 +181,17 @@ class PostgresDatabase:
             "password": password,
             "row_factory": dict_row,
         }
-        self.initialize()
+        try:
+            self.initialize()
+        except Exception as exc:
+            # Keep connection failures actionable while never echoing a
+            # password or a full DATABASE_URL into backend/extension logs.
+            detail = str(exc)
+            if password:
+                detail = detail.replace(password, "[redacted]")
+            raise ConfigurationError(
+                f"PostgreSQL connection or schema initialization failed: {detail}"
+            ) from exc
 
     @contextmanager
     def connection(self) -> Iterator[Any]:

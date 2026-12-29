@@ -97,4 +97,5 @@ class HealthResponse(BaseModel):
     protocol_version: str = "1"
     backend_version: str | None = None
     offline_mode: bool | None = None
+    database_backend: str = "sqlite"
 

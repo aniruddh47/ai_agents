@@ -23,6 +23,7 @@ export class BackendManager implements vscode.Disposable {
   private restartCount = 0;
   private processReady = false;
   private lastHealthFailure: string | undefined;
+  private startupErrorOutput: string | undefined;
   private readonly registry: BackendRuntimeRegistry;
   private runtimeClaim: RuntimeClaim | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -225,12 +226,19 @@ export class BackendManager implements vscode.Disposable {
       stdio: "pipe"
     });
     this.child = child;
+    this.startupErrorOutput = undefined;
     const backendStartedAt = new Date().toISOString();
     await this.registry.update(claim.record.runtimeId, { backendPid: child.pid, servingPid: child.pid, backendStartedAt, port, url, lifecycleState: "starting" });
     this.log("Spawn confirmed.");
     this.log(`Backend process spawned (pid ${child.pid ?? "unknown"}).`);
     child.stdout.on("data", (data: Buffer) => this.log(`[backend] ${data.toString().trimEnd()}`));
-    child.stderr.on("data", (data: Buffer) => this.log(`[backend] ${data.toString().trimEnd()}`));
+    child.stderr.on("data", (data: Buffer) => {
+      const output = safeLog(data.toString().trimEnd());
+      this.log(`[backend] ${output}`);
+      if (/(traceback|error|exception|failed|permission|postgres)/i.test(output)) {
+        this.startupErrorOutput = output.slice(-2_000);
+      }
+    });
     child.once("error", (error) => this.log(`[backend process error] ${error.message}`));
     child.once("close", (code) => {
       if (this.child !== child) return;
@@ -267,7 +275,8 @@ export class BackendManager implements vscode.Disposable {
       return this.currentStatus;
     }
     await this.stop(Math.min(1_000, this.shutdownTimeoutMs()));
-    const message = "Mantis backend did not become ready before the startup timeout.";
+    const detail = this.startupErrorOutput ? ` Startup error: ${this.startupErrorOutput}` : "";
+    const message = `Mantis backend did not become ready before the startup timeout.${detail}`;
     this.setStatus({ state: "failed", url, owned: false, offlineTestMode: this.offlineMode(), message });
     throw new Error(message);
   }

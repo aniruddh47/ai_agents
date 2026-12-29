@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,7 +87,10 @@ class ControlledToolService:
         if tool_id == "project_tests":
             if (root / "package.json").is_file():
                 return ["npm", "test"], False
-            return ["python", "-m", "pytest"], False
+            # Use the interpreter that owns the managed backend. Resolving a
+            # bare `python` through PATH can silently select another install
+            # without pytest (or with different project dependencies).
+            return [sys.executable, "-m", "pytest"], False
         if tool_id == "typescript_typecheck":
             return ["npm", "run", "typecheck"], False
         if tool_id == "production_build":

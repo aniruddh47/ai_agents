@@ -276,7 +276,7 @@ class PlanningService:
             (("pip check", "dependency check", "check dependencies"), "dependency_check"),
             (("git diff",), "git_diff"),
             (("git status",), "git_status"),
-            (("run tests", "run the tests", "execute tests"), "project_tests"),
+            (("run tests", "run the tests", "execute tests", "tests chalao", "test chalao", "tests run", "test run"), "project_tests"),
         ):
             if any(marker in lowered for marker in markers):
                 tool_id = candidate
@@ -294,8 +294,10 @@ class PlanningService:
                 f"Prepare only{batch_label} these workspace-relative files: {batch_files}. "
                 f"Do not include files from another batch. Break the requested work into the smallest implementation units for: {request.strip()[:500]}"
             )
-            steps.append(PlanningStep(order=len(steps) + 1, title=f"Prepare the {objective}{batch_label}", description=description, expected_result="A concrete, dependency-ordered implementation batch ready for a later approved execution phase.", file_paths=batch, proposed_operation="command" if tool_id and batch_index == 1 else operation, risk="medium", dependencies=[steps[-1].step_id], tool_id=tool_id if batch_index == 1 else None, tool_arguments=tool_arguments if batch_index == 1 else {}))
-        steps.append(PlanningStep(order=len(steps) + 1, title="Define verification", description="Specify focused tests, checks, and acceptance evidence for the requested behavior, including error paths where relevant.", expected_result="A bounded verification checklist tied to the planned changes.", file_paths=evidence_paths[:8], proposed_operation="verify", risk="low", dependencies=[steps[-1].step_id]))
+            # Every implementation batch is a file proposal. Verification is
+            # the only place where a test/build command may be requested.
+            steps.append(PlanningStep(order=len(steps) + 1, title=f"Prepare the {objective}{batch_label}", description=description, expected_result="A concrete, dependency-ordered implementation batch ready for a later approved execution phase.", file_paths=batch, proposed_operation=operation, risk="medium", dependencies=[steps[-1].step_id]))
+        steps.append(PlanningStep(order=len(steps) + 1, title="Define verification", description="Specify focused tests, checks, and acceptance evidence for the requested behavior, including error paths where relevant.", expected_result="A bounded verification checklist tied to the planned changes.", file_paths=evidence_paths[:8], proposed_operation="command" if tool_id else "verify", risk="low", dependencies=[steps[-1].step_id], tool_id=tool_id, tool_arguments=tool_arguments))
         return steps
 
     @staticmethod

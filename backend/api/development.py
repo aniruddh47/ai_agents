@@ -367,6 +367,7 @@ async def development_health(request: Request) -> DevelopmentHealth:
         protocol_version=str(getattr(request.app.state, "protocol_version", "1")),
         backend_version=getattr(request.app, "version", None),
         offline_mode=provider == "mock",
+        database_backend=getattr(request.app.state.settings, "database_backend", "sqlite"),
     )
 
 

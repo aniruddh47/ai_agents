@@ -117,6 +117,7 @@ def create_app(
     *, settings: Settings | None = None, gateway: ModelGateway | None = None, conversation_db_path: str | Path | None = None, agent_task_db_path: str | Path | None = None, run_db_path: str | Path | None = None, checkpoint_storage_path: str | Path | None = None, edit_proposal_db_path: str | Path | None = None, history_storage_path: str | Path | None = None, diagnostics_path: str | Path | None = None, memory_db_path: str | Path | None = None, code_index_db_path: str | Path | None = None, planning_db_path: str | Path | None = None, agent_execution_db_path: str | Path | None = None, workspace_identity_path: str | Path | None = None, worker_mode: bool | None = None
 ) -> FastAPI:
     runtime_settings = settings or get_settings()
+    runtime_settings.validate_database_requirement()
     # Extension-managed offline sessions must use the deterministic provider in
     # the main API process as well as worker processes. This is opt-in and does
     # not alter normal configured-provider startup.
@@ -308,6 +309,7 @@ def create_app(
             protocol_version=protocol_version,
             backend_version=app.version,
             offline_mode=runtime_gateway.provider_name == "mock",
+            database_backend=runtime_settings.database_backend,
         )
 
     @app.get("/")
@@ -324,6 +326,7 @@ def create_app(
             "client": "vscode-extension",
             "provider": runtime_gateway.provider_name,
             "offline_mode": runtime_gateway.provider_name == "mock",
+            "database_backend": runtime_settings.database_backend,
         }
 
     @app.get("/health/live")
