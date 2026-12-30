@@ -122,10 +122,11 @@ def validate_openai_tool_history(messages: list[dict[str, Any]]) -> None:
     index = 0
     while index < len(messages):
         message = messages[index]
-        if not isinstance(message, dict) or message.get("role") != "assistant" or not message.get("tool_calls"):
+        if not isinstance(message, dict) or message.get("role") != "assistant" or not _tool_calls(message):
             index += 1
             continue
-        expected = [str(call.get("id", "")) for call in message.get("tool_calls", []) if isinstance(call, dict)]
+        calls = _tool_calls(message)
+        expected = [str(call.get("id", "")) for call in calls if isinstance(call, dict)]
         if not expected or any(not item for item in expected):
             raise ValueError("assistant tool_calls must have ids")
         found: list[str] = []
@@ -139,4 +140,20 @@ def validate_openai_tool_history(messages: list[dict[str, Any]]) -> None:
         if found != expected:
             raise ValueError(f"tool_call ids {expected!r} require matching tool results immediately after the assistant message")
         index = cursor
+
+
+def validate_scripted_history(messages: list[dict[str, Any]]) -> None:
+    """Apply the strict Anthropic-shaped checks used by scripted models."""
+
+    validate_openai_tool_history(messages)
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant":
+        raise ValueError("assistant prefill messages are not valid model input")
+
+
+def validate_anthropic_history(messages: list[dict[str, Any]]) -> None:
+    """Reject raw histories Anthropic would reject before normalization."""
+
+    validate_openai_tool_history(messages)
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant":
+        raise ValueError("assistant prefill messages are not valid model input")
 

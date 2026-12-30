@@ -5,7 +5,7 @@ from typing import Any
 
 from backend.core.schemas import ProviderRequest, ProviderResponse, TokenUsage
 from backend.core.exceptions import ProviderError
-from backend.services.tool_protocol import validate_openai_tool_history
+from backend.services.tool_protocol import validate_scripted_history
 
 from .base_provider import BaseProvider
 
@@ -26,7 +26,7 @@ class MockProvider(BaseProvider):
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
         try:
-            validate_openai_tool_history(request.messages)
+            validate_scripted_history(request.messages)
         except ValueError as exc:
             raise ProviderError(
                 f"bad_request: {exc}", code="bad_request", category="bad_request", status_code=400

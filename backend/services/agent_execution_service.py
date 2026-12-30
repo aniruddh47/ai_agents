@@ -264,6 +264,10 @@ class AgentExecutionService:
             if existing is not None:
                 return existing
             engine = self.execution_engine
+            controlled_plan = bool(plan.steps) and all(
+                item.tool_id or item.proposed_operation in {"command", "tool", "inspect", "review"}
+                for item in plan.steps
+            )
             execution_steps = [
                 ExecutionStep(
                     step_id=f"{plan.plan_id}:agent-loop",
@@ -272,7 +276,7 @@ class AgentExecutionService:
                     description="The AgentLoop will inspect the workspace, choose actions, and resume after each approval.",
                     approval_required=True,
                 )
-            ] if engine == "agent_loop" else [
+            ] if engine == "agent_loop" and not controlled_plan else [
                 ExecutionStep(step_id=item.step_id, plan_id=plan.plan_id, title=item.title, description=item.description, dependencies=list(item.dependencies), approval_required=item.approval_required)
                 for item in plan.steps
             ]
@@ -877,7 +881,14 @@ class AgentExecutionService:
             record = self.store.get(execution_id)
             if record is None or record.status in {"CANCELLED", "COMPLETED"}:
                 return
-            if record.execution_engine == "agent_loop":
+            # AgentLoop owns model-driven edit batches. Read-only review steps
+            # and registered controlled tools retain their explicit execution
+            # boundaries even when the selected engine is agent_loop.
+            plan = self.planning_service.get(record.plan_id)
+            first_step = record.steps[0] if record.steps else None
+            planned_first = next((item for item in plan.steps if first_step and item.step_id == first_step.step_id), None)
+            controlled_step = bool(planned_first and (planned_first.tool_id or planned_first.proposed_operation in {"command", "tool", "inspect", "review"}))
+            if record.execution_engine == "agent_loop" and not controlled_step:
                 await self._run_agent_loop(execution_id)
                 return
             if record.status == "PAUSED":

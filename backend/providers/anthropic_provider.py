@@ -22,7 +22,7 @@ from backend.core.security import redact_secrets
 
 from .base_provider import BaseProvider
 from .errors import classify_provider_error
-from backend.services.tool_protocol import normalize_tool_history
+from backend.services.tool_protocol import normalize_tool_history, validate_anthropic_history
 
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,7 @@ class AnthropicProvider(BaseProvider):
 
     @classmethod
     def _messages(cls, messages: list[dict[str, Any]], metadata: dict[str, Any]) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]]]:
+        validate_anthropic_history(messages)
         system_parts: list[dict[str, Any]] = []
         converted: list[dict[str, Any]] = []
         canonical = normalize_tool_history(messages)

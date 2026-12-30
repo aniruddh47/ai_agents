@@ -246,6 +246,31 @@ async def test_scripted_model_rejects_unpaired_tool_calls():
                 messages=[{"role": "assistant", "content": "", "tool_calls": [tool_call("missing", "read_file", {})]}],
             )
         )
+    with pytest.raises(Exception, match="prefill"):
+        await provider.complete(ProviderRequest(model_id="test-model", messages=[{"role": "assistant", "content": "prefill"}]))
+
+
+@pytest.mark.asyncio
+async def test_resume_turn_rejects_assistant_prefill_by_ending_with_user_message(tmp_path):
+    gateway, provider = gateway_for([{"content": "continued"}])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    result = await AgentLoop(gateway, workspace, EditService(gateway, workspace)).run(
+        task_id="prefill-resume",
+        workspace_id=workspace_id,
+        task="Continue the task",
+        context="",
+        progress=[],
+        is_cancelled=lambda: False,
+        initial_messages=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "partial answer"},
+        ],
+        initial_messages_complete=True,
+    )
+    assert result.summary == "continued"
+    assert provider.calls[0].messages[-1]["role"] == "user"
 
 
 @pytest.mark.asyncio

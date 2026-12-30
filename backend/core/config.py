@@ -117,6 +117,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        populate_by_name=True,
     )
 
     app_env: str = "development"
@@ -158,16 +159,16 @@ class Settings(BaseSettings):
     mantis_allowed_origins: str | None = Field(default=None, repr=False)
     mantis_require_postgres: bool = Field(
         default=False,
-        validation_alias=AliasChoices("MANTIS_REQUIRE_POSTGRES", "mantis_require_postgres"),
+        validation_alias=AliasChoices("mantis_require_postgres", "MANTIS_REQUIRE_POSTGRES"),
     )
-    database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("DATABASE_BACKEND", "DB_TYPE", "database_backend"))
+    database_backend: str = Field(default="sqlite", validation_alias=AliasChoices("database_backend", "DATABASE_BACKEND", "DB_TYPE"))
     database_synchronization: bool = Field(default=False, validation_alias=AliasChoices("DATABASE_SYNCHRONIZATION", "database_synchronization"))
     database_url: str | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_URL", "database_url"))
     database_host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("DATABASE_HOST", "database_host"))
     database_port: int = Field(default=5432, validation_alias=AliasChoices("DATABASE_PORT", "database_port"))
     database_name: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_NAME", "database_name"))
     database_user: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_USER", "database_user"))
-    database_password: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices("DATABASE_PASSWORD", "DB_PASS", "database_password"))
+    database_password: SecretStr | None = Field(default=None, repr=False, validation_alias=AliasChoices("database_password", "DATABASE_PASSWORD", "DB_PASS"))
     database_schema: str = Field(default="mantis", validation_alias=AliasChoices("DATABASE_SCHEMA", "database_schema"))
 
     @field_validator("database_backend")

@@ -51,8 +51,10 @@ class AgentCommandService:
             if normalized[1] == "run" and normalized[2] not in {"build", "lint", "test", "typecheck"}:
                 raise AgentCommandError("Only approved npm project scripts are allowed", code="command_not_allowed")
         elif executable == "python":
-            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] not in {"pytest", "compileall", "pip"}:
+            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] not in {"pytest", "compileall", "pip", "unittest"}:
                 raise AgentCommandError("Python module execution is limited to approved development checks", code="command_not_allowed")
+            if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] == "unittest" and (len(normalized) < 4 or normalized[3] != "discover"):
+                raise AgentCommandError("Only python -m unittest discover is allowed", code="command_not_allowed")
             if len(normalized) >= 2 and normalized[1] in {"-c", "-mypy"}:
                 raise AgentCommandError("Inline Python execution is not allowed", code="command_not_allowed")
             if len(normalized) >= 3 and normalized[1] == "-m" and normalized[2] == "pip" and normalized[3:] != ["check"]:
@@ -74,7 +76,7 @@ class AgentCommandService:
             raise AgentCommandError("Configurable command execution is disabled", code="command_not_allowed")
         root = self.workspace_service.root_for(workspace_id)
         for item in normalized[1:]:
-            if item.startswith("-") or item in {"test", "build", "lint", "run", "pytest"}:
+            if item.startswith("-") or item in {"test", "build", "lint", "run", "pytest", "unittest", "discover"}:
                 continue
             try:
                 candidate = self.workspace_service.safe_path(workspace_id, item)

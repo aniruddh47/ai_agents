@@ -300,9 +300,12 @@ class AgentLoop:
         metrics_session_id = session_id or task_id
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
         messages: list[dict[str, Any]] = normalize_tool_history([dict(item) for item in (initial_messages or [])])
+        normalized_history_length = len(messages)
         if initial_messages_complete:
             if not any(item.get("role") == "system" for item in messages):
                 messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+            if messages and messages[-1].get("role") == "assistant":
+                messages.append({"role": "user", "content": "Resume from the current approved state and continue the task."})
         else:
             user = f"Task:\n{redact_secrets(task)}"
             if context:
@@ -315,6 +318,9 @@ class AgentLoop:
             # it again would duplicate prior tool turns on every resume.
             if not self.run_store.messages(task_id):
                 for item in messages:
+                    self.run_store.record_message(task_id, str(item.get("role", "user")), item)
+            elif len(messages) > normalized_history_length:
+                for item in messages[normalized_history_length:]:
                     self.run_store.record_message(task_id, str(item.get("role", "user")), item)
             self.run_store.append_event(task_id, "run_started", {"task": task_id, "history_messages": max(0, len(messages) - 2)})
         if continuation:

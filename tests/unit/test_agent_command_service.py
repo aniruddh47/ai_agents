@@ -30,6 +30,15 @@ def test_command_policy_accepts_workspace_validation_commands(tmp_path):
     assert len(command.approval_key) == 64
 
 
+def test_command_policy_accepts_approved_unittest_discovery(tmp_path):
+    _, workspace_id, service = service_for(tmp_path)
+    command = service.validate(workspace_id, ["python", "-m", "unittest", "discover"])
+    assert command.command == ["python", "-m", "unittest", "discover"]
+
+    with pytest.raises(AgentCommandError, match="unittest discover"):
+        service.validate(workspace_id, ["python", "-m", "unittest", "-c", "unsafe"])
+
+
 @pytest.mark.asyncio
 async def test_approved_command_runs_with_bounded_output(tmp_path):
     (tmp_path / "main.py").write_text("print('command-ok')\n", encoding="utf-8")
