@@ -8,7 +8,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from backend.agents.development.schemas import ChangeSet, ProposedChange
@@ -25,11 +25,13 @@ class AutonomousTestingService:
         test_explorer: TestExplorerService,
         edit_service: EditService,
         gateway: ModelGateway,
+        execution_active: Callable[[str], bool] | None = None,
     ) -> None:
         self.workspace_service = workspace_service
         self.test_explorer = test_explorer
         self.edit_service = edit_service
         self.gateway = gateway
+        self.execution_active = execution_active
         self._workflows: dict[str, dict[str, Any]] = {}
         self._store_path = Path(tempfile.gettempdir()) / "Mantis" / "autonomous-testing.json"
         self._store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +63,14 @@ class AutonomousTestingService:
         conversation_id: str | None = None,
         requirement: str | None = None,
     ) -> dict[str, Any]:
+        if self.execution_active is not None and self.execution_active(workspace_id):
+            return {
+                "workflow_id": None,
+                "framework": "unknown",
+                "status": "agent_execution_active",
+                "message": "Test generation is waiting for the active Agent execution to finish.",
+                "test_cases": [],
+            }
         root = self.workspace_service.root_for(workspace_id)
         discovered = self.test_explorer.discover(workspace_id)
         framework = discovered["framework"]
@@ -197,6 +207,11 @@ class AutonomousTestingService:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
             raise KeyError("Unknown autonomous testing workflow")
+        if self.execution_active is not None and self.execution_active(str(workflow.get("workspace_id", ""))):
+            workflow["status"] = "agent_execution_active"
+            workflow["message"] = "Test execution is waiting for the active Agent execution to finish."
+            self._save()
+            return workflow
         proposal = self.edit_service.proposals.get(workflow["proposal_task_id"])
         if proposal is None or proposal.status != "applied" or any(change.status != "applied" for change in proposal.changes):
             workflow["status"] = "awaiting_test_approval"

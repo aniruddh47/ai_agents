@@ -3,6 +3,7 @@
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
+import logging
 import secrets
 import hmac
 import tempfile
@@ -64,6 +65,9 @@ from backend.services.postgres_services import (
     PostgresHistoryService,
     PostgresMemoryService,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def build_registry(gateway: ModelGateway, development_agent: DevelopmentAgent) -> AgentRegistry:
@@ -222,6 +226,11 @@ def create_app(
         app.state.test_explorer,
         app.state.edit_service,
         runtime_gateway,
+        execution_active=lambda workspace_id: any(
+            record.workspace_id == workspace_id
+            and record.status in {"PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"}
+            for record in app.state.agent_execution_store.list(workspace_id=workspace_id)
+        ),
     )
     app.state.debugger_service = DebuggerService(workspace_service)
     app.state.code_index = code_index
@@ -284,6 +293,11 @@ def create_app(
 
     @app.on_event("startup")
     async def start_agent_supervisor() -> None:
+        logger.info(
+            "Mantis backend startup: agent execution engine=%s config_source=%s",
+            runtime_settings.agent_execution_engine,
+            Settings.model_config.get("env_file"),
+        )
         app.state.agent_service.startup()
         app.state.startup_ready = True
         # Health checks are network operations. Keep automated/offline startup
@@ -312,6 +326,7 @@ def create_app(
             backend_version=app.version,
             offline_mode=runtime_gateway.provider_name == "mock",
             database_backend=runtime_settings.database_backend,
+            agent_execution_engine=runtime_settings.agent_execution_engine,
         )
 
     @app.get("/")
@@ -329,6 +344,7 @@ def create_app(
             "provider": runtime_gateway.provider_name,
             "offline_mode": runtime_gateway.provider_name == "mock",
             "database_backend": runtime_settings.database_backend,
+            "agent_execution_engine": runtime_settings.agent_execution_engine,
         }
 
     @app.get("/health/live")

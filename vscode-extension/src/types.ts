@@ -218,6 +218,7 @@ export interface ExecutionRecord {
   plan_revision: number;
   plan_content_hash: string;
   original_request: string;
+  execution_engine: "legacy" | "agent_loop";
   status: ExecutionStatus;
   current_step_id?: string | null;
   steps: ExecutionStep[];

@@ -368,6 +368,7 @@ async def development_health(request: Request) -> DevelopmentHealth:
         backend_version=getattr(request.app, "version", None),
         offline_mode=provider == "mock",
         database_backend=getattr(request.app.state.settings, "database_backend", "sqlite"),
+        agent_execution_engine=getattr(request.app.state.settings, "agent_execution_engine", "legacy"),
     )
 
 

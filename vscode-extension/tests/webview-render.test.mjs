@@ -108,7 +108,7 @@ test("Agent plan modification uses an inline accessible editor instead of a brow
 
 test("Agent execution card renders persisted step state and controlled actions", () => {
   const execution = {
-    execution_id: "execution-ui-123456", plan_id: "plan-ui", status: "WAITING_FOR_APPROVAL", current_step_id: "step-2", retry_count: 0, logs: [],
+    execution_id: "execution-ui-123456", plan_id: "plan-ui", execution_engine: "agent_loop", status: "WAITING_FOR_APPROVAL", current_step_id: "step-2", retry_count: 0, logs: [],
     commands: [{ command_id: "command-ui", execution_id: "execution-ui-123456", step_id: "step-2", tool_id: "project_tests", command: ["npm", "test"], cwd: "D:/fixture", expected_effects: "May create test caches inside the workspace.", risk: "PROJECT_MUTATION", can_modify_files: true, timeout_seconds: 120, payload_hash: "a".repeat(64), approval_state: "PENDING", execution_state: "NOT_STARTED", stdout: "", stderr: "", output_truncated: false }],
     steps: [
       { step_id: "step-1", title: "Inspect", status: "COMPLETED", output_summary: "Reviewed authorized context.", affected_files: [] },
@@ -117,6 +117,7 @@ test("Agent execution card renders persisted step state and controlled actions",
   };
   const html = renderToStaticMarkup(React.createElement(ExecutionCard, { execution }));
   assert.match(html, /Agent execution/);
+  assert.match(html, /Engine: agent_loop/);
   assert.match(html, /WAITING FOR APPROVAL/);
   assert.match(html, /1 of 2 steps completed/);
   assert.match(html, /Current step:/);

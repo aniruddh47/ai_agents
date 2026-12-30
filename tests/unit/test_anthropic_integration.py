@@ -34,6 +34,24 @@ def test_anthropic_messages_and_tools_are_native_shape():
     assert tools == [{"name": "read_file", "description": "Read", "input_schema": {"type": "object"}, "strict": True}]
 
 
+def test_anthropic_groups_all_tool_results_in_the_immediate_next_message():
+    _, messages = AnthropicProvider._messages(
+        [
+            {"role": "user", "content": "Inspect both files."},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "one", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "two", "function": {"name": "read_file", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "one", "content": "first"},
+            {"role": "tool", "tool_call_id": "two", "content": "second"},
+        ],
+        {},
+    )
+    assert messages[1]["content"][0]["type"] == "tool_use"
+    assert messages[2]["role"] == "user"
+    assert [block["tool_use_id"] for block in messages[2]["content"]] == ["one", "two"]
+
+
 def test_anthropic_response_normalization_preserves_tool_and_cache_usage():
     response = AnthropicProvider._normalize_response(
         {"model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "I found it."}, {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "auth.py"}}], "usage": {"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 5}},

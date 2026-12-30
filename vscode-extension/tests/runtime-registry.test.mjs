@@ -33,6 +33,21 @@ test("runtime registry serializes concurrent claims into one compatible runtime"
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")).runtimes, []);
 });
 
+test("execution engine is part of managed runtime compatibility", async (t) => {
+  const loaded = await loadRegistry();
+  t.after(() => loaded.cleanup());
+  const path = join(loaded.storage, "runtime-registry.json");
+  const legacy = { installationDirectory: "D:\\ai_agents", pythonPath: "D:\\ai_agents\\.venv\\Scripts\\python.exe", offlineMode: true, protocolVersion: "1", agentExecutionEngine: "legacy" };
+  const agentLoop = { ...legacy, agentExecutionEngine: "agent_loop" };
+  const first = await new loaded.module.BackendRuntimeRegistry(path).claim(legacy);
+  const second = await new loaded.module.BackendRuntimeRegistry(path).claim(agentLoop);
+  assert.notEqual(second.record.runtimeId, first.record.runtimeId);
+  await new loaded.module.BackendRuntimeRegistry(path).release(first.record.runtimeId, first.leaseId, "test cleanup");
+  await new loaded.module.BackendRuntimeRegistry(path).release(second.record.runtimeId, second.leaseId, "test cleanup");
+  await new loaded.module.BackendRuntimeRegistry(path).remove(first.record.runtimeId);
+  await new loaded.module.BackendRuntimeRegistry(path).remove(second.record.runtimeId);
+});
+
 test("runtime registry rejects stale process leases and stores no credentials", async (t) => {
   const loaded = await loadRegistry();
   t.after(() => loaded.cleanup());

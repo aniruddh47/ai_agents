@@ -23,6 +23,7 @@ export interface BackendHealth {
   protocol_version?: string;
   backend_version?: string;
   offline_mode?: boolean;
+  agent_execution_engine?: "legacy" | "agent_loop";
 }
 
 export interface Capabilities {

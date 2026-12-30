@@ -11,6 +11,7 @@ from .errors import classify_provider_error
 from .adapters import openai_message_text
 
 from .base_provider import BaseProvider
+from backend.services.tool_protocol import normalize_tool_history
 
 
 class GroqProvider(BaseProvider):
@@ -69,7 +70,10 @@ class GroqProvider(BaseProvider):
 
         kwargs: dict[str, Any] = {
             "model": f"groq/{request.model_id}",
-            "messages": request.messages,
+            # Groq uses the OpenAI chat-completions protocol: each assistant
+            # tool call must be followed by a matching role=tool message before
+            # another assistant turn is sent.
+            "messages": normalize_tool_history(request.messages),
             "api_key": self.api_key,
             "timeout": request.timeout,
         }

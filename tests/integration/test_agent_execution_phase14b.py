@@ -223,7 +223,8 @@ async def test_empty_batch_proposal_fails_the_step_and_never_completes_execution
 
 
 @pytest.mark.asyncio
-async def test_agent_loop_execution_resumes_after_approved_file_proposal(tmp_path):
+async def test_agent_loop_execution_resumes_after_approved_file_proposal(tmp_path, caplog):
+    caplog.set_level("INFO", logger="backend.services.agent_execution_service")
     gateway = ModelGateway(
         MockProvider(scripted_responses=[
             {"tool_calls": [{"id": "create-a", "type": "function", "function": {"name": "create_file", "arguments": '{"path":"a.py","content":"VALUE = 1\\n"}'}}]},
@@ -268,6 +269,8 @@ async def test_agent_loop_execution_resumes_after_approved_file_proposal(tmp_pat
     assert not (tmp_path / "b.py").exists()
     assert second_waiting.execution_engine == "agent_loop"
     assert any("resuming the same loop" in item for item in second_waiting.logs)
+    assert f"execution_id={record.execution_id}" in caplog.text
+    assert "engine=agent_loop" in caplog.text
     service.close()
 
 

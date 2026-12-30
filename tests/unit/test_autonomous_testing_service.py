@@ -46,6 +46,16 @@ def test_run_waits_for_test_file_approval():
     assert report["status"] == "awaiting_test_approval"
 
 
+def test_test_workflow_does_not_start_during_active_agent_execution():
+    service = AutonomousTestingService(
+        SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace(),
+        execution_active=lambda _workspace_id: True,
+    )
+    report = asyncio.run(service.propose(workspace_id="workspace", changed_paths=["src/app.py"]))
+    assert report["status"] == "agent_execution_active"
+    assert "finish" in report["message"]
+
+
 def test_run_reaches_retry_limit():
     class Workspace:
         def read_file(self, *_args, **_kwargs):

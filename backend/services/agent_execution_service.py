@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -37,6 +38,9 @@ from backend.services.checkpoint_service import CheckpointService
 from backend.services.planning_service import PlanningService
 from backend.services.workspace_service import WorkspaceService, WorkspaceError
 from backend.services.controlled_tool_service import ControlledToolError, ControlledToolService
+
+
+logger = logging.getLogger(__name__)
 
 
 class AgentExecutionError(FrameworkError):
@@ -280,6 +284,12 @@ class AgentExecutionService:
                 approve_once=approve_once, steps=execution_steps,
             )
             self.store.save(record)
+            logger.info(
+                "Agent execution created: execution_id=%s plan_id=%s engine=%s",
+                record.execution_id,
+                record.plan_id,
+                record.execution_engine,
+            )
             self._tasks[record.execution_id] = asyncio.create_task(self._run(record.execution_id), name=f"mantis-agent-execution-{record.execution_id}")
             return record
 

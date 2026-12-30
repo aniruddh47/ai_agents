@@ -28,6 +28,7 @@ from backend.services.run_store import RunStore
 from backend.agents.development.prompts import SHARED_SYSTEM_PROMPT
 from backend.services.tool_output_compression import compact_tool_output
 from backend.services.error_policy import error_metadata
+from backend.services.tool_protocol import normalize_tool_history
 
 AGENT_PROFILE = "reasoning"  # change to "coding" once that model ID is verified
 MAX_STEPS = 14
@@ -298,7 +299,7 @@ class AgentLoop:
         started = perf_counter()
         metrics_session_id = session_id or task_id
         staged: dict[str, dict[str, str]] = {path: dict(value) for path, value in (initial_staged or {}).items()}
-        messages: list[dict[str, Any]] = [dict(item) for item in (initial_messages or [])]
+        messages: list[dict[str, Any]] = normalize_tool_history([dict(item) for item in (initial_messages or [])])
         if initial_messages_complete:
             if not any(item.get("role") == "system" for item in messages):
                 messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
@@ -310,8 +311,11 @@ class AgentLoop:
                 messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
             messages.append({"role": "user", "content": user})
         if self.run_store is not None:
-            for item in messages:
-                self.run_store.record_message(task_id, str(item.get("role", "user")), item)
+            # Resume callers pass the already persisted transcript. Recording
+            # it again would duplicate prior tool turns on every resume.
+            if not self.run_store.messages(task_id):
+                for item in messages:
+                    self.run_store.record_message(task_id, str(item.get("role", "user")), item)
             self.run_store.append_event(task_id, "run_started", {"task": task_id, "history_messages": max(0, len(messages) - 2)})
         if continuation:
             continuation_message = {
@@ -421,10 +425,12 @@ class AgentLoop:
                 break
 
             finished = False
+            pending_command: AgentCommand | None = None
+            pending_question: str | None = None
+            pending_options: list[str] = []
             tool_call_count += len(response.tool_calls)
             if tool_call_count > max_tool_calls:
                 budget_reason = f"Maximum tool-call budget exceeded ({max_tool_calls})."
-                break
             for index, call in enumerate(response.tool_calls):
                 function = call.get("function", {})
                 name = function.get("name", "")
@@ -432,76 +438,67 @@ class AgentLoop:
                 raw_args = function.get("arguments") or "{}"
                 error_key = ""
                 args: dict[str, Any] = {}
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    if not isinstance(args, dict):
-                        raise ValueError("arguments must be an object")
-                except (json.JSONDecodeError, ValueError, TypeError):
-                    result: dict[str, Any] = {"error": "Tool arguments were not a valid JSON object."}
+                if pending_command is not None or pending_question is not None or finished:
+                    result = {"error": "Tool call not executed because the preceding tool call is awaiting user input or approval."}
+                elif budget_reason:
+                    result = {"error": budget_reason}
                 else:
-                    call_key = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=True)}"
-                    repeated_calls[call_key] = repeated_calls.get(call_key, 0) + 1
-                    if repeated_calls[call_key] > 2:
-                        result = {"error": "repeated identical tool call; change approach or finish with a partial result"}
-                    elif not allow_edits and name in {"edit_file", "create_file", "delete_file", "run_command"}:
-                        result = {"error": "This read-only question workflow cannot edit files or run commands."}
-                    elif name == "finish":
-                        summary = str(args.get("summary", "")).strip()
-                        finished = True
-                        result = {"ok": True}
-                    elif name == "ask_user":
-                        question = str(args.get("question", "")).strip()
-                        options = [str(item)[:200] for item in args.get("options", []) if str(item).strip()][:4]
-                        if not question:
-                            result = {"error": "question is required"}
-                        else:
-                            progress.append("Waiting for clarification")
-                            return LoopResult(
-                                summary or question,
-                                self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
-                                model_used,
-                                pending_question=question,
-                                pending_options=options,
-                                checklist=checklist,
-                                provider_metadata=provider_metadata,
-                            )
-                    elif name == "update_plan":
-                        result = self._update_plan(args, checklist)
-                    elif name in {"git_diff", "git_log"}:
-                        result = await self._dispatch_git(name, args, workspace_id, progress)
-                    elif name == "run_command":
-                        try:
-                            command = self.command_service.validate(
-                                workspace_id,
-                                args.get("command", []),
-                                float(args.get("timeout_seconds", 30)),
-                            )
-                        except (AgentCommandError, TypeError, ValueError) as exc:
-                            result = {"error": f"{getattr(exc, 'code', 'invalid_command')}: {exc}"}
-                        else:
-                            progress.append("Waiting for command approval")
-                            return LoopResult(
-                                summary or "The agent requested command approval.",
-                                self._build_change_set(
-                                    task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress
-                                ),
-                                model_used,
-                                pending_command=command,
-                                checklist=checklist,
-                                provider_metadata=provider_metadata,
-                            )
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        if not isinstance(args, dict):
+                            raise ValueError("arguments must be an object")
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        result = {"error": "Tool arguments were not a valid JSON object."}
                     else:
-                        result = self._dispatch(workspace_id, staged, name, args, progress, checklist, task_id=task_id, action_id=f"{task_id}:{call_id}", allowed_scope=allowed_scope, read_hashes=read_hashes, read_cache=read_cache)
-                    error_key = str(result.get("error", "")) if "error" in result else ""
-                    if error_key:
-                        result.update(error_metadata(error_key, operation="command" if name == "run_command" else "tool"))
-                    if self.run_store is not None and name in {"list_files", "search_code", "read_file", "edit_file", "create_file", "delete_file"}:
-                        self.run_store.checkpoint(task_id, f"tool:{name}:staged", len(messages), staged)
-                        self._worker_test_hook("before_action_result")
-                        self.run_store.finish_action(f"{task_id}:{call_id}", "failed" if error_key else "done", result)
-                        self._worker_test_hook("after_edit_file_applied" if name == "edit_file" and not error_key else "after_action_result")
-                    if error_key:
-                        repeated_failures[error_key] = repeated_failures.get(error_key, 0) + 1
+                        call_key = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=True)}"
+                        repeated_calls[call_key] = repeated_calls.get(call_key, 0) + 1
+                        if repeated_calls[call_key] > 2:
+                            result = {"error": "repeated identical tool call; change approach or finish with a partial result"}
+                        elif not allow_edits and name in {"edit_file", "create_file", "delete_file", "run_command"}:
+                            result = {"error": "This read-only question workflow cannot edit files or run commands."}
+                        elif name == "finish":
+                            summary = str(args.get("summary", "")).strip()
+                            finished = True
+                            result = {"ok": True}
+                        elif name == "ask_user":
+                            question = str(args.get("question", "")).strip()
+                            options = [str(item)[:200] for item in args.get("options", []) if str(item).strip()][:4]
+                            if not question:
+                                result = {"error": "question is required"}
+                            else:
+                                pending_question = question
+                                pending_options = options
+                                progress.append("Waiting for clarification")
+                                result = {"pending_user_input": True, "question": question}
+                        elif name == "update_plan":
+                            result = self._update_plan(args, checklist)
+                        elif name in {"git_diff", "git_log"}:
+                            result = await self._dispatch_git(name, args, workspace_id, progress)
+                        elif name == "run_command":
+                            try:
+                                command = self.command_service.validate(
+                                    workspace_id,
+                                    args.get("command", []),
+                                    float(args.get("timeout_seconds", 30)),
+                                )
+                            except (AgentCommandError, TypeError, ValueError) as exc:
+                                result = {"error": f"{getattr(exc, 'code', 'invalid_command')}: {exc}"}
+                            else:
+                                pending_command = command
+                                progress.append("Waiting for command approval")
+                                result = {"pending_approval": True, "command": command.model_dump(mode="json")}
+                        else:
+                            result = self._dispatch(workspace_id, staged, name, args, progress, checklist, task_id=task_id, action_id=f"{task_id}:{call_id}", allowed_scope=allowed_scope, read_hashes=read_hashes, read_cache=read_cache)
+                        error_key = str(result.get("error", "")) if "error" in result else ""
+                        if error_key:
+                            result.update(error_metadata(error_key, operation="command" if name == "run_command" else "tool"))
+                        if self.run_store is not None and name in {"list_files", "search_code", "read_file", "edit_file", "create_file", "delete_file"}:
+                            self.run_store.checkpoint(task_id, f"tool:{name}:staged", len(messages), staged)
+                            self._worker_test_hook("before_action_result")
+                            self.run_store.finish_action(f"{task_id}:{call_id}", "failed" if error_key else "done", result)
+                            self._worker_test_hook("after_edit_file_applied" if name == "edit_file" and not error_key else "after_action_result")
+                        if error_key:
+                            repeated_failures[error_key] = repeated_failures.get(error_key, 0) + 1
                 compacted_result, reduction = compact_tool_output(
                     name, result, seen_hashes=seen_tool_outputs, max_chars=MAX_TOOL_CHARS,
                     relevance=" ".join([task, *(str(value)[:200] for value in args.values())]),
@@ -525,9 +522,28 @@ class AgentLoop:
                     self.run_store.checkpoint(task_id, f"tool:{name}", len(messages), staged)
                     self.run_store.append_event(task_id, "tool_result", {"tool": name, "result": result})
                 if error_key and repeated_failures[error_key] >= max_repeated_failures:
-                    messages.append({"role": "user", "content": "The same tool failure repeated. Change approach, reread the file, or finish with a partial result."})
                     budget_reason = f"Maximum repeated-failure budget reached ({max_repeated_failures})."
-                    break
+            if pending_question is not None:
+                return LoopResult(
+                    summary or pending_question,
+                    self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
+                    model_used,
+                    pending_question=pending_question,
+                    pending_options=pending_options,
+                    checklist=checklist,
+                    provider_metadata=provider_metadata,
+                )
+            if pending_command is not None:
+                return LoopResult(
+                    summary or "The agent requested command approval.",
+                    self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
+                    model_used,
+                    pending_command=pending_command,
+                    checklist=checklist,
+                    provider_metadata=provider_metadata,
+                )
+            if budget_reason:
+                messages.append({"role": "user", "content": "The tool turn was stopped by a budget. Change approach or finish with a partial result."})
             if finished:
                 break
             if budget_reason:

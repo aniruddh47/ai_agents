@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -77,6 +77,7 @@ function offlineEnvironment(storagePath) {
     ANTHROPIC_CROSS_PROVIDER_FALLBACK: "false",
     MANTIS_OFFLINE_MODE: "1",
     MANTIS_WORKER_PROVIDER: "mock",
+    MANTIS_AGENT_EXECUTION_ENGINE: "agent_loop",
     LOCALAPPDATA: join(storagePath, "localappdata"),
     MANTIS_RUN_DB_PATH: join(storagePath, "runs.sqlite3")
   };
@@ -131,6 +132,7 @@ test("production BackendManager starts, authenticates, registers, retries and cl
 
     const connection = await client.connect();
     assert.equal(connection.health.provider, "mock");
+    assert.equal(connection.health.agent_execution_engine, "agent_loop");
     const diagnostics = await client.testBackendConnectivity();
     assert.equal(diagnostics.filter((probe) => probe.status === 200).length, 5);
     assert.equal(diagnostics.some((probe) => probe.transport === "fetch" && probe.path === "/health" && probe.headers_received && probe.parsed), true);
@@ -156,6 +158,19 @@ test("production BackendManager starts, authenticates, registers, retries and cl
     await manager.stop();
     delete globalThis.__mantisConfig;
   }
+});
+
+test("managed backend resolves engine from its installation .env and honors an explicit override", async (t) => {
+  const managerBundle = await loadProductionModule(join(extensionRoot, "src", "backend", "backendManager.ts"));
+  t.after(() => managerBundle.cleanup());
+  const storage = await mkdtemp(join(tmpdir(), "mantis-engine-config-"));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const installation = join(storage, "installation");
+  await mkdir(installation, { recursive: true });
+  await writeFile(join(installation, ".env"), "MANTIS_AGENT_EXECUTION_ENGINE=agent_loop\n", "utf8");
+  const { resolveExecutionEngine } = managerBundle.module;
+  assert.equal(resolveExecutionEngine(installation, {}), "agent_loop");
+  assert.equal(resolveExecutionEngine(installation, { MANTIS_AGENT_EXECUTION_ENGINE: "legacy" }), "legacy");
 });
 
 test("production BackendManager fails bounded startup and can retry", async (t) => {

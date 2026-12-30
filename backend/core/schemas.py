@@ -98,4 +98,5 @@ class HealthResponse(BaseModel):
     backend_version: str | None = None
     offline_mode: bool | None = None
     database_backend: str = "sqlite"
+    agent_execution_engine: Literal["legacy", "agent_loop"] = "legacy"
 

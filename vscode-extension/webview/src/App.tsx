@@ -20,7 +20,7 @@ type PlanningStep = { step_id: string; order: number; title: string; description
 type AgentPlan = { plan_id: string; task_id: string; conversation_id?: string | null; original_request: string; objective: string; scope: string; constraints: string[]; assumptions: string[]; existing_files: string[]; proposed_files: string[]; steps: PlanningStep[]; status: string; revision: number; analysis_summary: string; clarification_question?: string | null; clarification_options: string[]; content_hash: string };
 type ExecutionStep = { step_id: string; title: string; status: string; output_summary: string; error?: string | null; proposal_id?: string | null; affected_files: string[] };
 type CommandRecord = { command_id: string; execution_id: string; step_id: string; tool_id: string; command: string[]; cwd: string; expected_effects: string; risk: "READ_ONLY" | "PROJECT_MUTATION" | "HIGH_RISK" | "BLOCKED"; can_modify_files: boolean; timeout_seconds: number; payload_hash: string; approval_state: string; execution_state: string; stdout: string; stderr: string; output_truncated: boolean; exit_code?: number | null; error?: string | null };
-type ExecutionRecord = { execution_id: string; plan_id: string; status: string; current_step_id?: string | null; steps: ExecutionStep[]; commands?: CommandRecord[]; error?: string | null; logs: string[]; retry_count: number };
+type ExecutionRecord = { execution_id: string; plan_id: string; execution_engine?: "legacy" | "agent_loop"; status: string; current_step_id?: string | null; steps: ExecutionStep[]; commands?: CommandRecord[]; error?: string | null; logs: string[]; retry_count: number };
 type ContextItem = { id: string; source: string; path?: string | null; line_start?: number | null; line_end?: number | null; chars?: number; score?: number | null; reasons?: string[] };
 type ContextManifest = { items?: ContextItem[] };
 type Message = { role: "user" | "assistant"; content: string; proposal?: EditProposal; plan?: AgentPlan; execution?: ExecutionRecord; model?: string; provider?: string; offline?: boolean; responseSource?: string; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; latencyMs?: number; terminalAttachment?: { command: string; exitCode?: number }; systemMessage?: boolean; context?: ContextManifest };
@@ -324,9 +324,11 @@ export function ExecutionCard({ execution }: { execution: ExecutionRecord }): JS
   const completed = execution.steps.filter((step) => step.status === "COMPLETED").length;
   const activeStep = execution.steps.find((step) => step.step_id === execution.current_step_id);
   const terminal = ["COMPLETED", "FAILED", "BLOCKED", "CANCELLED"].includes(execution.status);
+  const engine = execution.execution_engine ?? "legacy";
   const control = (action: "pause" | "resume" | "cancel" | "retry"): void => vscode.postMessage({ type: "executionAction", action, executionId: execution.execution_id });
   return <section className="execution-card" aria-label="Agent execution status">
     <div className="plan-card-heading"><strong>Agent execution</strong><span className={`plan-status ${terminal ? "" : "pending"}`}>{execution.status.replaceAll("_", " ")}</span></div>
+    <small>Engine: {engine}</small>
     <small>{completed} of {execution.steps.length} steps completed · {execution.execution_id.slice(0, 8)}</small>
     {activeStep && <p className="execution-current">Current step: <strong>{activeStep.title}</strong></p>}
     <div className="execution-steps">{execution.steps.map((step) => <div className="execution-step" key={step.step_id}><span className={`execution-step-dot ${step.status.toLowerCase()}`} /> <span>{step.title}</span><small>{step.status.replaceAll("_", " ")}</small>{step.error && <p>{step.error}</p>}{step.output_summary && <p>{step.output_summary}</p>}</div>)}</div>

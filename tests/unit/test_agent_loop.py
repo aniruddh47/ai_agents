@@ -183,6 +183,72 @@ async def test_agent_stops_at_max_steps_without_finish(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_resume_replays_exact_complete_tool_turn_for_multiple_approvals(tmp_path):
+    for name in ("one.py", "two.py", "three.py"):
+        (tmp_path / name).write_text("value = 1\n", encoding="utf-8")
+    first_response = {
+        "tool_calls": [
+            tool_call(f"edit-{index}", "edit_file", {"path": name, "old_str": "value = 1", "new_str": "value = 2"})
+            for index, name in enumerate(("one.py", "two.py", "three.py"), start=1)
+        ]
+    }
+    gateway, provider = gateway_for([first_response, {"tool_calls": [tool_call("finish-1", "finish", {"summary": "Resumed safely."})]}])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    store = RunStore(tmp_path / "runs.sqlite3")
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), run_store=store)
+
+    first = await loop.run(
+        task_id="resume-tool-turn",
+        workspace_id=workspace_id,
+        task="Update three files",
+        context="",
+        progress=[],
+        is_cancelled=lambda: False,
+        budgets={"max_steps": 1},
+    )
+    assert first.change_set is not None
+    persisted = [item["message"] for item in store.messages("resume-tool-turn")]
+    # Simulate the interrupted/redacted durable transcript that caused the
+    # production failure: one result was lost, another was redacted.
+    persisted = [item for item in persisted if item.get("tool_call_id") != "edit-2"]
+    for item in persisted:
+        if item.get("tool_call_id") == "edit-1":
+            item["content"] = "[redacted]"
+
+    resumed = await loop.run(
+        task_id="resume-tool-turn",
+        workspace_id=workspace_id,
+        task="Update three files",
+        context="",
+        progress=[],
+        is_cancelled=lambda: False,
+        initial_messages=persisted,
+        initial_messages_complete=True,
+        initial_staged={change.path: {"type": change.change_type, "content": change.proposed_content} for change in first.change_set.changes},
+    )
+    assert resumed.summary == "Resumed safely."
+    history = provider.calls[1].messages
+    assistant_index = next(index for index, item in enumerate(history) if item.get("role") == "assistant" and item.get("tool_calls"))
+    assert [item["id"] for item in history[assistant_index]["tool_calls"]] == ["edit-1", "edit-2", "edit-3"]
+    assert [item["tool_call_id"] for item in history[assistant_index + 1:assistant_index + 4]] == ["edit-1", "edit-2", "edit-3"]
+    assert all(item.get("role") == "tool" for item in history[assistant_index + 1:assistant_index + 4])
+    assert history[assistant_index + 2]["content"].find("interrupted") >= 0
+
+
+@pytest.mark.asyncio
+async def test_scripted_model_rejects_unpaired_tool_calls():
+    provider = MockProvider(scripted_responses=[{"content": "should not run"}])
+    with pytest.raises(Exception, match="tool_call ids"):
+        await provider.complete(
+            ProviderRequest(
+                model_id="test-model",
+                messages=[{"role": "assistant", "content": "", "tool_calls": [tool_call("missing", "read_file", {})]}],
+            )
+        )
+
+
+@pytest.mark.asyncio
 async def test_agent_stops_at_persisted_budget(tmp_path):
     gateway, provider = gateway_for([
         {"tool_calls": [tool_call(f"list-{index}", "list_files", {})]}

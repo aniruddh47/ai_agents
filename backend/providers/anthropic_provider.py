@@ -22,6 +22,7 @@ from backend.core.security import redact_secrets
 
 from .base_provider import BaseProvider
 from .errors import classify_provider_error
+from backend.services.tool_protocol import normalize_tool_history
 
 
 logger = logging.getLogger(__name__)
@@ -74,21 +75,23 @@ class AnthropicProvider(BaseProvider):
     def _messages(cls, messages: list[dict[str, Any]], metadata: dict[str, Any]) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]]]:
         system_parts: list[dict[str, Any]] = []
         converted: list[dict[str, Any]] = []
-        for message in messages:
+        canonical = normalize_tool_history(messages)
+        index = 0
+        while index < len(canonical):
+            message = canonical[index]
             role = str(message.get("role", "user"))
             content = message.get("content", "")
             if role == "system":
                 system_parts.append(cls._text_block(content))
+                index += 1
                 continue
             if role == "tool":
-                converted.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": str(message.get("tool_call_id", "tool-result")),
-                        "content": str(content),
-                    }],
-                })
+                # A standalone tool result can occur only in a legacy or
+                # externally supplied transcript. Keep it valid, but normal
+                # agent turns are grouped below with all results in one user
+                # message immediately following the assistant tool_use turn.
+                converted.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": str(message.get("tool_call_id", "tool-result")), "content": str(content)}]})
+                index += 1
                 continue
             blocks: list[dict[str, Any]] = []
             if isinstance(content, list):
@@ -116,6 +119,21 @@ class AnthropicProvider(BaseProvider):
                         arguments = {}
                 blocks.append({"type": "tool_use", "id": call.get("id", "tool-call"), "name": function.get("name", ""), "input": arguments})
             converted.append({"role": "assistant" if role == "assistant" else "user", "content": blocks or [{"type": "text", "text": ""}]})
+            if role == "assistant" and message.get("tool_calls"):
+                expected = [str(call.get("id", "tool-call")) for call in message.get("tool_calls", []) if isinstance(call, dict)]
+                results: list[dict[str, Any]] = []
+                cursor = index + 1
+                while cursor < len(canonical) and canonical[cursor].get("role") == "tool":
+                    result = canonical[cursor]
+                    if str(result.get("tool_call_id", "")) not in expected:
+                        break
+                    results.append({"type": "tool_result", "tool_use_id": str(result.get("tool_call_id")), "content": str(result.get("content", ""))})
+                    cursor += 1
+                if results:
+                    converted.append({"role": "user", "content": results})
+                    index = cursor
+                    continue
+            index += 1
         if metadata.get("enable_prompt_caching") and system_parts:
             system_parts[-1]["cache_control"] = {"type": "ephemeral"}
         if not system_parts:

@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 
 export type RuntimeLifecycle = "starting" | "healthy" | "degraded" | "reconnecting" | "stopping";
+export type AgentExecutionEngine = "legacy" | "agent_loop";
 
 export interface RuntimeIdentity {
   installationDirectory: string;
   pythonPath: string;
   offlineMode: boolean;
   protocolVersion: string;
+  agentExecutionEngine: AgentExecutionEngine;
 }
 
 export interface RuntimeLease {
@@ -73,7 +75,8 @@ function compatible(record: RuntimeRecord, identity: RuntimeIdentity): boolean {
   return record.installationDirectory.toLowerCase() === identity.installationDirectory.toLowerCase()
     && record.pythonPath.toLowerCase() === identity.pythonPath.toLowerCase()
     && record.offlineMode === identity.offlineMode
-    && record.protocolVersion === identity.protocolVersion;
+    && record.protocolVersion === identity.protocolVersion
+    && record.agentExecutionEngine === identity.agentExecutionEngine;
 }
 
 export class BackendRuntimeRegistry {

@@ -1,11 +1,11 @@
 import * as vscode from "vscode";
 import { ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
 import type { BackendState, BackendStatus } from "../types";
 import { fetchWithTimeout, transportFor } from "../client/http";
-import { BackendRuntimeRegistry, type RuntimeClaim, type RuntimeRecord } from "./runtimeRegistry";
+import { BackendRuntimeRegistry, type AgentExecutionEngine, type RuntimeClaim, type RuntimeRecord } from "./runtimeRegistry";
 
 type Listener = (status: BackendStatus) => void;
 
@@ -13,6 +13,26 @@ function safeLog(value: string): string {
   return value
     .replace(/(?:sk-|gsk_|ghp_)[A-Za-z0-9_-]{8,}/g, "[redacted]")
     .replace(/(api[_-]?key|token|password|secret)\s*[:=]\s*[^\s]+/gi, "$1=[redacted]");
+}
+
+function normalizeExecutionEngine(value: string | undefined): AgentExecutionEngine | undefined {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "legacy" || normalized === "agent_loop" ? normalized : undefined;
+}
+
+export function resolveExecutionEngine(installationDirectory: string, environment: NodeJS.ProcessEnv = process.env): AgentExecutionEngine {
+  const environmentValue = normalizeExecutionEngine(environment.MANTIS_AGENT_EXECUTION_ENGINE);
+  if (environmentValue) return environmentValue;
+  try {
+    const contents = readFileSync(join(installationDirectory, ".env"), "utf8");
+    for (const line of contents.split(/\r?\n/)) {
+      const match = /^\s*(MANTIS_AGENT_EXECUTION_ENGINE|agent_execution_engine)\s*=\s*(.*?)\s*$/.exec(line);
+      if (!match) continue;
+      const value = match[2].replace(/^(['"])(.*)\1$/, "$2").trim();
+      return normalizeExecutionEngine(value) ?? "legacy";
+    }
+  } catch { /* a missing or unreadable .env uses the backend default */ }
+  return "legacy";
 }
 
 export class BackendManager implements vscode.Disposable {
@@ -137,6 +157,8 @@ export class BackendManager implements vscode.Disposable {
     }
     const python = this.pythonPath(installation);
     this.log(`Resolved Python executable: ${python}`);
+    const executionEngine = resolveExecutionEngine(installation);
+    this.log(`Resolved agent execution engine: ${executionEngine}.`);
     if (!existsSync(installation)) {
       const message = `Mantis backend directory was not found: ${installation}`;
       this.setStatus({ state: "configuration-required", url: this.configUrl(), owned: false, offlineTestMode: this.offlineMode(), message });
@@ -153,13 +175,14 @@ export class BackendManager implements vscode.Disposable {
       pythonPath: resolve(python),
       offlineMode: this.offlineMode(),
       protocolVersion: "1",
+      agentExecutionEngine: executionEngine,
     }), deadline, "runtime ownership");
     this.runtimeClaim = claim;
     if (claim.reused) {
       const url = claim.record.url;
       this.log(`Compatible backend runtime found: ${claim.record.runtimeId}.`);
       this.setStatus({ state: "connecting", url, owned: true, offlineTestMode: this.offlineMode(), runtimeId: claim.record.runtimeId, message: "Connecting to the compatible managed backend." });
-      if (await this.waitForHealth(url, deadline) && await this.validateRuntime(url, claim.record.runtimeId, deadline)) {
+      if (await this.waitForHealth(url, deadline) && await this.validateRuntime(url, claim.record.runtimeId, deadline, executionEngine)) {
         this.processReady = true;
         this.lastHealthyAt = new Date().toISOString();
         await this.registry.update(claim.record.runtimeId, { lifecycleState: "healthy" });
@@ -178,7 +201,7 @@ export class BackendManager implements vscode.Disposable {
         this.log(`Adopting backend runtime ${shared.runtimeId}.`);
         const url = shared.url;
         this.status = { state: "connecting", url, owned: true, offlineTestMode: this.offlineMode(), runtimeId: shared.runtimeId };
-        if (await this.waitForHealth(url, deadline) && await this.validateRuntime(url, shared.runtimeId, deadline)) {
+        if (await this.waitForHealth(url, deadline) && await this.validateRuntime(url, shared.runtimeId, deadline, executionEngine)) {
           this.processReady = true;
           this.lastHealthyAt = new Date().toISOString();
           this.setStatus({ state: "waiting", url, owned: true, offlineTestMode: this.offlineMode(), runtimeId: shared.runtimeId, lastHealthyAt: this.lastHealthyAt, message: "Shared backend is healthy; authenticating session." });
@@ -211,6 +234,7 @@ export class BackendManager implements vscode.Disposable {
       delete env.MANTIS_OFFLINE_MODE;
       delete env.MANTIS_WORKER_PROVIDER;
     }
+    env.MANTIS_AGENT_EXECUTION_ENGINE = executionEngine;
     env.MANTIS_RUNTIME_INSTANCE_ID = claim.record.runtimeId;
     env.MANTIS_RUNTIME_PROTOCOL_VERSION = claim.record.protocolVersion;
     // globalStorageUri plus the extension-host PID keeps no-folder and
@@ -264,7 +288,7 @@ export class BackendManager implements vscode.Disposable {
       this.restartCount = 0;
       this.processReady = true;
       this.log("Health check successful.");
-      if (!await this.validateRuntime(url, claim.record.runtimeId, deadline)) {
+      if (!await this.validateRuntime(url, claim.record.runtimeId, deadline, executionEngine)) {
         await this.stop(Math.min(1_000, this.shutdownTimeoutMs()), "runtime identity validation failed");
         throw new Error("Mantis backend identity or provider mode did not match the managed runtime.");
       }
@@ -307,21 +331,22 @@ export class BackendManager implements vscode.Disposable {
     return undefined;
   }
 
-  private async validateRuntime(url: string, expectedRuntimeId: string | undefined, deadline: number): Promise<boolean> {
+  private async validateRuntime(url: string, expectedRuntimeId: string | undefined, deadline: number, expectedEngine?: AgentExecutionEngine): Promise<boolean> {
     const timeout = Math.min(this.healthRequestTimeoutMs(), Math.max(100, deadline - Date.now()));
     try {
       const response = await fetchWithTimeout(`${url}/api/v1/development/health`, { headers: { Accept: "application/json" } }, timeout);
       if (!response.ok) return false;
-      const payload = await response.json() as { application?: string; provider?: string; runtime_instance_id?: string; protocol_version?: string; backend_version?: string; offline_mode?: boolean };
+      const payload = await response.json() as { application?: string; provider?: string; runtime_instance_id?: string; protocol_version?: string; backend_version?: string; offline_mode?: boolean; agent_execution_engine?: AgentExecutionEngine };
       const validApplication = payload.application === "Mantis";
       const validProtocol = payload.protocol_version === "1";
       const validProvider = !this.offlineMode() || (payload.provider === "mock" && payload.offline_mode === true);
       const validRuntime = !expectedRuntimeId || payload.runtime_instance_id === expectedRuntimeId;
+      const validEngine = !expectedEngine || payload.agent_execution_engine === expectedEngine;
       if (expectedRuntimeId && this.runtimeClaim?.record.runtimeId === expectedRuntimeId) {
         await this.registry.update(expectedRuntimeId, { backendVersion: payload.backend_version });
       }
-      this.log(`Runtime identity validated: application=${payload.application ?? "unknown"} provider=${payload.provider ?? "unknown"} protocol=${payload.protocol_version ?? "unknown"}.`);
-      return validApplication && validProtocol && validProvider && validRuntime;
+      this.log(`Runtime identity validated: application=${payload.application ?? "unknown"} provider=${payload.provider ?? "unknown"} engine=${payload.agent_execution_engine ?? "unknown"} protocol=${payload.protocol_version ?? "unknown"}.`);
+      return validApplication && validProtocol && validProvider && validRuntime && validEngine;
     } catch (error: unknown) {
       this.log(`Runtime identity validation failed: ${safeLog(error instanceof Error ? error.message : String(error))}`);
       return false;

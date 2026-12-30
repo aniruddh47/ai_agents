@@ -68,6 +68,32 @@ async def test_groq_forwards_output_limit_and_preserves_usage(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_groq_sends_one_openai_tool_result_per_tool_call(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def completion(**kwargs):
+        captured.update(kwargs)
+        return _response(SimpleNamespace(content="done", tool_calls=[]))
+
+    monkeypatch.setitem(__import__("sys").modules, "litellm", SimpleNamespace(completion=completion))
+    await GroqProvider("test-key").complete(
+        ProviderRequest(
+            model_id="openai/gpt-oss-20b",
+            messages=[
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "one", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                    {"id": "two", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "one", "content": "first"},
+                {"role": "tool", "tool_call_id": "two", "content": "second"},
+            ],
+        )
+    )
+    messages = captured["messages"]
+    assert [item["tool_call_id"] for item in messages[1:]] == ["one", "two"]
+
+
+@pytest.mark.asyncio
 async def test_groq_clamps_qwen_output_limit_to_provider_maximum(monkeypatch):
     captured: dict[str, object] = {}
 

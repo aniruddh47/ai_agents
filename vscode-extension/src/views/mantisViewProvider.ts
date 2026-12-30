@@ -32,6 +32,26 @@ type HostMessage =
   | { type: "webviewError"; message: string }
   | { type: "startEdit"; text: string; path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string };
 
+function testReportSummary(value: unknown): string {
+  const report = value && typeof value === "object" && "report" in value
+    ? (value as { report?: unknown }).report
+    : value;
+  if (!report || typeof report !== "object") return `Test report: ${String(report ?? "unavailable")}.`;
+  const data = report as Record<string, unknown>;
+  const status = String(data.status ?? "completed").replaceAll("_", " ");
+  const passed = Number(data.passed_tests);
+  const failed = Number(data.failed_tests);
+  const total = Number(data.tests_executed);
+  if (Number.isFinite(passed) && Number.isFinite(failed) && Number.isFinite(total)) {
+    const files = Number(data.test_files_executed);
+    const fileText = Number.isFinite(files) ? ` across ${files} file${files === 1 ? "" : "s"}` : "";
+    return `Test report: ${status}; ${passed}/${total} tests passed, ${failed} failed${fileText}.`;
+  }
+  const path = typeof data.path === "string" ? ` (${data.path})` : "";
+  const exitCode = data.exit_code === undefined ? "" : `; exit code ${String(data.exit_code)}`;
+  return `Test report: ${status}${path}${exitCode}.`;
+}
+
 function isHostMessage(value: unknown): value is HostMessage {
   if (!value || typeof value !== "object" || typeof (value as { type?: unknown }).type !== "string") return false;
   const message = value as Record<string, unknown>;
@@ -531,7 +551,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       await this.proposeTests(paths, text);
     } else if (workflow === "tests_ran") {
       const testResult = result.metadata?.test_result;
-      if (testResult) this.post({ type: "assistant", content: `Test execution result: ${JSON.stringify(testResult)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+      if (testResult) this.post({ type: "assistant", content: testReportSummary(testResult), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
     }
     await this.showUsage();
     this.clearComposerAttachment();
@@ -638,7 +658,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       const testingWorkflow = this.testingWorkflows.get(proposal.task_id);
       if (testingWorkflow) {
         const report = await this.client.runAutonomousTests(testingWorkflow);
-        this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
         if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
           const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
           if (correction.proposal) {
@@ -686,7 +706,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         if (testPlan.workflow_id) {
           this.testingWorkflows.set(applied.task_id, testPlan.workflow_id);
           const report = await this.client.runAutonomousTests(testPlan.workflow_id);
-          this.post({ type: "assistant", content: `Autonomous test report: ${JSON.stringify(report.report ?? report)}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
           if (["failed", "retry_limit_reached"].includes(String(report.status ?? "").toLowerCase())) {
             const correction = await this.client.proposeAutonomousCorrection(testPlan.workflow_id, { model_profile: "auto" });
             if (correction.proposal) { this.proposals.set(correction.proposal.task_id, correction.proposal); this.testingWorkflows.set(correction.proposal.task_id, testPlan.workflow_id); this.post({ type: "proposal", proposal: correction.proposal }); }

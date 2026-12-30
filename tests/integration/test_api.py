@@ -17,6 +17,22 @@ def test_health_models_and_agents_endpoints(mock_gateway):
     assert {agent["status"] for agent in agents} == {"implemented", "planned"}
 
 
+def test_backend_startup_logs_configured_agent_execution_engine(mock_gateway, caplog):
+    caplog.set_level("INFO", logger="backend.main")
+    settings = Settings(agent_execution_engine="agent_loop")
+    with TestClient(create_app(settings=settings, gateway=mock_gateway)):
+        pass
+    assert "Mantis backend startup" in caplog.text
+    assert "agent execution engine=agent_loop" in caplog.text
+
+
+def test_backend_health_reports_configured_agent_execution_engine(mock_gateway):
+    settings = Settings(agent_execution_engine="agent_loop")
+    with TestClient(create_app(settings=settings, gateway=mock_gateway)) as client:
+        assert client.get("/health").json()["agent_execution_engine"] == "agent_loop"
+        assert client.get("/api/v1/development/health").json()["agent_execution_engine"] == "agent_loop"
+
+
 def test_model_test_endpoint_uses_mock_provider(mock_gateway):
     client = TestClient(create_app(settings=Settings(), gateway=mock_gateway))
     response = client.post("/api/v1/models/test", json={"profile": "coding", "prompt": "test"})
