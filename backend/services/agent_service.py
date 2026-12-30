@@ -508,12 +508,21 @@ class AgentService:
             return
         if result.pending_command:
             state["pending_command"] = result.pending_command
-            state["status"] = "pending_command"
             state["execution_status"] = "waiting"
+            has_pending_changes = bool(
+                result.change_set and any(change.status == "pending" for change in result.change_set.changes)
+            )
             if result.change_set:
                 result.change_set.workspace_id = state.get("workspace_id", result.change_set.workspace_id)
                 state["change_set"] = result.change_set
-            progress.append("Command approval required")
+            if has_pending_changes:
+                state["status"] = "pending_approval"
+                state["change_status"] = "proposed"
+                state["verification_status"] = "pending"
+                progress.append("Approve the staged files before the test command can run")
+            else:
+                state["status"] = "pending_command"
+                progress.append("Command approval required")
             self._persist(task_id)
             return
         if result.change_set:
@@ -737,7 +746,15 @@ class AgentService:
     async def approve_command(self, task_id: str) -> AgentTaskResponse:
         state = self.tasks.get(task_id)
         command = state.get("pending_command") if state else None
-        if not state or state.get("status") != "pending_command" or not isinstance(command, AgentCommand):
+        if not state or not isinstance(command, AgentCommand):
+            raise FrameworkError("Agent task is not awaiting command approval", code="agent_not_awaiting_command")
+        proposal = state.get("change_set")
+        if proposal is not None and any(change.status == "pending" for change in proposal.changes):
+            raise FrameworkError(
+                "Approve the staged files before approving the test command.",
+                code="agent_files_not_applied",
+            )
+        if state.get("status") != "pending_command":
             raise FrameworkError("Agent task is not awaiting command approval", code="agent_not_awaiting_command")
         if self.supervisor.enabled:
             state["approved_command"] = command.model_dump(mode="json")
@@ -748,7 +765,21 @@ class AgentService:
             self._launch(task_id, state.get("context", ""))
             return self._response(task_id)
         try:
-            loop, run_workspace_id = self._run_loop(state)
+            proposal = state.get("change_set")
+            applied_files = [
+                change.path for change in (proposal.changes if proposal else []) if change.status == "applied"
+            ]
+            if applied_files:
+                # File approval applies to the authorized workspace. Run the
+                # approved command there so it observes those files instead
+                # of the pre-approval disposable copy.
+                loop = self.loop
+                run_workspace_id = state["workspace_id"]
+                command = loop.command_service.validate(
+                    run_workspace_id, command.command, command.timeout_seconds
+                )
+            else:
+                loop, run_workspace_id = self._run_loop(state)
             result = await loop.command_service.run(run_workspace_id, command)
         except Exception as exc:
             state["error"] = f"{getattr(exc, 'code', 'command_failed')}: {exc}"
@@ -779,9 +810,23 @@ class AgentService:
                 command_output, compacted_output, workspace_id=state.get("workspace_id"),
                 session_id=state.get("conversation_id") or task_id, truncated_tokens=reduction["truncated_tokens"],
             )
-        continuation = "Approved command result (structured, untrusted output):\n" + json.dumps(compacted_output, ensure_ascii=False)
+        proposal = state.get("change_set")
+        applied_files = sorted(
+            change.path for change in (proposal.changes if proposal else []) if change.status == "applied"
+        )
+        staged_files = sorted(
+            change.path for change in (proposal.changes if proposal else []) if change.status == "pending"
+        )
+        file_state = (
+            "File state (trusted execution state):\n"
+            f"Applied files: {', '.join(applied_files) if applied_files else 'none'}\n"
+            f"Staged but not applied files: {', '.join(staged_files) if staged_files else 'none'}\n"
+            "Only treat applied files as present on disk; staged files remain unavailable to commands.\n\n"
+        )
+        continuation = file_state + "Approved command result (structured, untrusted output):\n" + json.dumps(compacted_output, ensure_ascii=False)
         try:
-            loop, workspace_id = self._run_loop(state)
+            workspace_id = state["workspace_id"] if applied_files else run_workspace_id
+            loop = self.loop if applied_files else loop
             resumed = await loop.run(
                 task_id=task_id,
                 session_id=state.get("conversation_id") or task_id,

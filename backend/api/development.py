@@ -2473,12 +2473,18 @@ async def approve_agent(task_id: str, payload: ChangeDecisionRequest, request: R
             debugging["correction_history"][-1]["application_state"] = "applied"
             debugging["stage"] = "correcting"
     state["debugging"] = debugging
-    state["status"] = "pending_approval" if pending else "applied"
+    command_waiting = state.get("pending_command") is not None
+    state["status"] = "pending_approval" if pending else "pending_command" if command_waiting else "applied"
     state["change_status"] = "partially_applied" if pending else "applied"
     state["verification_status"] = "stale" if state.get("verification_status") == "verified" else "pending"
     state["execution_status"] = "completed"
     state["progress"] = [*state.get("progress", []), "Applying approved changes"]
-    if not pending:
+    if pending:
+        state["progress"].append("More file approvals are required before the command can run")
+    elif command_waiting:
+        state["execution_status"] = "waiting"
+        state["progress"].append("Approved files applied; command approval required")
+    else:
         state["progress"].append("Completed")
     request.app.state.agent_service.persist(task_id)
     return request.app.state.agent_service._response(task_id)

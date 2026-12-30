@@ -4,6 +4,7 @@ import json
 import pytest
 
 from backend.core.config import Settings, get_model_catalog
+from backend.core.exceptions import FrameworkError
 from backend.core.schemas import ModelResponse, ProviderRequest, ProviderResponse, TokenUsage
 from backend.providers.base_provider import BaseProvider
 from backend.providers.mock_provider import MockProvider
@@ -11,6 +12,7 @@ from backend.providers.model_gateway import ModelGateway
 from backend.services.agent_loop import AgentLoop, MAX_PROMPT_CHARS, MAX_STEPS
 from backend.services.agent_service import AgentService
 from backend.services.agent_task_store import AgentTaskStore
+from backend.services.checkpoint_service import CheckpointService
 from backend.services.edit_service import EditService
 from backend.services.run_store import RunStore
 from backend.services.workspace_service import WorkspaceService
@@ -385,16 +387,85 @@ async def test_agent_stages_changes_and_pauses_for_explicit_command_approval(tmp
     service = agent_service_for(tmp_path, gateway, workspace)
     started = await service.start("command-agent", workspace_id, "Update and validate", "")
     assert started.status == "running"
-    result = await wait_for_status(service, "command-agent", "pending_command")
+    result = await wait_for_status(service, "command-agent", "pending_approval")
     assert result.pending_command is not None
     assert result.pending_command.command == ["python", "main.py"]
     assert result.changes is not None
     assert file_path.read_text(encoding="utf-8") == original
 
+    with pytest.raises(FrameworkError, match="Approve the staged files"):
+        await service.approve_command("command-agent")
+
+    proposal = service.tasks["command-agent"]["change_set"]
+    checkpoint = CheckpointService(workspace, tmp_path / "checkpoints.json")
+    checkpoint.apply(workspace_id, proposal.changes, task_id="command-agent")
+    for change in proposal.changes:
+        change.status = "applied"
+    proposal.status = "applied"
+    service.tasks["command-agent"]["status"] = "pending_command"
+    service.persist("command-agent")
+
     approved = await service.approve_command("command-agent")
-    assert approved.status == "pending_approval"
     assert approved.command_result is not None
-    assert "before" in approved.command_result.stdout
+    assert "after" in approved.command_result.stdout
+
+
+@pytest.mark.asyncio
+async def test_scripted_model_command_runs_only_after_staged_files_are_applied(tmp_path):
+    file_path = tmp_path / "main.py"
+    file_path.write_text("print('before')\n", encoding="utf-8")
+    gateway, provider = gateway_for([
+        {"tool_calls": [
+            tool_call("edit-1", "edit_file", {"path": "main.py", "old_str": "before", "new_str": "after"}),
+            tool_call("run-1", "run_command", {"command": ["python", "main.py"]}),
+        ]},
+        {"content": "Validation passed."},
+    ])
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    store = RunStore(tmp_path / "runs.sqlite3")
+    loop = AgentLoop(gateway, workspace, EditService(gateway, workspace), run_store=store)
+
+    first = await loop.run(
+        task_id="staged-command-order",
+        workspace_id=workspace_id,
+        task="Update and validate main.py",
+        context="",
+        progress=[],
+        is_cancelled=lambda: False,
+    )
+    assert first.pending_command is not None
+    assert first.change_set is not None
+    assert file_path.read_text(encoding="utf-8") == "print('before')\n"
+
+    checkpoint = CheckpointService(workspace, tmp_path / "checkpoints.json")
+    checkpoint.apply(workspace_id, first.change_set.changes, task_id="staged-command-order")
+    command_result = await loop.command_service.run(workspace_id, first.pending_command)
+    assert command_result.exit_code == 0
+    assert command_result.stdout.strip() == "after"
+
+    persisted = [item["message"] for item in store.messages("staged-command-order")]
+    resumed = await loop.run(
+        task_id="staged-command-order",
+        workspace_id=workspace_id,
+        task="Update and validate main.py",
+        context="",
+        progress=[],
+        is_cancelled=lambda: False,
+        initial_messages=persisted,
+        initial_messages_complete=True,
+        continuation=(
+            "File state (trusted execution state):\n"
+            "Applied files: main.py\n"
+            "Staged but not applied files: none\n"
+            "Only applied files are present on disk; staged files remain unavailable to commands.\n"
+            "Approved command result:\n"
+            + json.dumps(command_result.model_dump(mode="json"))
+        ),
+    )
+    assert resumed.summary == "Validation passed."
+    assert "Applied files: main.py" in provider.calls[1].messages[-1]["content"]
+    assert "Staged but not applied files: none" in provider.calls[1].messages[-1]["content"]
 
 
 class BlockingProvider(BaseProvider):

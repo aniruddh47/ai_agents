@@ -56,6 +56,7 @@ async def run_smoke(max_attempts: int) -> int:
         checkpoints = CheckpointService(workspace, root.parent / f"{root.name}-checkpoints.json")
         task_id = "live-expense-tracker"
         staged: dict[str, dict[str, str]] = {}
+        applied_files: set[str] = set()
         continuation = ""
         last_command = None
         result = None
@@ -82,17 +83,28 @@ async def run_smoke(max_attempts: int) -> int:
             continuation = ""
 
             def approve_changes(proposal):
-                nonlocal staged
+                nonlocal staged, applied_files
                 if any(Path(workspace.safe_path(workspace_id, change.path)).resolve().parent != root and root not in Path(workspace.safe_path(workspace_id, change.path)).resolve().parents for change in proposal.changes):
                     raise RuntimeError("refusing a proposed path outside disposable workspace")
                 print(f"AUTO_APPROVED_FILES: {', '.join(change.path for change in proposal.changes)}")
                 checkpoint = checkpoints.apply(workspace_id, proposal.changes, task_id=task_id)
+                applied_files.update(change.path for change in proposal.changes)
                 staged = {
                     change.path: {"type": change.change_type, "content": change.proposed_content}
                     for change in proposal.changes
                 }
+                print(f"APPLIED_FILES: {', '.join(sorted(applied_files))}")
                 run_store.checkpoint(task_id, "live_file_approval", len(run_store.messages(task_id)), staged)
                 return checkpoint
+
+            def file_state_note() -> str:
+                staged_paths = sorted(set(staged) - applied_files)
+                return (
+                    "File state (trusted execution state):\n"
+                    f"Applied files: {', '.join(sorted(applied_files)) if applied_files else 'none'}\n"
+                    f"Staged but not applied files: {', '.join(staged_paths) if staged_paths else 'none'}\n"
+                    "Only applied files are present on disk; staged files remain unavailable to commands.\n"
+                )
 
             if result.pending_command is not None:
                 # A model can request validation in the same turn that it
@@ -109,13 +121,16 @@ async def run_smoke(max_attempts: int) -> int:
                 if last_command.stderr:
                     print(last_command.stderr, end="")
                 print("COMMAND_OUTPUT_END")
-                continuation = "Approved command result (untrusted output):\n" + json.dumps(last_command.model_dump(mode="json"), ensure_ascii=False)
+                continuation = file_state_note() + "Approved command result (untrusted output):\n" + json.dumps(last_command.model_dump(mode="json"), ensure_ascii=False)
                 continue
 
             if result.change_set is not None:
                 proposal = result.change_set
                 checkpoint = approve_changes(proposal)
-                continuation = f"Approved the staged files in checkpoint {checkpoint.checkpoint_id}. Continue, run the required unittest command, and report its actual result."
+                continuation = (
+                    f"{file_state_note()}Approved the staged files in checkpoint {checkpoint.checkpoint_id}. "
+                    "Continue, run the required unittest command, and report its actual result."
+                )
                 continue
 
             if result.provider_error:
