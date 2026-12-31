@@ -657,16 +657,19 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       await this.preview.closeProposal(proposal.change_set_id);
       const testingWorkflow = this.testingWorkflows.get(proposal.task_id);
       if (testingWorkflow) {
-        const report = await this.client.runAutonomousTests(testingWorkflow);
-        this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
-        if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
-          const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
-          if (correction.proposal) {
-            this.proposals.set(correction.proposal.task_id, correction.proposal);
-            this.testingWorkflows.set(correction.proposal.task_id, testingWorkflow);
-            this.post({ type: "proposal", proposal: correction.proposal });
-          } else if (correction.message) {
-            this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        const allApplied = result.changes.every((item) => item.status === "applied");
+        if (allApplied) {
+          const report = await this.client.runAutonomousTests(testingWorkflow);
+          this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
+            const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
+            if (correction.proposal) {
+              this.proposals.set(correction.proposal.task_id, correction.proposal);
+              this.testingWorkflows.set(correction.proposal.task_id, testingWorkflow);
+              this.post({ type: "proposal", proposal: correction.proposal });
+            } else if (correction.message) {
+              this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+            }
           }
         }
     } else if (this.workspaceId) await this.proposeTests(affected, proposal.instruction);
@@ -696,22 +699,13 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       });
       if (testPlan.proposal) {
         // Generated tests are restricted by the backend to new test files.
-        // The user has already approved the source edit, so apply and execute
-        // this low-impact verification step without another interaction.
-        const applied = await this.client.decideEdit(testPlan.proposal.task_id, "apply", testPlan.proposal);
-        if (!('changes' in applied)) throw new Error("The generated test proposal could not be applied.");
-        this.proposals.set(applied.task_id, applied);
-        const count = applied.changes.length;
-        this.post({ type: "assistant", content: `Generated ${count} test file${count === 1 ? "" : "s"}.`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
         if (testPlan.workflow_id) {
-          this.testingWorkflows.set(applied.task_id, testPlan.workflow_id);
-          const report = await this.client.runAutonomousTests(testPlan.workflow_id);
-          this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
-          if (["failed", "retry_limit_reached"].includes(String(report.status ?? "").toLowerCase())) {
-            const correction = await this.client.proposeAutonomousCorrection(testPlan.workflow_id, { model_profile: "auto" });
-            if (correction.proposal) { this.proposals.set(correction.proposal.task_id, correction.proposal); this.testingWorkflows.set(correction.proposal.task_id, testPlan.workflow_id); this.post({ type: "proposal", proposal: correction.proposal }); }
-          }
+          this.testingWorkflows.set(testPlan.proposal.task_id, testPlan.workflow_id);
         }
+        this.proposals.set(testPlan.proposal.task_id, testPlan.proposal);
+        const count = testPlan.proposal.changes.length;
+        this.post({ type: "assistant", content: `Generated ${count} test file${count === 1 ? "" : "s"}; awaiting explicit approval before applying or running them.`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        this.post({ type: "proposal", proposal: testPlan.proposal });
       } else if (testPlan.message) {
         this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
       }

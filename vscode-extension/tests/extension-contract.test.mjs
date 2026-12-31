@@ -77,6 +77,20 @@ test("test generation is available both after an approved edit and on demand", (
   assert.match(clientSource, /\/tests\/autonomous\/.*\/run/);
 });
 
+test("generated tests remain pending until explicit approval", () => {
+  const start = viewSource.indexOf("private async proposeTests");
+  const end = viewSource.indexOf("private async showHistory", start);
+  assert.ok(start >= 0 && end > start, "proposeTests must remain a distinct workflow");
+  const proposalWorkflow = viewSource.slice(start, end);
+  assert.doesNotMatch(proposalWorkflow, /decideEdit\([^\n]*["']apply["']/);
+  assert.doesNotMatch(proposalWorkflow, /runAutonomousTests\(/);
+  assert.match(proposalWorkflow, /this\.testingWorkflows\.set\(testPlan\.proposal\.task_id/);
+  assert.match(proposalWorkflow, /this\.post\(\{ type: "proposal", proposal: testPlan\.proposal \}\)/);
+  const approval = viewSource.slice(0, start);
+  assert.match(approval, /const allApplied = result\.changes\.every\(\(item\) => item\.status === "applied"\)/);
+  assert.match(approval, /if \(allApplied\) \{[\s\S]*runAutonomousTests\(/);
+});
+
 test("proposal cards have one heading, actionable dependencies, and a compact applied summary", () => {
   assert.match(appSource, /content: "", proposal/);
   assert.match(appSource, /<strong className="proposal-heading">\{heading\}<\/strong>/);
