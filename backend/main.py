@@ -46,14 +46,9 @@ from backend.services.autonomous_testing_service import AutonomousTestingService
 from backend.services.productivity_service import ProductivityService
 from backend.services.history_service import HistoryService
 from backend.services.memory_service import MemoryService
-from backend.services.agent_task_store import AgentTaskStore
-from backend.services.code_index_service import CodeIndexService
 from backend.services.diagnostics_service import DiagnosticsService
-from backend.services.memory_service import MemoryService
 from backend.services.optimization_metrics import OptimizationMetrics
 from backend.services.planning_service import PlanningService, PlanningStore
-from backend.services.postgres_database import PostgresDatabase
-from backend.services.postgres_services import PostgresCodeIndexService, PostgresMemoryService
 from backend.core.security import DEFAULT_ALLOWED_ORIGINS, LocalSessionMiddleware
 from backend.services.postgres_database import PostgresDatabase
 from backend.services.postgres_services import (

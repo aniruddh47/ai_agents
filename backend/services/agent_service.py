@@ -24,8 +24,6 @@ from backend.services.agent_supervisor import AgentWorkerSupervisor
 from backend.services.code_index_service import CodeIndexService
 from backend.services.edit_service import EditService
 from backend.services.memory_service import MemoryService
-from backend.services.agent_task_store import AgentTaskStore
-from backend.services.code_index_service import CodeIndexService
 from backend.services.workspace_service import WorkspaceService
 from backend.services.run_store import RunStore
 from backend.services.run_workspace import RunWorkspaceManager
@@ -70,7 +68,6 @@ class AgentService:
         self.tasks: dict[str, dict[str, Any]] = {}
         self.cancelled: set[str] = set()
         self._background: set[asyncio.Task] = set()
-        self.task_store = task_store or AgentTaskStore()
         self._restore_tasks()
 
     def _restore_tasks(self) -> None:
