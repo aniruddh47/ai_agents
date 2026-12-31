@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -368,6 +370,67 @@ async def test_exact_expense_tracker_prompt_runs_batches_then_approved_tests(tmp
     assert completed.steps[-1].status == "COMPLETED"
     assert completed.commands[-1].execution_state == "COMPLETED"
     assert "passed" in completed.commands[-1].stdout.lower() or "passed" in completed.commands[-1].stderr.lower()
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_command_waits_for_approval_then_resumes_with_output(tmp_path):
+    (tmp_path / "main.py").write_text("print('scripted command output')\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path), trusted=True)
+    plan = make_plan(workspace_id)
+    plan.plan_id = "agent-loop-command-plan"
+    plan.conversation_id = "agent-loop-command-conversation"
+    provider = MockProvider(
+        scripted_responses=[
+            {"tool_calls": [{"id": "run-1", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"command": [sys.executable, "main.py"]})}}]},
+            {"tool_calls": [{"id": "edit-1", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "main.py", "old_str": "scripted command output", "new_str": "continued after command output"})}}]},
+            {"tool_calls": [{"id": "finish-1", "type": "function", "function": {"name": "finish", "arguments": json.dumps({"summary": "Command output received and follow-up staged."})}}]},
+        ]
+    )
+    gateway = ModelGateway(provider, settings=Settings(model_provider="groq", model_max_retries=0))
+    run_store = RunStore(tmp_path / "agent-loop-runs.sqlite3")
+    edit = EditService(gateway, workspace)
+    loop = AgentLoop(gateway, workspace, edit, run_store=run_store)
+    store = AgentExecutionStore(tmp_path / "agent-loop-executions.sqlite3")
+    service = AgentExecutionService(
+        workspace,
+        FakeContext(),
+        FakePlanning(plan),
+        loop,
+        edit,
+        store,
+        execution_engine="agent_loop",
+    )
+
+    record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
+    waiting = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL")
+    assert len(waiting.commands) == 1
+    command = waiting.commands[0]
+    assert command.tool_id == "agent_loop_command"
+    assert command.approval_state == "PENDING"
+    assert command.execution_state == "NOT_STARTED"
+
+    await service.approve_command(
+        command.command_id,
+        CommandApprovalRequest(
+            workspace_id=workspace_id,
+            conversation_id=plan.conversation_id,
+            payload_hash=command.payload_hash,
+        ),
+    )
+    resumed = await wait_for(service, record.execution_id, "WAITING_FOR_APPROVAL", attempts=500)
+    assert resumed.commands[0].execution_state == "COMPLETED"
+    assert "scripted command output" in resumed.commands[0].stdout
+    assert resumed.steps[0].proposal_id
+    assert len(provider.calls) == 3
+    assert any(
+        "Approved AgentLoop command result" in str(item.get("content", ""))
+        for item in provider.calls[1].messages
+        if item.get("role") == "user"
+    )
+    messages = [item["message"] for item in run_store.messages(record.execution_id)]
+    assert any("Approved AgentLoop command result" in str(item.get("content", "")) for item in messages if item.get("role") == "user")
     service.close()
 
 

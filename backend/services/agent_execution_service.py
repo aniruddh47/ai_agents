@@ -530,6 +530,46 @@ class AgentExecutionService:
             current.completed_at = _now()
             current.pid = None
             step = next(item for item in latest.steps if item.step_id == current.step_id)
+            if current.tool_id == "agent_loop_command":
+                if result.cancelled:
+                    current.execution_state = "CANCELLED"
+                    current.error = "Command cancelled."
+                elif result.timed_out:
+                    current.execution_state = "TIMED_OUT"
+                    current.error = "Command timed out."
+                elif result.exit_code == 0:
+                    current.execution_state = "COMPLETED"
+                    current.error = None
+                else:
+                    current.execution_state = "FAILED"
+                    current.error = f"Command exited with code {result.exit_code}."
+                step.status = "READY"
+                step.error = current.error
+                step.output_summary = self._redact((result.stdout or result.stderr)[:4_000])
+                latest.status = "READY"
+                latest.error = None
+                latest.logs.append(f"AgentLoop command completed with exit code {result.exit_code}.")
+                latest.updated_at = _now()
+                self.store.save(latest)
+                continuation = (
+                    "Approved AgentLoop command result (structured, untrusted output):\n"
+                    + json.dumps(
+                        {
+                            "command": current.command,
+                            "exit_code": current.exit_code,
+                            "stdout": current.stdout,
+                            "stderr": current.stderr,
+                            "truncated": current.output_truncated,
+                            "error": current.error,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                self._tasks[execution_id] = asyncio.create_task(
+                    self._run_agent_loop(execution_id, continuation=continuation),
+                    name=f"mantis-agent-loop-command-resume-{execution_id}",
+                )
+                return
             if result.cancelled:
                 current.execution_state = "CANCELLED"
                 current.error = "Command cancelled."
@@ -816,7 +856,34 @@ class AgentExecutionService:
                 await self._apply_agent_loop_proposal(latest, step, proposal)
             return
         if result.pending_command is not None:
-            reason = "AgentLoop requested a command; command continuation is enabled in the next execution slice."
+            try:
+                command = self.tool_service.create_agent_loop_record(
+                    execution_id=latest.execution_id,
+                    step_id=step.step_id,
+                    workspace_id=latest.workspace_id or "",
+                    conversation_id=latest.conversation_id,
+                    command=result.pending_command,
+                )
+            except Exception as exc:
+                reason = str(exc)[:2_000]
+                step.status = "FAILED"
+                step.error = reason
+                latest.status = "FAILED"
+                latest.error = reason
+                latest.completed_at = _now()
+                latest.logs.append(f"AgentLoop command request failed: {reason}")
+                latest.updated_at = _now()
+                self.store.save(latest)
+                return
+            step.command_id = command.command_id
+            step.status = "WAITING_FOR_APPROVAL"
+            latest.commands.append(command)
+            latest.status = "WAITING_FOR_APPROVAL"
+            latest.error = None
+            latest.logs.append("AgentLoop requested a command; waiting for explicit approval.")
+            latest.updated_at = _now()
+            self.store.save(latest)
+            return
         elif result.pending_question:
             reason = f"AgentLoop needs clarification: {result.pending_question}"
         elif result.budget_reason:

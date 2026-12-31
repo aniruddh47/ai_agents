@@ -139,6 +139,33 @@ class ControlledToolService:
             payload_hash=payload_hash,
         )
 
+    def create_agent_loop_record(
+        self,
+        *,
+        execution_id: str,
+        step_id: str,
+        workspace_id: str,
+        conversation_id: str | None,
+        command: AgentCommand,
+    ) -> CommandRecord:
+        """Persist an AgentLoop command using the normal approval contract."""
+        validated = self.command_service.validate(workspace_id, command.command, command.timeout_seconds)
+        root = self.workspace_service.root_for(workspace_id)
+        return CommandRecord(
+            execution_id=execution_id,
+            step_id=step_id,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+            tool_id="agent_loop_command",
+            command=validated.command,
+            cwd=str(root),
+            expected_effects="Runs the allowlisted command requested by AgentLoop.",
+            risk=validated.risk,
+            can_modify_files=validated.can_modify_files,
+            timeout_seconds=validated.timeout_seconds,
+            payload_hash=validated.approval_key,
+        )
+
     def verify_record(self, record: CommandRecord, *, payload_hash: str, workspace_id: str, conversation_id: str | None) -> None:
         if record.workspace_id != workspace_id or record.conversation_id != conversation_id:
             raise ControlledToolError("Command does not belong to this workspace and conversation.", code="command_scope_mismatch")
@@ -149,10 +176,27 @@ class ControlledToolService:
             raise ControlledToolError("Trust this workspace before running development tools.", code="workspace_trust_required")
         if str(root) != record.cwd:
             raise ControlledToolError("Command working directory no longer matches the workspace.", code="workspace_mismatch")
+        if record.tool_id == "agent_loop_command":
+            validated = self.command_service.validate(workspace_id, record.command, record.timeout_seconds)
+            if validated.approval_key != record.payload_hash:
+                raise ControlledToolError("The AgentLoop command changed after it was requested.", code="command_payload_mismatch")
+            return
         self.spec(record.tool_id)
 
     async def run(self, record: CommandRecord) -> AgentCommandResult:
         self.workspace_service.root_for(record.workspace_id)
+        if record.tool_id == "agent_loop_command":
+            command = AgentCommand(
+                command=record.command,
+                cwd=record.cwd,
+                timeout_seconds=record.timeout_seconds,
+                approval_key=record.payload_hash,
+                risk=record.risk,
+                tool_id=record.tool_id,
+                expected_effects=record.expected_effects,
+                can_modify_files=record.can_modify_files,
+            )
+            return await self.command_service.run(record.workspace_id, command, request_id=record.command_id)
         if record.tool_id == "project_file_list":
             files = await __import__("asyncio").to_thread(self.workspace_service.list_files, record.workspace_id, max_files=5000, max_duration_seconds=5, max_total_bytes=20_000_000)
             output = "\n".join(item.path for item in files)
