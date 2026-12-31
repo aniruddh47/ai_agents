@@ -31,6 +31,7 @@ from backend.tools.repository import RepositoryTools
 from backend.services.error_policy import error_metadata
 from backend.services.debugging_service import DebuggingEngine
 from backend.services.tool_output_compression import compact_tool_output
+from backend.services.agent_result_handler import AgentResultHandler
 
 
 class AgentService:
@@ -63,6 +64,7 @@ class AgentService:
         self.code_index = code_index
         self.memory_service = memory_service
         self.debugging = DebuggingEngine()
+        self.result_handler = AgentResultHandler()
         # Kept compatible with the approve route: it reads status, workspace_id,
         # change_set, plan and progress from these state dicts.
         self.tasks: dict[str, dict[str, Any]] = {}
@@ -338,9 +340,11 @@ class AgentService:
             )
         except Exception as exc:
             if task_id not in self.cancelled:
-                state["status"] = "failed"
-                state["error"] = f"{getattr(exc, 'code', 'agent_failed')}: {exc}"
-                state.setdefault("errors_encountered", []).append({"message": str(exc)[:500], **error_metadata(exc, operation="model")})
+                decision = self.result_handler.handle(provider_error=exc)
+                state["status"] = decision.state
+                state["execution_status"] = "waiting" if decision.state.startswith("waiting") else decision.state
+                state["error"] = decision.reason
+                state.setdefault("errors_encountered", []).append({"message": decision.reason[:500], **error_metadata(exc, operation="model")})
                 state["remaining_blockers"] = [str(exc)[:500]]
                 progress.append("Failed")
                 self._persist(task_id)
@@ -465,6 +469,7 @@ class AgentService:
     def _store_result(self, task_id: str, result: Any) -> None:
         state = self.tasks[task_id]
         progress: list[str] = state["progress"]
+        decision = self.result_handler.handle(result)
         if task_id in self.cancelled or state.get("status") == "cancelled":
             return  # cancel() already set the final state
         state["plan"] = result.summary
@@ -473,11 +478,11 @@ class AgentService:
             state["read_hashes"] = result.read_hashes
         if result.checklist is not None:
             state["checklist"] = result.checklist
-        if result.provider_error and result.next_retry_at:
+        if decision.state == "waiting_for_provider":
             state["status"] = "waiting_for_provider"
             state["execution_status"] = "waiting"
-            state["error"] = result.provider_error
-            state["next_retry_at"] = result.next_retry_at
+            state["error"] = decision.reason
+            state["next_retry_at"] = decision.next_retry_at or result.next_retry_at
             progress.append("Waiting for provider")
             self._save(task_id)
             return
@@ -488,14 +493,14 @@ class AgentService:
         if result.change_set:
             state["modified_files"] = sorted({change.path for change in result.change_set.changes})
         state["completed_steps"] = [*state.get("completed_steps", []), "Agent loop completed"]
-        if result.budget_reason:
+        if decision.state == "failed":
             state["status"] = "failed"
             state["execution_status"] = "failed"
-            state["error"] = result.budget_reason
-            state.setdefault("errors_encountered", []).append({"message": result.budget_reason, "error_category": "tool_error", "retryable": False})
-            state["remaining_blockers"] = [result.budget_reason]
+            state["error"] = decision.reason
+            state.setdefault("errors_encountered", []).append({"message": decision.reason, "error_category": "tool_error", "retryable": False})
+            state["remaining_blockers"] = [decision.reason]
             progress.append("Run stopped by budget")
-        elif result.pending_question:
+        elif decision.state == "waiting_for_user":
             state["question"] = result.pending_question
             state["options"] = result.pending_options or []
             state["status"] = "awaiting_user"
@@ -503,7 +508,7 @@ class AgentService:
             progress.append("Waiting for clarification")
             self._persist(task_id)
             return
-        if result.pending_command:
+        if decision.state == "waiting_for_approval" and result.pending_command:
             state["pending_command"] = result.pending_command
             state["execution_status"] = "waiting"
             has_pending_changes = bool(

@@ -409,6 +409,7 @@ class ModelGateway:
                         usage=response.usage,
                         latency_ms=(perf_counter() - started) * 1000,
                         provider_metadata=response_metadata,
+                        stop_reason=response.stop_reason,
                     )
                 except Exception as exc:
                     normalized = classify_provider_error(exc)

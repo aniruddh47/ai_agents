@@ -44,6 +44,7 @@ class MockProvider(BaseProvider):
                 model=request.model_id,
                 tool_calls=list(scripted.get("tool_calls", [])),
                 usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                stop_reason=str(scripted.get("stop_reason")) if scripted.get("stop_reason") else None,
             )
         content = self.response_text
         if request.response_format and request.response_format.get("type") == "json_object":

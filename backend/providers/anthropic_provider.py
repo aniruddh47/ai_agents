@@ -215,6 +215,7 @@ class AnthropicProvider(BaseProvider):
             tool_calls=tool_calls,
             raw=payload,
             provider_metadata=provider_metadata or {},
+            stop_reason=str(payload.get("stop_reason")) if payload.get("stop_reason") else None,
         )
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:

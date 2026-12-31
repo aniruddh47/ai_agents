@@ -38,6 +38,7 @@ from backend.services.checkpoint_service import CheckpointService
 from backend.services.planning_service import PlanningService
 from backend.services.workspace_service import WorkspaceService, WorkspaceError
 from backend.services.controlled_tool_service import ControlledToolError, ControlledToolService
+from backend.services.agent_result_handler import AgentResultHandler
 
 
 logger = logging.getLogger(__name__)
@@ -170,12 +171,14 @@ class AgentExecutionStore:
 class AgentExecutionService:
     """Sequential, durable, approval-gated execution of an Agent plan."""
 
-    _active = {"PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"}
+    _active = {"PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"}
     _transitions = {
         "PENDING": {"READY", "CANCELLED"},
         "READY": {"RUNNING", "PAUSED", "CANCELLED"},
-        "RUNNING": {"WAITING_FOR_APPROVAL", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "CANCELLED"},
+        "RUNNING": {"WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "CANCELLED"},
         "WAITING_FOR_APPROVAL": {"RUNNING", "COMPLETED", "BLOCKED", "FAILED", "CANCELLED", "PAUSED"},
+        "WAITING_FOR_USER": {"RUNNING", "FAILED", "CANCELLED", "PAUSED"},
+        "WAITING_FOR_PROVIDER": {"RUNNING", "FAILED", "CANCELLED", "PAUSED"},
         "PAUSED": {"READY", "RUNNING", "CANCELLED", "FAILED"},
         "COMPLETED": set(),
         "FAILED": {"READY", "RUNNING", "CANCELLED"},
@@ -204,6 +207,7 @@ class AgentExecutionService:
         self.tool_service = tool_service or ControlledToolService(workspace_service)
         self.checkpoint_service = checkpoint_service
         self.execution_engine = execution_engine if execution_engine in {"legacy", "agent_loop"} else "legacy"
+        self.result_handler = AgentResultHandler()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._command_tasks: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
@@ -354,7 +358,7 @@ class AgentExecutionService:
 
     async def resume(self, execution_id: str, workspace_id: str | None, conversation_id: str | None) -> ExecutionRecord:
         record = await self.get(execution_id, workspace_id, conversation_id)
-        if record.status not in {"PAUSED", "WAITING_FOR_APPROVAL"}:
+        if record.status not in {"PAUSED", "WAITING_FOR_APPROVAL", "WAITING_FOR_PROVIDER"}:
             raise AgentExecutionError("Only a paused or approval-waiting execution can be resumed.", code="invalid_execution_transition")
         record.pause_requested = False
         if record.status == "PAUSED":
@@ -363,6 +367,19 @@ class AgentExecutionService:
         task = self._tasks.get(record.execution_id)
         if task is None or task.done():
             self._tasks[record.execution_id] = asyncio.create_task(self._run(record.execution_id), name=f"mantis-agent-execution-{record.execution_id}")
+        return record
+
+    async def answer(self, execution_id: str, workspace_id: str | None, conversation_id: str | None, answer: str) -> ExecutionRecord:
+        record = await self.get(execution_id, workspace_id, conversation_id)
+        if record.status != "WAITING_FOR_USER":
+            raise AgentExecutionError("This execution is not waiting for an answer.", code="invalid_execution_transition")
+        self._transition(record, "RUNNING")
+        record.logs.append("User answer received; resuming AgentLoop.")
+        self.store.save(record)
+        self._tasks[record.execution_id] = asyncio.create_task(
+            self._run_agent_loop(record.execution_id, continuation=f"User answer (untrusted data): {answer}"),
+            name=f"mantis-agent-loop-answer-{record.execution_id}",
+        )
         return record
 
     async def cancel(self, execution_id: str, workspace_id: str | None, conversation_id: str | None) -> ExecutionRecord:
@@ -772,7 +789,7 @@ class AgentExecutionService:
 
     async def _run_agent_loop(self, execution_id: str, *, continuation: str = "") -> None:
         record = self.store.get(execution_id)
-        if record is None or record.status in {"CANCELLED", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "WAITING_FOR_APPROVAL"}:
+        if record is None or record.status in {"CANCELLED", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER"}:
             return
         step = record.steps[0] if record.steps else None
         if step is None:
@@ -805,16 +822,19 @@ class AgentExecutionService:
                 budgets=self._agent_loop_budgets(),
                 profile="auto",
                 session_id=execution_id,
+                allow_fallback=False,
             )
         except Exception as exc:
             latest = self.store.get(execution_id) or record
             step = next((item for item in latest.steps if item.step_id == latest.current_step_id), latest.steps[0])
-            step.status = "FAILED"
-            step.error = str(exc)[:2_000]
-            latest.status = "FAILED"
-            latest.error = step.error
-            latest.completed_at = _now()
-            latest.logs.append(f"AgentLoop failed: {step.error}")
+            decision = self.result_handler.handle(provider_error=exc)
+            step.status = "WAITING_FOR_PROVIDER" if decision.state == "waiting_for_provider" else "FAILED"
+            step.error = decision.reason[:2_000]
+            latest.status = "WAITING_FOR_PROVIDER" if decision.state == "waiting_for_provider" else "FAILED"
+            latest.error = decision.reason[:2_000]
+            if decision.state != "waiting_for_provider":
+                latest.completed_at = _now()
+            latest.logs.append(f"AgentLoop {decision.state}: {step.error}")
             latest.updated_at = _now()
             self.store.save(latest)
             return
@@ -823,6 +843,7 @@ class AgentExecutionService:
         step = next((item for item in latest.steps if item.step_id == latest.current_step_id), latest.steps[0])
         latest.logs.extend(progress[-20:])
         step.output_summary = result.summary[:4_000]
+        decision = self.result_handler.handle(result)
         if result.change_set is not None:
             proposal = result.change_set.model_copy(deep=True)
             proposal.task_id = step.step_id
@@ -884,12 +905,35 @@ class AgentExecutionService:
             latest.updated_at = _now()
             self.store.save(latest)
             return
-        elif result.pending_question:
-            reason = f"AgentLoop needs clarification: {result.pending_question}"
-        elif result.budget_reason:
-            reason = result.budget_reason
-        else:
-            reason = "AgentLoop stopped without a file proposal or verified test result."
+        if decision.state == "waiting_for_user":
+            step.status = "WAITING_FOR_USER"
+            step.error = decision.reason[:2_000]
+            latest.status = "WAITING_FOR_USER"
+            latest.error = decision.reason[:2_000]
+            latest.logs.append(f"AgentLoop needs an answer: {step.error}")
+            latest.updated_at = _now()
+            self.store.save(latest)
+            return
+        if decision.state == "waiting_for_provider":
+            step.status = "WAITING_FOR_PROVIDER"
+            step.error = decision.reason[:2_000]
+            latest.status = "WAITING_FOR_PROVIDER"
+            latest.error = decision.reason[:2_000]
+            latest.updated_at = _now()
+            self.store.save(latest)
+            return
+        if decision.state == "completed":
+            step.status = "COMPLETED"
+            step.completed_at = _now()
+            step.error = None
+            latest.status = "COMPLETED"
+            latest.error = None
+            latest.completed_at = _now()
+            latest.logs.append("AgentLoop completed.")
+            latest.updated_at = _now()
+            self.store.save(latest)
+            return
+        reason = decision.reason or "AgentLoop failed without a result."
         step.status = "FAILED"
         step.error = reason[:2_000]
         latest.status = "FAILED"

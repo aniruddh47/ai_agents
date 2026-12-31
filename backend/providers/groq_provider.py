@@ -129,6 +129,7 @@ class GroqProvider(BaseProvider):
             tool_calls=tool_calls,
             raw=response,
             provider_metadata=self._rate_limit_metadata(response),
+            stop_reason=str(getattr(choice, "finish_reason", None)) if getattr(choice, "finish_reason", None) else None,
         )
 
     async def list_models(self) -> list[str]:

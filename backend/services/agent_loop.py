@@ -252,6 +252,7 @@ class LoopResult:
     next_retry_at: float | None = None
     read_hashes: dict[str, str] | None = None
     provider_metadata: dict[str, Any] | None = None
+    stop_reason: str | None = None
 
 
 class AgentLoop:
@@ -332,7 +333,9 @@ class AgentLoop:
             if self.run_store is not None:
                 self.run_store.record_message(task_id, "user", continuation_message)
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        cost_usd = 0.0
         model_used = ""
+        last_stop_reason: str | None = None
         provider_metadata: dict[str, Any] = {}
         calls = 0
         tool_call_count = 0
@@ -345,6 +348,7 @@ class AgentLoop:
         step_limit = max(1, min(int(limits.get("max_steps", MAX_STEPS)), MAX_STEPS))
         max_wall_time = float(limits.get("max_wall_time_seconds", 300))
         max_tokens = int(limits.get("max_tokens", 0))
+        max_cost = float(limits["max_cost_usd"]) if "max_cost_usd" in limits and limits.get("max_cost_usd") is not None else None
         max_tool_calls = max(1, min(int(limits.get("max_tool_calls", 30)), 30))
         max_repeated_failures = max(1, int(limits.get("max_repeated_failures", 2)))
         budget_reason: str | None = None
@@ -357,6 +361,9 @@ class AgentLoop:
                 return LoopResult("Cancelled", None, model_used, cancelled=True)
             if perf_counter() - started > max_wall_time:
                 budget_reason = f"Maximum wall time exceeded ({max_wall_time:g}s)."
+                break
+            if max_cost is not None and cost_usd >= max_cost:
+                budget_reason = f"Maximum cost budget exceeded ({max_cost:g} USD)."
                 break
             if step == step_limit - 2:
                 messages.append(
@@ -386,7 +393,7 @@ class AgentLoop:
                     ),
                 )
             except ProviderError as exc:
-                if exc.code == "waiting_for_provider" or (
+                if exc.code == "waiting_for_provider" or getattr(exc, "category", "") == "usage_limit" or (
                     getattr(exc, "category", "") == "rate_limited"
                     and (getattr(exc, "retry_after_seconds", 0) or 0) > 60
                 ):
@@ -399,7 +406,7 @@ class AgentLoop:
                         "Waiting for provider before retrying.",
                         self._build_change_set(task_id, workspace_id, task, summary, staged, model_used, usage, calls, started, progress),
                         model_used,
-                        provider_error=str(exc),
+                        provider_error=f"{getattr(exc, 'category', 'provider_error')}: {exc}",
                         next_retry_at=retry_at,
                         usage=usage,
                         latency_ms=(perf_counter() - started) * 1000,
@@ -407,24 +414,28 @@ class AgentLoop:
                         tool_calls=tool_call_count,
                         checklist=checklist,
                         read_hashes=read_hashes,
-                        provider_metadata=provider_metadata,
+                        provider_metadata={**provider_metadata, "error_category": getattr(exc, "category", "provider_error")},
                     )
                 raise
             calls += 1
             model_used = response.model_used
+            last_stop_reason = response.stop_reason
             provider_metadata = dict(response.provider_metadata)
             for key, value in response.usage.model_dump().items():
                 usage[key] = usage.get(key, 0) + int(value or 0)
-            if max_tokens and usage["total_tokens"] > max_tokens:
-                budget_reason = f"Maximum token budget exceeded ({max_tokens})."
-                break
-
+            try:
+                cost_usd += float(response.provider_metadata.get("cost_usd", 0) or 0)
+            except (TypeError, ValueError):
+                pass
             assistant: dict[str, Any] = {"role": "assistant", "content": response.content or ""}
             if response.tool_calls:
                 assistant["tool_calls"] = response.tool_calls
             messages.append(assistant)
             if self.run_store is not None:
                 self.run_store.record_message(task_id, "assistant", assistant)
+
+            if max_tokens and usage["total_tokens"] > max_tokens:
+                budget_reason = f"Maximum token budget exceeded ({max_tokens})."
 
             if not response.tool_calls:
                 summary = (response.content or "").strip()
@@ -571,6 +582,7 @@ class AgentLoop:
             budget_reason=budget_reason,
             read_hashes=read_hashes,
             provider_metadata=provider_metadata,
+            stop_reason=last_stop_reason,
         )
 
     # ------------------------------------------------------------------ tools

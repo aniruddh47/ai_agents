@@ -69,6 +69,7 @@ from backend.agents.development.schemas import (
     ExecutionRecord,
     ExecutionStartRequest,
     ExecutionControlRequest,
+    ExecutionAnswerRequest,
     ExecutionRetryRequest,
     CommandRecord,
     CommandRequestPayload,
@@ -591,6 +592,17 @@ async def resume_agent_execution(execution_id: str, payload: ExecutionControlReq
 @router.post("/executions/{execution_id}/cancel", response_model=ExecutionRecord)
 async def cancel_agent_execution(execution_id: str, payload: ExecutionControlRequest, request: Request) -> ExecutionRecord:
     return await _execution_control(request, execution_id, payload, "cancel")
+
+
+@router.post("/executions/{execution_id}/answer", response_model=ExecutionRecord)
+async def answer_agent_execution(execution_id: str, payload: ExecutionAnswerRequest, request: Request) -> ExecutionRecord:
+    try:
+        return await request.app.state.agent_execution_service.answer(
+            execution_id, payload.workspace_id, payload.conversation_id, payload.answer
+        )
+    except FrameworkError as exc:
+        _raise_http(exc)
+    raise AssertionError("unreachable")
 
 
 @router.post("/executions/{execution_id}/retry", response_model=ExecutionRecord)

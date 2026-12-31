@@ -570,7 +570,7 @@ class PlanningDecisionRequest(BaseModel):
 # describe orchestration state only; they do not authorize filesystem or shell
 # access.  File mutations continue to flow through ChangeSet/EditService.
 ExecutionStatus = Literal[
-    "PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "COMPLETED",
+    "PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "COMPLETED",
     "FAILED", "BLOCKED", "PAUSED", "CANCELLED",
 ]
 ExecutionStepStatus = ExecutionStatus
@@ -633,6 +633,10 @@ class ExecutionStartRequest(BaseModel):
 class ExecutionControlRequest(BaseModel):
     workspace_id: str | None = Field(default=None, max_length=128)
     conversation_id: str | None = Field(default=None, max_length=128)
+
+
+class ExecutionAnswerRequest(ExecutionControlRequest):
+    answer: str = Field(min_length=1, max_length=10_000)
 
 
 class ExecutionRetryRequest(ExecutionControlRequest):
