@@ -9,11 +9,13 @@ provider.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ from backend.core.config import Settings
 from backend.main import create_app
 from backend.providers.model_gateway import ModelGateway
 from backend.providers.mock_provider import MockProvider
+from backend.services.run_store import RunStore
 
 
 def compact(value: Any) -> str:
@@ -39,7 +42,7 @@ def compact(value: Any) -> str:
 
 
 class ScenarioRun:
-    def __init__(self, mode: str, root: Path, *, scripted_responses: list[dict[str, Any] | Exception] | None = None, response_text: str = "Mock response"):
+    def __init__(self, mode: str, root: Path, *, scripted_responses: list[dict[str, Any] | Exception] | None = None, response_text: str = "Mock response", execution_engine: str | None = None, provider: MockProvider | None = None):
         self.mode = mode
         self.root = root
         self.logs: list[str] = []
@@ -49,6 +52,8 @@ class ScenarioRun:
         self.conversation_id: str | None = None
         self.scripted_responses = scripted_responses
         self.response_text = response_text
+        self.execution_engine = execution_engine
+        self.provider = provider
 
     def start(self, *, databases: Path | None = None) -> TestClient:
         databases = databases or self.root / ".db"
@@ -58,8 +63,9 @@ class ScenarioRun:
                 anthropic_live_calls_enabled=False,
                 allow_paid_models=False,
                 anthropic_cross_provider_fallback=False,
+                **({"agent_execution_engine": self.execution_engine} if self.execution_engine else {}),
             )
-            gateway = ModelGateway(MockProvider(response_text=self.response_text, scripted_responses=self.scripted_responses), settings=settings)
+            gateway = ModelGateway(self.provider or MockProvider(response_text=self.response_text, scripted_responses=self.scripted_responses), settings=settings)
         else:
             settings = Settings()
             gateway = None
@@ -118,11 +124,11 @@ class ScenarioRun:
         self.conversation_id = response.json()["conversation_id"]
         return self.conversation_id
 
-    def poll(self, path: str, *, terminal: set[str], timeout: float = 30) -> dict[str, Any]:
+    def poll(self, path: str, *, terminal: set[str], timeout: float = 30, params: dict[str, Any] | None = None) -> dict[str, Any]:
         deadline = time.time() + timeout
         last: dict[str, Any] = {}
         while time.time() < deadline:
-            response = self.call("GET", path)
+            response = self.call("GET", path, params=params)
             if response.status_code != 200:
                 return {"status": "http_error", "body": response.text}
             last = response.json()
@@ -335,14 +341,87 @@ def scenario_4(mode: str, base: Path) -> tuple[bool, list[str]]:
             second.stop()
 
 
+class BlockingAgentLoopProvider(MockProvider):
+    """Block the first AgentLoop model call so restart happens mid-execution."""
+
+    def __init__(self, scripted_responses: list[dict[str, Any] | Exception]):
+        super().__init__(scripted_responses=scripted_responses)
+        self.entered = threading.Event()
+        self._blocked = False
+
+    async def complete(self, request):
+        is_agent_loop = any(
+            isinstance(message, dict)
+            and str(message.get("content", "")).startswith("Task:\n")
+            and "Planning only" not in str(message.get("content", ""))
+            for message in request.messages
+        )
+        if is_agent_loop and not self._blocked:
+            self._blocked = True
+            self.entered.set()
+            await asyncio.Future()
+        return await super().complete(request)
+
+
+def scenario_4_agent_loop(mode: str, base: Path) -> tuple[bool, list[str]]:
+    """AgentLoop restart parity: block a provider call, restart, then resume once."""
+    if mode != "offline":
+        return False, ["SCENARIO_RESULT: FAIL; S4_AGENT_LOOP requires offline scripted provider"]
+    root = base / "scenario-4-agent-loop"
+    root.mkdir()
+    (root / "test_smoke.py").write_text("def test_smoke():\n    assert True\n", encoding="utf-8")
+    databases = root / ".db"
+    finish = {"tool_calls": [{"id": "s4-finish", "type": "function", "function": {"name": "finish", "arguments": json.dumps({"summary": "Restarted and resumed."})}}]}
+    provider = BlockingAgentLoopProvider([finish])
+    first = ScenarioRun(mode, root, execution_engine="agent_loop", provider=provider)
+    second: ScenarioRun | None = None
+    try:
+        first.start(databases=databases)
+        first.conversation("AgentLoop restart and resume")
+        plan_response = first.call("POST", "/api/v1/development/planning", {
+            "task_id": "parity-s4-agent-loop-plan",
+            "workspace_id": first.workspace_id,
+            "conversation_id": first.conversation_id,
+            "request": "Run tests in this repository and verify the result.",
+        })
+        plan = plan_response.json()
+        decision = {"workspace_id": first.workspace_id, "conversation_id": first.conversation_id, "revision": plan["revision"], "content_hash": plan["content_hash"]}
+        approved = first.call("POST", f"/api/v1/development/planning/{plan['plan_id']}/approve", decision)
+        execution = first.call("POST", f"/api/v1/development/planning/{plan['plan_id']}/execute", decision)
+        execution_id = execution.json().get("execution_id") if execution.status_code == 200 else None
+        blocked = bool(execution_id and provider.entered.wait(5))
+        first.stop()
+
+        second = ScenarioRun(mode, root, execution_engine="agent_loop", scripted_responses=[finish])
+        second.start(databases=databases)
+        state_response = second.call("GET", f"/api/v1/development/executions/{execution_id}", params={"workspace_id": second.workspace_id, "conversation_id": first.conversation_id}) if execution_id else None
+        paused = state_response.json() if state_response and state_response.status_code == 200 else {}
+        resumed_response = second.call("POST", f"/api/v1/development/executions/{execution_id}/resume", {"workspace_id": second.workspace_id, "conversation_id": first.conversation_id}) if paused.get("status") == "PAUSED" else None
+        final = second.poll(f"/api/v1/development/executions/{execution_id}", terminal={"COMPLETED", "FAILED", "BLOCKED", "CANCELLED"}, params={"workspace_id": second.workspace_id, "conversation_id": first.conversation_id}) if resumed_response and resumed_response.status_code == 200 else {}
+        messages = RunStore(databases / "runs.sqlite3").messages(execution_id) if execution_id else []
+        finish_assistant_calls = sum(1 for item in messages if item.get("role") == "assistant" for call in item.get("message", {}).get("tool_calls", []) if call.get("function", {}).get("name") == "finish")
+        finish_results = sum(1 for item in messages if item.get("role") == "tool" and item.get("message", {}).get("tool_call_id") == "s4-finish")
+        passed = bool(approved.status_code == 200 and execution.status_code == 200 and blocked and paused.get("status") == "PAUSED" and resumed_response and resumed_response.status_code == 200 and final.get("status") == "COMPLETED" and finish_assistant_calls == 1 and finish_results == 1)
+        second.logs.append(f"SCENARIO_RESULT: {'PASS' if passed else 'FAIL'}; restart_status={paused.get('status')}; resumed={bool(resumed_response and resumed_response.status_code == 200)}; final_status={final.get('status')}; finish_calls={finish_assistant_calls}; finish_results={finish_results}")
+        return passed, first.logs + second.logs
+    except Exception as exc:
+        logs = first.logs + (second.logs if second else [])
+        logs.append(f"SCENARIO_RESULT: FAIL; exception={type(exc).__name__}: {exc}")
+        return False, logs
+    finally:
+        first.stop()
+        if second:
+            second.stop()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("offline", "live"), required=True)
-    parser.add_argument("--only", choices=("S1", "S2", "S3", "S4"), action="append")
+    parser.add_argument("--only", choices=("S1", "S2", "S3", "S4", "S4_AGENT_LOOP"), action="append")
     parser.add_argument("--summary-only", action="store_true", help="Print scenario evidence and results without request payload dumps")
     args = parser.parse_args()
     base = Path(tempfile.mkdtemp(prefix=f"mantis-parity-{args.mode}-"))
-    scenarios = [("S1", scenario_1), ("S2", scenario_2), ("S3", scenario_3), ("S4", scenario_4)]
+    scenarios = [("S1", scenario_1), ("S2", scenario_2), ("S3", scenario_3), ("S4", scenario_4), ("S4_AGENT_LOOP", scenario_4_agent_loop)]
     results: list[bool] = []
     previous_fallback_flag = os.environ.get("MANTIS_EVAL_DISABLE_MOCK_FALLBACK")
     previous_path = os.environ.get("PATH", "")
