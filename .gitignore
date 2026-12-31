@@ -237,6 +237,10 @@ benchmarks/.tmp/
 .runtime/
 runtime-logs/
 
+# Local runtime state and linked worktrees
+.managed-localappdata/
+.worktrees/
+
 # Ruff stuff:
 .ruff_cache/
 
