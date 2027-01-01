@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, TestWorkflowCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, ExecutionSummaryCard, TestWorkflowCard } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -151,6 +151,28 @@ test("Agent execution card renders persisted step state and controlled actions",
   assert.match(html, /Tool approval/);
   assert.match(html, /npm test/);
   assert.match(html, /Approve/);
+});
+
+test("Execution summary reports applied files and never labels a running step completed", () => {
+  const execution = {
+    execution_id: "execution-summary", plan_id: "plan-ui", execution_engine: "agent_loop", status: "COMPLETED", current_step_id: "step-1", retry_count: 0, logs: [],
+    steps: [{ step_id: "step-1", title: "Write files", status: "RUNNING", output_summary: "", affected_files: ["src/app.py"] }],
+  };
+  const proposal = {
+    change_set_id: "proposal-summary", task_id: "task-summary", workspace_id: "workspace", request_id: "execution-summary", instruction: "Write files", summary: "Applied", status: "applied",
+    changes: [{ path: "src/app.py", change_type: "modify", additions: 3, deletions: 1, depends_on: [], status: "applied", validation_status: "valid", validation_errors: [] }],
+  };
+  const html = renderToStaticMarkup(React.createElement(ExecutionCard, { execution }));
+  assert.match(html, /RUNNING/);
+  assert.doesNotMatch(html, /<span class="plan-status[^>]*>COMPLETED/);
+  const summary = renderToStaticMarkup(React.createElement(ExecutionSummaryCard, { execution: { ...execution, status: "FAILED", steps: [{ ...execution.steps[0], status: "FAILED" }] }, proposals: [proposal] }));
+  assert.match(summary, /Execution summary/);
+  assert.match(summary, /src\/app\.py/);
+  assert.match(summary, /\+3/);
+  assert.match(summary, /−1/);
+  assert.match(summary, /Open diff/);
+  assert.match(summary, /Undo/);
+  assert.match(summary, /no test command requested/);
 });
 
 test("Agent execution card gives provider waits a retry action", () => {
