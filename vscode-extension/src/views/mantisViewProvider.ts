@@ -828,6 +828,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.conversationId = conversationId;
     this.post({ type: "historyLoaded", conversation });
     await this.restoreProposalCards();
+    await this.restorePlans();
     await this.restoreTestWorkflows();
     if (this.usageRequested) await this.showUsage();
     this.reveal();
@@ -868,6 +869,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const conversation = await this.client.getConversation(this.conversationId);
     this.post({ type: "historyLoaded", conversation });
     await this.restoreProposalCards();
+    await this.restorePlans();
+    await this.restoreTestWorkflows();
     if (this.usageRequested) await this.showUsage();
     this.reveal();
   }

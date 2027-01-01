@@ -104,6 +104,15 @@ test("Stop button cancels the active host request instead of sending a no-op", (
   assert.match(appSource, /elapsedText/);
 });
 
+test("opening a saved conversation restores executions and test workflows", () => {
+  const start = viewSource.indexOf("private async openConversation");
+  const end = viewSource.indexOf("private async renameConversation", start);
+  const openConversation = viewSource.slice(start, end);
+  assert.match(openConversation, /await this\.restoreProposalCards\(\)/);
+  assert.match(openConversation, /await this\.restorePlans\(\)/);
+  assert.match(openConversation, /await this\.restoreTestWorkflows\(\)/);
+});
+
 test("proposal cards have one heading, actionable dependencies, and a compact applied summary", () => {
   assert.match(appSource, /content: "", proposal/);
   assert.match(appSource, /<strong className="proposal-heading">\{heading\}<\/strong>/);
