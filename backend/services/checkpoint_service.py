@@ -29,6 +29,15 @@ def _normalized_content_hash(value: str) -> str:
     return content_hash(value.replace("\r\n", "\n").replace("\r", "\n"))
 
 
+def _preserve_line_endings(original: str | None, proposed: str) -> str:
+    """Keep an existing file's newline convention while applying new text."""
+    if original is None:
+        return proposed
+    newline = "\r\n" if "\r\n" in original else "\n"
+    normalized = proposed.replace("\r\n", "\n").replace("\r", "\n")
+    return normalized.replace("\n", newline)
+
+
 @dataclass
 class CheckpointFile:
     path: str
@@ -233,6 +242,7 @@ class CheckpointService:
                 or (content_hash(current) != change.original_hash and _normalized_content_hash(current) != change.original_hash)
             ):
                 raise WorkspaceError(f"File changed since the proposal was generated: {change.path}", code="stale_change")
+            change.proposed_content = _preserve_line_endings(current, change.proposed_content)
             snapshots.append(
                 CheckpointFile(
                     path=change.path,
