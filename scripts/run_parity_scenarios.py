@@ -63,7 +63,7 @@ class ScenarioRun:
                 anthropic_live_calls_enabled=False,
                 allow_paid_models=False,
                 anthropic_cross_provider_fallback=False,
-                **({"agent_execution_engine": self.execution_engine} if self.execution_engine else {}),
+                **({"MANTIS_AGENT_EXECUTION_ENGINE": self.execution_engine} if self.execution_engine else {}),
             )
             gateway = ModelGateway(self.provider or MockProvider(response_text=self.response_text, scripted_responses=self.scripted_responses), settings=settings)
         else:
