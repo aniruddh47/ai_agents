@@ -168,7 +168,7 @@ def scenario_1(mode: str, base: Path) -> tuple[bool, list[str]]:
                 }],
             },
         ]
-    run = ScenarioRun(mode, root, scripted_responses=scripted_responses)
+    run = ScenarioRun(mode, root, scripted_responses=scripted_responses, execution_engine="legacy")
     try:
         run.start()
         run.conversation("Fix failing test")
@@ -208,7 +208,7 @@ def scenario_1(mode: str, base: Path) -> tuple[bool, list[str]]:
 def scenario_2(mode: str, base: Path) -> tuple[bool, list[str]]:
     root = base / "scenario-2"
     root.mkdir()
-    run = ScenarioRun(mode, root, response_text="The change created example.py with add(a, b) returning a + b.")
+    run = ScenarioRun(mode, root, response_text="The change created example.py with add(a, b) returning a + b.", execution_engine="legacy")
     try:
         run.start()
         run.conversation("Undo and explain")
@@ -257,7 +257,7 @@ def scenario_3(mode: str, base: Path) -> tuple[bool, list[str]]:
     (root / "src" / "app.py").write_text("def app():\n    return 'ok'\n", encoding="utf-8")
     (root / "tests" / "test_app.py").write_text("def test_app():\n    assert True\n", encoding="utf-8")
     (root / "pyproject.toml").write_text("[project]\nname = 'parity-fixture'\n", encoding="utf-8")
-    run = ScenarioRun(mode, root)
+    run = ScenarioRun(mode, root, execution_engine="legacy")
     try:
         run.start()
         run.conversation("Multi-file plan")
@@ -288,7 +288,7 @@ def scenario_4(mode: str, base: Path) -> tuple[bool, list[str]]:
     root.mkdir()
     (root / "test_smoke.py").write_text("def test_smoke():\n    assert True\n", encoding="utf-8")
     databases = root / ".db"
-    first = ScenarioRun(mode, root)
+    first = ScenarioRun(mode, root, execution_engine="legacy")
     second: ScenarioRun | None = None
     try:
         first.start(databases=databases)
@@ -305,7 +305,7 @@ def scenario_4(mode: str, base: Path) -> tuple[bool, list[str]]:
         execution = first.call("POST", f"/api/v1/development/planning/{plan['plan_id']}/execute", decision)
         execution_id = execution.json().get("execution_id") if execution.status_code == 200 else None
         first.stop()
-        second = ScenarioRun(mode, root)
+        second = ScenarioRun(mode, root, execution_engine="legacy")
         second.start(databases=databases)
         resumed_state = second.call(
             "GET",
