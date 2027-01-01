@@ -129,6 +129,19 @@ def test_run_reaches_retry_limit():
     assert report["failure_analysis"]["category"] == "analysis_error"
 
 
+def test_cancel_keeps_applied_test_files_and_marks_workflow_cancelled():
+    class TestExplorer:
+        async def cancel(self, workflow_id):
+            self.cancelled = workflow_id
+            return True
+
+    service = AutonomousTestingService(SimpleNamespace(), TestExplorer(), SimpleNamespace(), SimpleNamespace())
+    service._workflows["wf"] = {"workflow_id": "wf", "status": "running", "test_files": [{"path": "tests/test_app.py"}]}
+    result = asyncio.run(service.cancel("wf"))
+    assert result["status"] == "cancelled"
+    assert "kept" in result["message"]
+
+
 def test_report_uses_runner_output_as_execution_evidence():
     report = AutonomousTestingService._report(
         {"test_cases": [{"name": "one"}, {"name": "two"}]},

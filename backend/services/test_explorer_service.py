@@ -10,9 +10,11 @@ import subprocess
 import shutil
 import sys
 import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any
 from collections import defaultdict
+from contextlib import suppress
 
 from backend.services.execution_service import ExecutionError
 from backend.services.workspace_service import WorkspaceService
@@ -26,6 +28,8 @@ class TestExplorerService:
 
     def __init__(self, workspace_service: WorkspaceService):
         self.workspace_service = workspace_service
+        self._running: dict[str, asyncio.subprocess.Process] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
 
     def discover(self, workspace_id: str) -> dict[str, Any]:
         root = self.workspace_service.root_for(workspace_id)
@@ -124,7 +128,7 @@ class TestExplorerService:
         return {"nodes": nodes, "edges": [{"source": left, "target": right} for left, right in sorted(edges)],
                 "cycles": cycles[:200], "truncated": len(files) >= limit}
 
-    async def run(self, workspace_id: str, path: str | None = None, case: str | None = None) -> dict[str, Any]:
+    async def run(self, workspace_id: str, path: str | None = None, case: str | None = None, *, request_id: str | None = None) -> dict[str, Any]:
         root = self.workspace_service.root_for(workspace_id)
         discovered = self.discover(workspace_id)
         framework = discovered["framework"]
@@ -168,6 +172,10 @@ class TestExplorerService:
         if os.name == "nt":
             kwargs["creationflags"] = getattr(__import__("subprocess"), "CREATE_NEW_PROCESS_GROUP", 0)
         process = await asyncio.create_subprocess_exec(*command, **kwargs)
+        request_id = request_id or uuid4().hex
+        cancel_event = asyncio.Event()
+        self._running[request_id] = process
+        self._cancel_events[request_id] = cancel_event
         async def read_bounded() -> tuple[bytes, int]:
             captured = bytearray()
             total = 0
@@ -179,23 +187,59 @@ class TestExplorerService:
             return bytes(captured), total
 
         reader = asyncio.create_task(read_bounded())
+        wait_task = asyncio.create_task(process.wait())
+        cancel_task = asyncio.create_task(cancel_event.wait())
         try:
-            await asyncio.wait_for(process.wait(), timeout=self.timeout_seconds)
-            output, output_size = await reader
-            status = "passed" if process.returncode == 0 else "failed"
-        except asyncio.TimeoutError:
-            if os.name == "nt":
-                await asyncio.to_thread(subprocess.run, ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            done, _ = await asyncio.wait({wait_task, cancel_task}, timeout=self.timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_task in done and cancel_event.is_set():
+                await self._terminate(process)
+                await wait_task
+                output, output_size = await self._read_after_stop(reader)
+                status = "cancelled"
+            elif wait_task not in done:
+                await self._terminate(process)
+                await wait_task
+                output, output_size = await self._read_after_stop(reader)
+                status = "timed_out"
             else:
-                process.kill()
-            await process.wait()
-            output, output_size = await reader
-            status = "timed_out"
+                output, output_size = await reader
+                status = "passed" if process.returncode == 0 else "failed"
+        finally:
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+            self._running.pop(request_id, None)
+            self._cancel_events.pop(request_id, None)
         text = output[:self.max_output_bytes].decode("utf-8", errors="replace")
         return {"status": status, "framework": framework, "path": path, "case": case,
                 "exit_code": process.returncode, "duration_ms": round((time.perf_counter() - started) * 1000, 1),
                 "output": text, "truncated": output_size > self.max_output_bytes}
+
+    async def _read_after_stop(self, reader: asyncio.Task[tuple[bytes, int]]) -> tuple[bytes, int]:
+        try:
+            return await asyncio.wait_for(reader, timeout=2)
+        except asyncio.TimeoutError:
+            reader.cancel()
+            with suppress(asyncio.CancelledError):
+                await reader
+            return b"", 0
+
+    async def _terminate(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        if os.name == "nt":
+            await asyncio.to_thread(subprocess.run, ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if process.returncode is None:
+            process.kill()
+        with suppress(Exception):
+            await asyncio.wait_for(process.wait(), timeout=5)
+
+    async def cancel(self, request_id: str) -> bool:
+        event = self._cancel_events.get(request_id)
+        if event is None:
+            return False
+        event.set()
+        return True
 
     @staticmethod
     def _is_test_file(path: str) -> bool:

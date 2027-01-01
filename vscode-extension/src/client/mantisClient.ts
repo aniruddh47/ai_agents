@@ -355,6 +355,12 @@ export class MantisClient {
     });
   }
 
+  public async cancelAutonomousTests(workflowId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/development/tests/autonomous/${encodeURIComponent(workflowId)}/cancel`, {
+      method: "POST", body: "{}", signal,
+    });
+  }
+
   public async runWorkspaceTests(workspaceId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/run`, {
       method: "POST", body: JSON.stringify({}), signal,

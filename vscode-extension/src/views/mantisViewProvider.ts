@@ -90,6 +90,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private readonly plans = new Map<string, AgentPlan>();
   private readonly executions = new Map<string, ExecutionRecord>();
   private readonly testingWorkflows = new Map<string, string>();
+  private readonly runningTestWorkflows = new Set<string>();
   private readonly executionTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly capturedVersions = new Map<string, { path: string; version: number; content: string; workspacePath: string; workspaceId: string }>();
   private capturedEditContext: { path: string; selection?: string; startLine?: number; endLine?: number; version: number; language: string; content: string } | undefined;
@@ -305,9 +306,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       } else if (message.type === "retryConnection") {
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
       } else if (message.type === "cancelRequest") {
-        this.activeRequestController?.abort();
-        this.activeRequestController = undefined;
-        this.post({ type: "busy", value: false });
+        await this.cancelActiveWork();
       } else if (message.type === "showDiagnostics") {
         await this.showDiagnostics();
       } else if (message.type === "selectWorkspace") {
@@ -695,10 +694,6 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     await this.showUsage();
   }
 
-  private async runGeneratedTests(workflowId: string): Promise<Record<string, unknown>> {
-    return this.client.runAutonomousTests(workflowId);
-  }
-
   private async proposeTests(changedPaths: string[], requirement?: string): Promise<void> {
     if (!this.workspaceId || !changedPaths.length) return;
     try {
@@ -732,6 +727,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
   private async testAction(message: Extract<HostMessage, { type: "testAction" }>): Promise<void> {
     this.post({ type: "busy", value: true });
     this.post({ type: "progress", message: message.action === "run" ? "Running approved generated tests" : "Waiting test generation is continuing" });
+    if (message.action === "run") this.runningTestWorkflows.add(message.workflowId);
     try {
       if (message.action === "continue") {
         const result = await this.client.continueAutonomousTests(message.workflowId);
@@ -761,8 +757,36 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         }
       }
     } finally {
+      this.runningTestWorkflows.delete(message.workflowId);
       this.post({ type: "busy", value: false });
     }
+  }
+
+  private async cancelActiveWork(): Promise<void> {
+    this.post({ type: "progress", message: "Stopping active work" });
+    this.activeRequestController?.abort();
+    this.activeRequestController = undefined;
+    const executions = [...this.executions.values()].filter((execution) => ["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status));
+    await Promise.all(executions.map(async (execution) => {
+      if (!this.workspaceId) return;
+      try {
+        const updated = await this.client.controlExecution(execution.execution_id, "cancel", this.workspaceId, this.conversationId);
+        this.executions.set(updated.execution_id, updated);
+        this.post({ type: "execution", execution: updated });
+      } catch (error: unknown) {
+        this.output.appendLine(`[Mantis ${new Date().toISOString()}] execution cancellation unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }));
+    await Promise.all([...this.runningTestWorkflows].map(async (workflowId) => {
+      try {
+        const workflow = await this.client.cancelAutonomousTests(workflowId);
+        this.post({ type: "testWorkflow", workflow });
+      } catch (error: unknown) {
+        this.output.appendLine(`[Mantis ${new Date().toISOString()}] test cancellation unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }));
+    this.runningTestWorkflows.clear();
+    this.post({ type: "busy", value: false });
   }
 
   private async showHistory(): Promise<void> {
@@ -771,6 +795,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     // because the workspace registration ID changed after a backend restart.
     const conversations = await this.client.listConversations();
     this.post({ type: "historyList", conversations });
+  }
+
+  private async runGeneratedTests(workflowId: string): Promise<Record<string, unknown>> {
+    return this.client.runAutonomousTests(workflowId);
   }
 
   private async openConversation(conversationId: string): Promise<void> {

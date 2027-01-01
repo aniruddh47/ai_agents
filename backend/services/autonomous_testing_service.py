@@ -254,7 +254,7 @@ class AutonomousTestingService:
         results: list[dict[str, Any]] = []
         for path in test_files:
             try:
-                results.append(await self.test_explorer.run(workspace_id, path))
+                results.append(await self.test_explorer.run(workspace_id, path, request_id=workflow_id))
             except Exception as exc:
                 results.append({"status": "failed_to_run", "path": path, "error": str(exc)})
         workflow["attempt"] = int(workflow.get("attempt", 0)) + 1
@@ -268,6 +268,16 @@ class AutonomousTestingService:
         if workflow["status"] in {"failed", "retry_limit_reached"}:
             workflow["failure_analysis"] = await self._analyze_failures(workflow, profile="auto")
         workflow["report"] = self._report(workflow, results)
+        self._save()
+        return workflow
+
+    async def cancel(self, workflow_id: str) -> dict[str, Any]:
+        workflow = self._workflows.get(workflow_id)
+        if not workflow:
+            raise KeyError("Unknown autonomous testing workflow")
+        await self.test_explorer.cancel(workflow_id)
+        workflow["status"] = "cancelled"
+        workflow["message"] = "Test execution was cancelled. Approved files were kept in the workspace."
         self._save()
         return workflow
 

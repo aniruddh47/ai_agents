@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from backend.services.test_explorer_service import TestExplorerService
@@ -35,6 +37,26 @@ async def test_run_only_accepts_discovered_test_case(tmp_path):
 
     assert result["status"] == "passed"
     assert result["exit_code"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_terminates_owned_test_subprocess(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_slow.py").write_text("import time\ndef test_slow(): time.sleep(30)\n", encoding="utf-8")
+    workspace = WorkspaceService()
+    workspace_id, _ = workspace.open_workspace(str(tmp_path))
+    service = TestExplorerService(workspace)
+    task = asyncio.create_task(service.run(workspace_id, "tests/test_slow.py", "test_slow", request_id="stop-test"))
+    for _ in range(100):
+        if "stop-test" in service._running:
+            break
+        await asyncio.sleep(0.02)
+    assert "stop-test" in service._running
+    assert await service.cancel("stop-test") is True
+    result = await task
+    assert result["status"] == "cancelled"
+    assert "stop-test" not in service._running
 
 
 def test_discovery_uses_builtin_node_runner_without_package_json(tmp_path):

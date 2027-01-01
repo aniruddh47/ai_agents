@@ -88,7 +88,16 @@ test("generated tests remain pending until explicit approval", () => {
   assert.match(proposalWorkflow, /this\.post\(\{ type: "proposal", proposal: testPlan\.proposal \}\)/);
   const approval = viewSource.slice(0, start);
   assert.match(approval, /const allApplied = result\.changes\.every\(\(item\) => item\.status === "applied"\)/);
-  assert.match(approval, /if \(allApplied\) \{[\s\S]*runAutonomousTests\(/);
+  assert.match(approval, /if \(allApplied\) \{[\s\S]*awaiting_test_approval/);
+  assert.doesNotMatch(approval, /if \(allApplied\) \{[\s\S]*runGeneratedTests\(/);
+});
+
+test("Stop button cancels the active host request instead of sending a no-op", () => {
+  assert.match(appSource, /const stop = \(\): void => \{ if \(busy\) vscode\.postMessage\(\{ type: "cancelRequest" \}\); \}/);
+  assert.match(appSource, /onClick=\{busy \? stop : send\}/);
+  assert.match(viewSource, /private async cancelActiveWork/);
+  assert.match(viewSource, /controlExecution\(execution\.execution_id, "cancel"/);
+  assert.match(viewSource, /cancelAutonomousTests\(workflowId\)/);
 });
 
 test("proposal cards have one heading, actionable dependencies, and a compact applied summary", () => {

@@ -1466,6 +1466,14 @@ async def run_autonomous_tests(workflow_id: str, request: Request) -> dict[str, 
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/tests/autonomous/{workflow_id}/cancel")
+async def cancel_autonomous_tests(workflow_id: str, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.cancel(workflow_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/tests/autonomous/{workflow_id}/correction")
 async def propose_autonomous_correction(workflow_id: str, payload: dict, request: Request) -> dict[str, object]:
     try:
