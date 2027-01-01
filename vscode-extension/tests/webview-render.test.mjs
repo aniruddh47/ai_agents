@@ -106,6 +106,23 @@ test("Agent plan modification uses an inline accessible editor instead of a brow
   assert.doesNotMatch(html, /window\.prompt/);
 });
 
+test("Approved plan replaces Start execution after a persisted execution exists", () => {
+  const plan = {
+    plan_id: "plan-started", task_id: "task-started", original_request: "Build a page", objective: "Build a page",
+    scope: "workspace", constraints: [], assumptions: [], existing_files: [], proposed_files: ["index.html"],
+    steps: [{ step_id: "step-1", order: 1, title: "Create page", description: "Create the page", expected_result: "A page exists", file_paths: ["index.html"], proposed_operation: "create", dependencies: [], risk: "low", status: "pending" }],
+    status: "APPROVED_PENDING_EXECUTION", revision: 1, analysis_summary: "Offline plan", clarification_options: [], content_hash: "hash",
+  };
+  const execution = {
+    execution_id: "execution-started", plan_id: "plan-started", execution_engine: "legacy", status: "WAITING_FOR_APPROVAL", current_step_id: "step-1", retry_count: 0, logs: [],
+    steps: [{ step_id: "step-1", title: "Create page", status: "WAITING_FOR_APPROVAL", output_summary: "", affected_files: [] }],
+  };
+  const html = renderToStaticMarkup(React.createElement(AgentPlanCard, { plan, execution }));
+  assert.doesNotMatch(html, /Start execution/);
+  assert.match(html, /Execution started/);
+  assert.match(html, /Follow the execution card below/);
+});
+
 test("Agent execution card renders persisted step state and controlled actions", () => {
   const execution = {
     execution_id: "execution-ui-123456", plan_id: "plan-ui", execution_engine: "agent_loop", status: "WAITING_FOR_APPROVAL", current_step_id: "step-2", retry_count: 0, logs: [],
