@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, TestWorkflowCard } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -121,6 +121,14 @@ test("Approved plan replaces Start execution after a persisted execution exists"
   assert.doesNotMatch(html, /Start execution/);
   assert.match(html, /Execution started/);
   assert.match(html, /Follow the execution card below/);
+});
+
+test("Generated test workflow exposes separate continue and run approvals", () => {
+  const waiting = renderToStaticMarkup(React.createElement(TestWorkflowCard, { workflow: { workflow_id: "wf-waiting", status: "agent_execution_active", message: "Test generation is waiting for the active Agent execution to finish." } }));
+  assert.match(waiting, /Continue test generation/);
+  assert.doesNotMatch(waiting, />Run tests</);
+  const ready = renderToStaticMarkup(React.createElement(TestWorkflowCard, { workflow: { workflow_id: "wf-ready", status: "awaiting_test_approval" } }));
+  assert.match(ready, /Run tests/);
 });
 
 test("Agent execution card renders persisted step state and controlled actions", () => {

@@ -56,6 +56,43 @@ def test_test_workflow_does_not_start_during_active_agent_execution():
     assert "finish" in report["message"]
 
 
+def test_blocked_test_workflow_is_durable_and_can_continue_after_execution():
+    class Workspace:
+        def root_for(self, _workspace_id):
+            return Path.cwd()
+
+        def read_file(self, _workspace_id, path):
+            if path == "app.py":
+                return "def answer(): return 42\n", "hash"
+            raise FileNotFoundError(path)
+
+    class TestExplorer:
+        def discover(self, _workspace_id):
+            return {"framework": "pytest", "runner_available": True}
+
+    class EditService:
+        def register(self, proposal):
+            self.proposal = proposal
+
+    class Gateway:
+        async def complete(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                content=json.dumps({"test_files": [{"path": "tests/test_app.py", "content": "def test_answer(): assert True\n"}], "test_cases": []}),
+                model_used="mock", usage=SimpleNamespace(model_dump=lambda: {}), latency_ms=1,
+            )
+
+    active = {"value": True}
+    service = AutonomousTestingService(Workspace(), TestExplorer(), EditService(), Gateway(), execution_active=lambda _id: active["value"])
+    blocked = asyncio.run(service.propose(workspace_id="workspace", changed_paths=["app.py"], conversation_id="conversation"))
+    assert blocked["workflow_id"]
+    assert any(item["workflow_id"] == blocked["workflow_id"] for item in service.list_workflows("workspace", "conversation"))
+    active["value"] = False
+    resumed = asyncio.run(service.continue_proposal(blocked["workflow_id"]))
+    assert resumed["workflow_id"] == blocked["workflow_id"]
+    assert resumed["status"] == "awaiting_approval"
+    assert resumed["proposal"]["changes"][0]["path"] == "tests/test_app.py"
+
+
 def test_run_reaches_retry_limit():
     class Workspace:
         def read_file(self, *_args, **_kwargs):

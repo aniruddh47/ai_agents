@@ -62,15 +62,23 @@ class AutonomousTestingService:
         profile: str = "auto",
         conversation_id: str | None = None,
         requirement: str | None = None,
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
+        workflow_id = workflow_id or uuid4().hex
         if self.execution_active is not None and self.execution_active(workspace_id):
-            return {
-                "workflow_id": None,
+            self._workflows[workflow_id] = {
+                "workflow_id": workflow_id,
+                "workspace_id": workspace_id,
+                "conversation_id": conversation_id,
+                "requirement": requirement,
+                "changed_paths": changed_paths,
                 "framework": "unknown",
                 "status": "agent_execution_active",
                 "message": "Test generation is waiting for the active Agent execution to finish.",
                 "test_cases": [],
             }
+            self._save()
+            return self._workflows[workflow_id]
         root = self.workspace_service.root_for(workspace_id)
         discovered = self.test_explorer.discover(workspace_id)
         framework = discovered["framework"]
@@ -124,7 +132,6 @@ class AutonomousTestingService:
                 "test_cases": test_cases if isinstance(test_cases, list) else [],
             }
 
-        workflow_id = uuid4().hex
         changes: list[ProposedChange] = []
         normalized_files: list[dict[str, str]] = []
         seen_paths: set[str] = set()
@@ -202,6 +209,30 @@ class AutonomousTestingService:
         return self._workflows[workflow_id] | {
             "proposal": change_set.model_dump(mode="json"),
         }
+
+    def list_workflows(self, workspace_id: str, conversation_id: str | None = None) -> list[dict[str, Any]]:
+        return [
+            dict(workflow)
+            for workflow in self._workflows.values()
+            if workflow.get("workspace_id") == workspace_id
+            and (conversation_id is None or workflow.get("conversation_id") == conversation_id)
+            and workflow.get("status") not in {"passed", "retry_limit_reached"}
+        ]
+
+    async def continue_proposal(self, workflow_id: str, *, profile: str = "auto") -> dict[str, Any]:
+        workflow = self._workflows.get(workflow_id)
+        if not workflow:
+            raise KeyError("Unknown autonomous testing workflow")
+        if workflow.get("status") != "agent_execution_active":
+            return workflow
+        return await self.propose(
+            workspace_id=str(workflow["workspace_id"]),
+            changed_paths=[str(path) for path in workflow.get("changed_paths", [])],
+            profile=profile,
+            conversation_id=workflow.get("conversation_id") if isinstance(workflow.get("conversation_id"), str) else None,
+            requirement=workflow.get("requirement") if isinstance(workflow.get("requirement"), str) else None,
+            workflow_id=workflow_id,
+        )
 
     async def run(self, workflow_id: str) -> dict[str, Any]:
         workflow = self._workflows.get(workflow_id)

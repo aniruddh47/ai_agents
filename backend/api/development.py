@@ -1442,6 +1442,22 @@ async def propose_autonomous_tests(workspace_id: str, payload: dict, request: Re
     raise AssertionError("unreachable")
 
 
+@router.get("/workspaces/{workspace_id}/tests/autonomous")
+async def list_autonomous_tests(workspace_id: str, request: Request, conversation_id: str | None = None) -> list[dict[str, object]]:
+    return request.app.state.autonomous_testing.list_workflows(workspace_id, conversation_id)
+
+
+@router.post("/tests/autonomous/{workflow_id}/continue")
+async def continue_autonomous_tests(workflow_id: str, payload: dict, request: Request) -> dict[str, object]:
+    try:
+        return await request.app.state.autonomous_testing.continue_proposal(
+            workflow_id,
+            profile=str(payload.get("model_profile") or "auto"),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/tests/autonomous/{workflow_id}/run")
 async def run_autonomous_tests(workflow_id: str, request: Request) -> dict[str, object]:
     try:

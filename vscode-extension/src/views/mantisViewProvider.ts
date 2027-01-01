@@ -14,6 +14,7 @@ type HostMessage =
   | { type: "executionAction"; action: "start" | "pause" | "resume" | "cancel" | "retry"; executionId?: string; planId?: string; stepId?: string }
   | { type: "executionAnswer"; executionId: string; answer: string }
   | { type: "commandAction"; action: "approve" | "reject" | "cancel" | "retry"; commandId: string; payloadHash: string; confirmHighRisk?: boolean }
+  | { type: "testAction"; action: "continue" | "run"; workflowId: string }
   | { type: "newChat" }
   | { type: "history" }
   | { type: "openConversation"; conversationId: string }
@@ -66,6 +67,7 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (message.type === "executionAction") return ["start", "pause", "resume", "cancel", "retry"].includes(String(message.action)) && (message.executionId === undefined || typeof message.executionId === "string") && (message.planId === undefined || typeof message.planId === "string") && (message.stepId === undefined || typeof message.stepId === "string");
   if (message.type === "executionAnswer") return typeof message.executionId === "string" && typeof message.answer === "string" && message.answer.trim().length > 0 && message.answer.length <= 10_000;
   if (message.type === "commandAction") return ["approve", "reject", "cancel", "retry"].includes(String(message.action)) && typeof message.commandId === "string" && typeof message.payloadHash === "string" && (message.confirmHighRisk === undefined || typeof message.confirmHighRisk === "boolean");
+  if (message.type === "testAction") return ["continue", "run"].includes(String(message.action)) && typeof message.workflowId === "string";
   if (message.type === "startEdit") return typeof message.text === "string" && typeof message.path === "string" && typeof message.content === "string" && typeof message.version === "number" && typeof message.language === "string";
   if (message.type === "backend") return message.action === "start" || message.action === "restart" || message.action === "stop" || message.action === "check";
   return false;
@@ -261,6 +263,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await this.refreshConnection().catch((error: unknown) => this.reportConnectionFailure(error));
         await this.restoreProposalCards();
         await this.restorePlans();
+        await this.restoreTestWorkflows();
       } else if (message.type === "send") {
         await this.send(message);
       } else if (message.type === "editAction") {
@@ -273,6 +276,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await this.executionAnswer(message);
       } else if (message.type === "commandAction") {
         await this.commandAction(message);
+      } else if (message.type === "testAction") {
+        await this.testAction(message);
       } else if (message.type === "startEdit") {
         this.capturedEditContext = { path: message.path, selection: message.selection, startLine: message.startLine, endLine: message.endLine, version: message.version, language: message.language, content: message.content };
         this.post({ type: "composerContext", value: message.text, mode: "edit", attachment: { path: message.path, selection: message.selection, startLine: message.startLine, endLine: message.endLine, version: message.version, language: message.language } });
@@ -671,18 +676,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       if (testingWorkflow) {
         const allApplied = result.changes.every((item) => item.status === "applied");
         if (allApplied) {
-          const report = await this.client.runAutonomousTests(testingWorkflow);
-          this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
-          if (["failed", "retry_limit_reached"].includes(String((report as { status?: unknown }).status).toLowerCase())) {
-            const correction = await this.client.proposeAutonomousCorrection(testingWorkflow, { model_profile: "auto" });
-            if (correction.proposal) {
-              this.proposals.set(correction.proposal.task_id, correction.proposal);
-              this.testingWorkflows.set(correction.proposal.task_id, testingWorkflow);
-              this.post({ type: "proposal", proposal: correction.proposal });
-            } else if (correction.message) {
-              this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
-            }
-          }
+          this.post({ type: "assistant", content: "Generated test files were applied. Approve the separate Run tests action when you are ready.", model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+          this.post({ type: "testWorkflow", workflow: { workflow_id: testingWorkflow, status: "awaiting_test_approval" } });
         }
     } else if (this.workspaceId) await this.proposeTests(affected, proposal.instruction);
     } else if (message.action === "reject" || message.action === "rejectAll" || message.action === "cancel") {
@@ -698,6 +693,10 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       await this.preview.closeProposal(proposal.change_set_id);
     }
     await this.showUsage();
+  }
+
+  private async runGeneratedTests(workflowId: string): Promise<Record<string, unknown>> {
+    return this.client.runAutonomousTests(workflowId);
   }
 
   private async proposeTests(changedPaths: string[], requirement?: string): Promise<void> {
@@ -718,13 +717,51 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         const count = testPlan.proposal.changes.length;
         this.post({ type: "assistant", content: `Generated ${count} test file${count === 1 ? "" : "s"}; awaiting explicit approval before applying or running them.`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
         this.post({ type: "proposal", proposal: testPlan.proposal });
+        if (testPlan.workflow_id) this.post({ type: "testWorkflow", workflow: { workflow_id: testPlan.workflow_id, status: "awaiting_file_approval" } });
       } else if (testPlan.message) {
         this.post({ type: "assistant", content: testPlan.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        if (testPlan.workflow_id) this.post({ type: "testWorkflow", workflow: testPlan });
       }
     } catch (error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test proposal unavailable: ${detail}`);
       this.post({ type: "assistant", content: `Test generation could not start: ${detail}`, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+    }
+  }
+
+  private async testAction(message: Extract<HostMessage, { type: "testAction" }>): Promise<void> {
+    this.post({ type: "busy", value: true });
+    this.post({ type: "progress", message: message.action === "run" ? "Running approved generated tests" : "Waiting test generation is continuing" });
+    try {
+      if (message.action === "continue") {
+        const result = await this.client.continueAutonomousTests(message.workflowId);
+        if (result.proposal && typeof result.proposal === "object") {
+          const proposal = result.proposal as EditProposal;
+          this.proposals.set(proposal.task_id, proposal);
+          this.testingWorkflows.set(proposal.task_id, message.workflowId);
+          this.post({ type: "proposal", proposal });
+          this.post({ type: "testWorkflow", workflow: { ...result, status: "awaiting_file_approval" } });
+        } else {
+          this.post({ type: "testWorkflow", workflow: result });
+          if (result.message) this.post({ type: "assistant", content: String(result.message), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        }
+        return;
+      }
+      const report = await this.runGeneratedTests(message.workflowId);
+      this.post({ type: "testWorkflow", workflow: report });
+      this.post({ type: "assistant", content: testReportSummary(report), model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+      if (["failed", "retry_limit_reached"].includes(String(report.status ?? "").toLowerCase())) {
+        const correction = await this.client.proposeAutonomousCorrection(message.workflowId, { model_profile: "auto" });
+        if (correction.proposal) {
+          this.proposals.set(correction.proposal.task_id, correction.proposal);
+          this.testingWorkflows.set(correction.proposal.task_id, message.workflowId);
+          this.post({ type: "proposal", proposal: correction.proposal });
+        } else if (correction.message) {
+          this.post({ type: "assistant", content: correction.message, model: "Mantis test workflow", provider: "Mantis", offline: false, responseSource: "backend" });
+        }
+      }
+    } finally {
+      this.post({ type: "busy", value: false });
     }
   }
 
@@ -747,6 +784,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     this.conversationId = conversationId;
     this.post({ type: "historyLoaded", conversation });
     await this.restoreProposalCards();
+    await this.restoreTestWorkflows();
     if (this.usageRequested) await this.showUsage();
     this.reveal();
   }
@@ -844,6 +882,21 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       }
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] plan restore unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async restoreTestWorkflows(): Promise<void> {
+    if (!this.workspaceId) return;
+    try {
+      const workflows = await this.client.listAutonomousTests(this.workspaceId, this.conversationId);
+      for (const workflow of workflows) {
+        const proposalTaskId = typeof workflow.proposal_task_id === "string" ? workflow.proposal_task_id : undefined;
+        const proposal = proposalTaskId ? this.proposals.get(proposalTaskId) : undefined;
+        const applied = Boolean(proposal && proposal.changes.length > 0 && proposal.changes.every((change) => change.status === "applied"));
+        this.post({ type: "testWorkflow", workflow: applied ? { ...workflow, status: "awaiting_test_approval" } : workflow });
+      }
+    } catch (error: unknown) {
+      this.output.appendLine(`[Mantis ${new Date().toISOString()}] autonomous test restore unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

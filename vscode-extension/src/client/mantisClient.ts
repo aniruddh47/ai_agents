@@ -336,6 +336,17 @@ export class MantisClient {
     });
   }
 
+  public async listAutonomousTests(workspaceId: string, conversationId?: string, signal?: AbortSignal): Promise<Array<Record<string, unknown>>> {
+    const suffix = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
+    return this.request(`/api/v1/development/workspaces/${encodeURIComponent(workspaceId)}/tests/autonomous${suffix}`, { signal });
+  }
+
+  public async continueAutonomousTests(workflowId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/development/tests/autonomous/${encodeURIComponent(workflowId)}/continue`, {
+      method: "POST", body: JSON.stringify({ model_profile: "auto" }), signal,
+    });
+  }
+
   public async runAutonomousTests(workflowId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.request(`/api/v1/development/tests/autonomous/${encodeURIComponent(workflowId)}/run`, {
       method: "POST",
