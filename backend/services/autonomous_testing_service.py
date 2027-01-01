@@ -211,13 +211,20 @@ class AutonomousTestingService:
         }
 
     def list_workflows(self, workspace_id: str, conversation_id: str | None = None) -> list[dict[str, Any]]:
-        return [
-            dict(workflow)
-            for workflow in self._workflows.values()
-            if workflow.get("workspace_id") == workspace_id
-            and (conversation_id is None or workflow.get("conversation_id") == conversation_id)
-            and workflow.get("status") not in {"passed", "retry_limit_reached"}
-        ]
+        visible: list[dict[str, Any]] = []
+        for workflow in self._workflows.values():
+            if workflow.get("workspace_id") != workspace_id or (conversation_id is not None and workflow.get("conversation_id") != conversation_id):
+                continue
+            if workflow.get("status") in {"passed", "retry_limit_reached"}:
+                continue
+            view = dict(workflow)
+            proposal = self.edit_service.proposals.get(workflow.get("proposal_task_id"))
+            if proposal is not None and proposal.changes and all(change.status == "applied" for change in proposal.changes):
+                view["files_applied"] = True
+                view["status"] = "awaiting_test_approval"
+                view["message"] = "The generated test files are applied. Approve the separate test run."
+            visible.append(view)
+        return visible
 
     async def continue_proposal(self, workflow_id: str, *, profile: str = "auto") -> dict[str, Any]:
         workflow = self._workflows.get(workflow_id)

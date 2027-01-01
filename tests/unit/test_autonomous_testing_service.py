@@ -142,6 +142,20 @@ def test_cancel_keeps_applied_test_files_and_marks_workflow_cancelled():
     assert "kept" in result["message"]
 
 
+def test_list_marks_applied_generated_files_as_waiting_for_test_approval():
+    class EditService:
+        proposals = {"test-task": SimpleNamespace(status="applied", changes=[SimpleNamespace(status="applied")])}
+
+    service = AutonomousTestingService(SimpleNamespace(), SimpleNamespace(), EditService(), SimpleNamespace())
+    service._workflows["wf"] = {
+        "workflow_id": "wf", "workspace_id": "workspace", "conversation_id": "conversation",
+        "proposal_task_id": "test-task", "status": "awaiting_approval",
+    }
+    result = service.list_workflows("workspace", "conversation")
+    assert result[0]["status"] == "awaiting_test_approval"
+    assert result[0]["files_applied"] is True
+
+
 def test_report_uses_runner_output_as_execution_evidence():
     report = AutonomousTestingService._report(
         {"test_cases": [{"name": "one"}, {"name": "two"}]},

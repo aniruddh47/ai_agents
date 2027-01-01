@@ -616,6 +616,7 @@ class ExecutionRecord(BaseModel):
     completed_at: datetime | None = None
     error: str | None = None
     question: str | None = None
+    applied_files: list[str] = Field(default_factory=list)
     retry_count: int = Field(default=0, ge=0)
     cancellation_requested: bool = False
     pause_requested: bool = False

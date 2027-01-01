@@ -273,6 +273,16 @@ async def test_agent_loop_execution_resumes_after_approved_file_proposal(tmp_pat
     assert any("resuming the same loop" in item for item in second_waiting.logs)
     assert f"execution_id={record.execution_id}" in caplog.text
     assert "engine=agent_loop" in caplog.text
+    checkpoints.apply(workspace_id, second_proposal.changes, task_id=record.execution_id)
+    for change in second_proposal.changes:
+        change.status = "applied"
+    second_proposal.status = "applied"
+    edit.register(second_proposal)
+    await service.on_edit_decision(second_proposal, True)
+    completed = await wait_for(service, record.execution_id, "COMPLETED")
+    assert completed.steps[0].output_summary.startswith("Files changed:")
+    assert "a.py" in completed.steps[0].output_summary
+    assert "b.py" in completed.steps[0].output_summary
     service.close()
 
 

@@ -792,6 +792,20 @@ class AgentExecutionService:
             "max_repeated_failures": 2,
         }
 
+    @staticmethod
+    def _completion_summary(summary: str, *, applied_files: list[str]) -> str:
+        if applied_files:
+            return f"Files changed: {', '.join(dict.fromkeys(applied_files))}. {summary}"
+        return f"No files changed. {summary}"
+
+    def _applied_files_for_execution(self, record: ExecutionRecord, step: ExecutionStep) -> list[str]:
+        files = [*record.applied_files, *step.affected_files]
+        for proposal in self.edit_service.proposals.values():
+            if proposal.request_id != record.execution_id:
+                continue
+            files.extend(change.path for change in proposal.changes if change.status == "applied")
+        return list(dict.fromkeys(files))
+
     async def _run_agent_loop(self, execution_id: str, *, continuation: str = "") -> None:
         record = self.store.get(execution_id)
         if record is None or record.status in {"CANCELLED", "COMPLETED", "FAILED", "BLOCKED", "PAUSED", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER"}:
@@ -932,7 +946,7 @@ class AgentExecutionService:
         if decision.state == "completed":
             summary = decision.reason or "AgentLoop completed."
             if result.change_set is None:
-                summary = f"No files changed. {summary}"
+                summary = self._completion_summary(summary, applied_files=self._applied_files_for_execution(latest, step))
             step.output_summary = summary[:4_000]
             step.status = "COMPLETED"
             step.completed_at = _now()
@@ -988,6 +1002,10 @@ class AgentExecutionService:
         step.completed_at = None
         step.error = None
         step.output_summary = proposal.summary[:4_000]
+        record.applied_files = list(dict.fromkeys([
+            *record.applied_files,
+            *(change.path for change in proposal.changes if change.status == "applied"),
+        ]))
         record.status = "READY"
         record.error = None
         record.logs.append(f"Applied AgentLoop proposal {proposal.change_set_id}; resuming the same loop.")
