@@ -246,7 +246,7 @@ test("Ask captures only scoped, redacted integrated-terminal output", () => {
   assert.match(appSource, /terminalDiagnostics/);
   assert.match(appSource, /listenerRegistration/);
   assert.match(appSource, /lastReadTerminal/);
-  assert.match(appSource, /nothing read/);
+  assert.doesNotMatch(appSource, /terminal tools are unavailable/i);
   assert.match(clientSource, /terminal_output\?/);
   assert.doesNotMatch(terminalSource, /writeFile|appendFile|createWriteStream/);
 });

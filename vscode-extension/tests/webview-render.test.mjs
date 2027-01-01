@@ -17,7 +17,7 @@ const appModule = new Module(appPath);
 appModule.filename = appPath;
 appModule.paths = Module._nodeModulePaths(dirname(appPath));
 appModule._compile(built.code, appPath);
-const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, ExecutionSummaryCard, TestWorkflowCard } = appModule.exports;
+const { App, Markdown, ProposalCard, AgentPlanCard, ExecutionCard, ExecutionSummaryCard, TestWorkflowCard, TaskCard } = appModule.exports;
 
 const proposal = {
   change_set_id: "render-proposal", task_id: "render-task", workspace_id: "workspace", conversation_id: "conversation",
@@ -129,6 +129,35 @@ test("Generated test workflow exposes separate continue and run approvals", () =
   assert.doesNotMatch(waiting, />Run tests</);
   const ready = renderToStaticMarkup(React.createElement(TestWorkflowCard, { workflow: { workflow_id: "wf-ready", status: "awaiting_test_approval" } }));
   assert.match(ready, /Run tests/);
+});
+
+test("One task card keeps plan steps, approvals, files, errors, and test state together", () => {
+  const plan = {
+    plan_id: "plan-task-card", task_id: "task-card", original_request: "Build the tracker", objective: "Build the tracker", scope: "workspace", constraints: [], assumptions: [], existing_files: [], proposed_files: ["a.py", "b.py"], status: "APPROVED_PENDING_EXECUTION", revision: 1, analysis_summary: "", clarification_options: [], content_hash: "hash",
+    steps: Array.from({ length: 5 }, (_, index) => ({ step_id: `step-${index + 1}`, order: index + 1, title: `Step ${index + 1}`, description: "Do work", expected_result: "Evidence", file_paths: [], proposed_operation: "create", dependencies: [], risk: "low", status: "completed" })),
+  };
+  const execution = { execution_id: "execution-task-card", plan_id: "plan-task-card", execution_engine: "agent_loop", status: "FAILED", current_step_id: "step-1", retry_count: 0, logs: [], error: "pytest failed: assertion mismatch", steps: [{ step_id: "loop", title: "AgentLoop execution", status: "FAILED", output_summary: "", affected_files: ["a.py", "b.py"] }], commands: [{ command_id: "command-task-card", execution_id: "execution-task-card", step_id: "loop", tool_id: "project_tests", command: ["pytest", "-q"], cwd: "D:/tracker", expected_effects: "Runs tests", risk: "PROJECT_MUTATION", can_modify_files: true, timeout_seconds: 120, payload_hash: "a".repeat(64), approval_state: "PENDING", execution_state: "NOT_STARTED", stdout: "", stderr: "", output_truncated: false }] };
+  const proposal = { change_set_id: "proposal-task-card", task_id: "proposal-task-card", workspace_id: "workspace", request_id: "execution-task-card", instruction: "Create files", summary: "Applied", status: "applied", changes: [{ path: "a.py", change_type: "create", additions: 4, deletions: 0, depends_on: [], status: "applied", validation_status: "valid", validation_errors: [] }, { path: "b.py", change_type: "create", additions: 6, deletions: 1, depends_on: [], status: "applied", validation_status: "valid", validation_errors: [] }] };
+  const html = renderToStaticMarkup(React.createElement(TaskCard, { key: "plan-task-card", index: 0, plan, execution, proposals: [proposal], workflow: { workflow_id: "workflow-task-card", task_id: "task-card", status: "failed", failure_analysis: { root_cause: "assertion mismatch" } } }));
+  assert.match(html, /Changed files/);
+  assert.match(html, /a\.py/);
+  assert.match(html, /\+4/);
+  assert.match(html, /Open diff/);
+  assert.match(html, /Undo/);
+  assert.match(html, /Tests failed: assertion mismatch/);
+  assert.match(html, /pytest -q/);
+  assert.match(html, /D:\/tracker/);
+  assert.match(html, /Approve/);
+  assert.match(html, /Reject/);
+  assert.match(html, /Step 5/);
+  assert.doesNotMatch(html, /1 of 1 steps completed/);
+  assert.doesNotMatch(html, /No files changed/);
+});
+
+test("Task card keeps Continue visible after execution completion", () => {
+  const html = renderToStaticMarkup(React.createElement(TaskCard, { key: "waiting-task", index: 0, proposals: [], execution: { execution_id: "done", plan_id: "plan", status: "COMPLETED", steps: [{ step_id: "loop", title: "AgentLoop", status: "COMPLETED", output_summary: "", affected_files: [] }], logs: [], retry_count: 0 }, workflow: { workflow_id: "wf", task_id: "waiting-task", status: "agent_execution_active", message: "Test generation is waiting for the active Agent execution to finish." } }));
+  assert.match(html, /Continue test generation/);
+  assert.doesNotMatch(html, /no test command requested/);
 });
 
 test("Agent execution card renders persisted step state and controlled actions", () => {
