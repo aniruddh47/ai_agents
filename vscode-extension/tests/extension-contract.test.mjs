@@ -93,11 +93,15 @@ test("generated tests remain pending until explicit approval", () => {
 });
 
 test("Stop button cancels the active host request instead of sending a no-op", () => {
-  assert.match(appSource, /const stop = \(\): void => \{ if \(busy\) vscode\.postMessage\(\{ type: "cancelRequest" \}\); \}/);
-  assert.match(appSource, /onClick=\{busy \? stop : send\}/);
+  assert.match(appSource, /const stop = \(\): void => \{ if \(operationActive\) vscode\.postMessage\(\{ type: "cancelRequest" \}\); \}/);
+  assert.match(appSource, /onClick=\{operationActive \? stop : send\}/);
   assert.match(viewSource, /private async cancelActiveWork/);
   assert.match(viewSource, /controlExecution\(execution\.execution_id, "cancel"/);
   assert.match(viewSource, /cancelAutonomousTests\(workflowId\)/);
+  assert.match(viewSource, /private postExecutionActivity\(execution: ExecutionRecord\)/);
+  assert.match(viewSource, /Waiting for your approval/);
+  assert.match(appSource, /Step \$\{activity\.stepNumber/);
+  assert.match(appSource, /elapsedText/);
 });
 
 test("proposal cards have one heading, actionable dependencies, and a compact applied summary", () => {
@@ -140,8 +144,8 @@ test("offline mode is workspace-scoped and ignores a global test setting", () =>
 
 test("sending during the connection handshake is not silently disabled", () => {
   assert.match(appSource, /const canAttemptSend = \["initializing", "starting", "waiting", "connecting", "authenticating", "registering-workspace", "connected", "degraded", "recovering", "reconnecting"\]/);
-  assert.match(appSource, /if \(!text \|\| busy \|\| !canAttemptSend\) return/);
-  assert.match(appSource, /disabled=\{\(!input\.trim\(\) && !busy\) \|\| !canAttemptSend\}/);
+  assert.match(appSource, /if \(!text \|\| operationActive \|\| !canAttemptSend\) return/);
+  assert.match(appSource, /disabled=\{\(!input\.trim\(\) && !operationActive\) \|\| !canAttemptSend\}/);
   const userPost = viewSource.indexOf('this.post({ type: "user", content: text });');
   const refresh = viewSource.indexOf("await this.refreshConnection();", userPost);
   assert.ok(userPost >= 0 && refresh > userPost, "the request is rendered before connection preflight");

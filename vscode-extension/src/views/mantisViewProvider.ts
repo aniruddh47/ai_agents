@@ -593,6 +593,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       const execution = await this.client.executePlan(plan, approveOnce);
       this.executions.set(execution.execution_id, execution);
       this.post({ type: "execution", execution });
+      this.postExecutionActivity(execution);
       this.watchExecution(execution.execution_id);
       return;
     }
@@ -602,6 +603,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       : await this.client.controlExecution(message.executionId, message.action, this.workspaceId, this.conversationId);
     this.executions.set(execution.execution_id, execution);
     this.post({ type: "execution", execution });
+    this.postExecutionActivity(execution);
     if (["READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
   }
 
@@ -610,6 +612,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     const execution = await this.client.answerExecution(message.executionId, message.answer.trim(), this.workspaceId, this.conversationId);
     this.executions.set(execution.execution_id, execution);
     this.post({ type: "execution", execution });
+    this.postExecutionActivity(execution);
     this.watchExecution(execution.execution_id);
   }
 
@@ -633,6 +636,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       void this.client.getExecution(executionId, this.workspaceId, this.conversationId).then((execution) => {
         this.executions.set(execution.execution_id, execution);
         this.post({ type: "execution", execution });
+        this.postExecutionActivity(execution);
         if (!["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) {
           const active = this.executionTimers.get(executionId);
           if (active) clearInterval(active);
@@ -643,6 +647,17 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       }).catch((error: unknown) => this.output.appendLine(`[Mantis ${new Date().toISOString()}] execution status unavailable: ${error instanceof Error ? error.message : String(error)}`));
     }, 1_000);
     this.executionTimers.set(executionId, timer);
+  }
+
+  private postExecutionActivity(execution: ExecutionRecord): void {
+    const active = ["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status);
+    const stepIndex = Math.max(0, execution.steps.findIndex((step) => step.step_id === execution.current_step_id));
+    const current = execution.steps[stepIndex];
+    const waiting = execution.status === "WAITING_FOR_APPROVAL" ? "Waiting for your approval"
+      : execution.status === "WAITING_FOR_USER" ? "Waiting for your answer"
+        : execution.status === "WAITING_FOR_PROVIDER" ? "Waiting for provider retry"
+          : execution.status === "PAUSED" ? "Execution paused" : undefined;
+    this.post({ type: "activity", activity: { active, status: execution.status, executionId: execution.execution_id, stepTitle: current?.title ?? "Preparing execution", stepNumber: execution.steps.length ? stepIndex + 1 : 0, totalSteps: execution.steps.length, startedAt: execution.started_at ?? null, waiting } });
   }
 
   private async editAction(message: Extract<HostMessage, { type: "editAction" }>): Promise<void> {
@@ -773,6 +788,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         const updated = await this.client.controlExecution(execution.execution_id, "cancel", this.workspaceId, this.conversationId);
         this.executions.set(updated.execution_id, updated);
         this.post({ type: "execution", execution: updated });
+        this.postExecutionActivity(updated);
       } catch (error: unknown) {
         this.output.appendLine(`[Mantis ${new Date().toISOString()}] execution cancellation unavailable: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -906,6 +922,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       for (const execution of executions) {
         this.executions.set(execution.execution_id, execution);
         this.post({ type: "execution", execution });
+        this.postExecutionActivity(execution);
         if (["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
       }
     } catch (error: unknown) {
