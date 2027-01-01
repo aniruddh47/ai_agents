@@ -218,7 +218,8 @@ class AutonomousTestingService:
             if workflow.get("status") in {"passed", "retry_limit_reached"}:
                 continue
             view = dict(workflow)
-            proposal = self.edit_service.proposals.get(workflow.get("proposal_task_id"))
+            proposals = getattr(self.edit_service, "proposals", None)
+            proposal = proposals.get(workflow.get("proposal_task_id")) if isinstance(proposals, dict) else None
             if proposal is not None and proposal.changes and all(change.status == "applied" for change in proposal.changes):
                 view["files_applied"] = True
                 view["status"] = "awaiting_test_approval"
