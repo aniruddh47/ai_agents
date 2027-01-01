@@ -363,6 +363,9 @@ class AgentExecutionService:
         record.pause_requested = False
         if record.status == "PAUSED":
             self._transition(record, "READY")
+        elif record.status == "WAITING_FOR_PROVIDER":
+            self._transition(record, "RUNNING")
+            record.error = None
         self.store.save(record)
         task = self._tasks.get(record.execution_id)
         if task is None or task.done():
@@ -374,6 +377,8 @@ class AgentExecutionService:
         if record.status != "WAITING_FOR_USER":
             raise AgentExecutionError("This execution is not waiting for an answer.", code="invalid_execution_transition")
         self._transition(record, "RUNNING")
+        record.question = None
+        record.error = None
         record.logs.append("User answer received; resuming AgentLoop.")
         self.store.save(record)
         self._tasks[record.execution_id] = asyncio.create_task(
@@ -910,6 +915,7 @@ class AgentExecutionService:
             step.error = decision.reason[:2_000]
             latest.status = "WAITING_FOR_USER"
             latest.error = decision.reason[:2_000]
+            latest.question = decision.reason[:10_000]
             latest.logs.append(f"AgentLoop needs an answer: {step.error}")
             latest.updated_at = _now()
             self.store.save(latest)
@@ -919,17 +925,23 @@ class AgentExecutionService:
             step.error = decision.reason[:2_000]
             latest.status = "WAITING_FOR_PROVIDER"
             latest.error = decision.reason[:2_000]
+            latest.question = None
             latest.updated_at = _now()
             self.store.save(latest)
             return
         if decision.state == "completed":
+            summary = decision.reason or "AgentLoop completed."
+            if result.change_set is None:
+                summary = f"No files changed. {summary}"
+            step.output_summary = summary[:4_000]
             step.status = "COMPLETED"
             step.completed_at = _now()
             step.error = None
             latest.status = "COMPLETED"
             latest.error = None
             latest.completed_at = _now()
-            latest.logs.append("AgentLoop completed.")
+            latest.logs.append(summary[:4_000])
+            latest.question = None
             latest.updated_at = _now()
             self.store.save(latest)
             return

@@ -110,6 +110,7 @@ async def test_plan_only_answer_has_one_terminal_state(tmp_path):
     record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
     completed = await wait_for(service, record.execution_id, "COMPLETED")
     assert completed.steps[0].status == "COMPLETED"
+    assert completed.steps[0].output_summary.startswith("No files changed.")
     service.close()
 
 
@@ -151,6 +152,7 @@ async def test_plan_ask_user_waits_for_answer(tmp_path):
     record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
     waiting = await wait_for(service, record.execution_id, "WAITING_FOR_USER")
     assert "Which file?" in (waiting.error or "") or any("Which file?" in item for item in waiting.logs)
+    assert waiting.question == "Which file?"
     service.close()
 
 
@@ -207,6 +209,22 @@ async def test_provider_stops_wait_instead_of_failing(category, tmp_path):
     record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
     waiting = await wait_for(service, record.execution_id, "WAITING_FOR_PROVIDER")
     assert waiting.error and category in waiting.error
+    service.close()
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_provider_resume_restarts_agent_loop(tmp_path):
+    error = ProviderError("rate limited", code="rate_limited", category="rate_limited", retry_after_seconds=120, next_retry_at=123.0)
+    service, plan, workspace_id, _, _, _ = plan_service(
+        tmp_path,
+        [error, {"tool_calls": [tool_call("finish-after-provider", "finish", {"summary": "Provider recovered."})]}],
+    )
+    record = await service.start(plan.plan_id, workspace_id, plan.conversation_id)
+    waiting = await wait_for(service, record.execution_id, "WAITING_FOR_PROVIDER")
+    assert waiting.error and "rate_limited" in waiting.error
+    await service.resume(record.execution_id, workspace_id, plan.conversation_id)
+    completed = await wait_for(service, record.execution_id, "COMPLETED")
+    assert completed.steps[0].output_summary.startswith("No files changed.")
     service.close()
 
 

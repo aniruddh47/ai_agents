@@ -116,9 +116,12 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 .execution-step p { grid-column: 2 / -1; margin: 0; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
 .execution-step-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--vscode-descriptionForeground); }
 .execution-step-dot.completed { background: var(--vscode-testing-iconPassed); }
-.execution-step-dot.running, .execution-step-dot.waiting_for_approval { background: var(--vscode-charts-yellow); }
+.execution-step-dot.running, .execution-step-dot.waiting_for_approval, .execution-step-dot.waiting_for_user, .execution-step-dot.waiting_for_provider { background: var(--vscode-charts-yellow); }
 .execution-step-dot.failed, .execution-step-dot.blocked, .execution-step-dot.cancelled { background: var(--vscode-testing-iconFailed); }
 .execution-error { color: var(--vscode-errorForeground); margin: 8px 0; overflow-wrap: anywhere; }
+.execution-provider-wait, .execution-question { display: grid; gap: 8px; margin: 8px 0; padding: 9px; border: 1px solid var(--mantis-border); border-radius: 7px; }
+.execution-provider-wait p, .execution-question p { margin: 0; overflow-wrap: anywhere; }
+.execution-question textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .message-body p { margin: 0 0 9px; }
 .message-body p:last-child { margin-bottom: 0; }
 .message-body h3 { margin: 12px 0 6px; }

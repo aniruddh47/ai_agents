@@ -273,6 +273,12 @@ export class MantisClient {
     });
   }
 
+  public async answerExecution(executionId: string, answer: string, workspaceId: string, conversationId?: string): Promise<ExecutionRecord> {
+    return this.request<ExecutionRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/answer`, {
+      method: "POST", body: JSON.stringify({ workspace_id: workspaceId, conversation_id: conversationId ?? null, answer })
+    });
+  }
+
   public async retryExecution(executionId: string, workspaceId: string, conversationId?: string, stepId?: string): Promise<ExecutionRecord> {
     return this.request<ExecutionRecord>(`/api/v1/development/executions/${encodeURIComponent(executionId)}/retry`, {
       method: "POST", body: JSON.stringify({ workspace_id: workspaceId, conversation_id: conversationId ?? null, step_id: stepId ?? null })

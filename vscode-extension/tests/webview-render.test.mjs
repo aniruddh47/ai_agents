@@ -127,3 +127,25 @@ test("Agent execution card renders persisted step state and controlled actions",
   assert.match(html, /npm test/);
   assert.match(html, /Approve/);
 });
+
+test("Agent execution card gives provider waits a retry action", () => {
+  const execution = {
+    execution_id: "provider-wait", plan_id: "plan-ui", execution_engine: "agent_loop", status: "WAITING_FOR_PROVIDER", current_step_id: "step-1", retry_count: 0, logs: [],
+    steps: [{ step_id: "step-1", title: "Ask provider", status: "WAITING_FOR_PROVIDER", output_summary: "", affected_files: [] }],
+  };
+  const html = renderToStaticMarkup(React.createElement(ExecutionCard, { execution }));
+  assert.match(html, /temporarily unavailable/);
+  assert.match(html, /Retry provider/);
+  assert.match(html, /Cancel/);
+});
+
+test("Agent execution card renders an ask-user question and reply box", () => {
+  const execution = {
+    execution_id: "user-wait", plan_id: "plan-ui", execution_engine: "agent_loop", status: "WAITING_FOR_USER", question: "Which file should I change?", current_step_id: "step-1", retry_count: 0, logs: [],
+    steps: [{ step_id: "step-1", title: "Clarify scope", status: "WAITING_FOR_USER", output_summary: "", affected_files: [] }],
+  };
+  const html = renderToStaticMarkup(React.createElement(ExecutionCard, { execution }));
+  assert.match(html, /Which file should I change\?/);
+  assert.match(html, /Answer the agent/);
+  assert.match(html, /Send answer/);
+});

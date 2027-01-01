@@ -158,7 +158,7 @@ export interface AgentPlan {
   revisions: Array<Record<string, unknown>>;
 }
 
-export type ExecutionStatus = "PENDING" | "READY" | "RUNNING" | "WAITING_FOR_APPROVAL" | "COMPLETED" | "FAILED" | "BLOCKED" | "PAUSED" | "CANCELLED";
+export type ExecutionStatus = "PENDING" | "READY" | "RUNNING" | "WAITING_FOR_APPROVAL" | "WAITING_FOR_USER" | "WAITING_FOR_PROVIDER" | "COMPLETED" | "FAILED" | "BLOCKED" | "PAUSED" | "CANCELLED";
 
 export interface ExecutionStep {
   step_id: string;
@@ -227,6 +227,7 @@ export interface ExecutionRecord {
   started_at?: string | null;
   completed_at?: string | null;
   error?: string | null;
+  question?: string | null;
   retry_count: number;
   cancellation_requested: boolean;
   pause_requested: boolean;

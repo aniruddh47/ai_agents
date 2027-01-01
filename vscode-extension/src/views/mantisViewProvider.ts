@@ -12,6 +12,7 @@ type HostMessage =
   | { type: "editAction"; action: "preview" | "accept" | "reject" | "acceptAll" | "rejectAll" | "cancel" | "undo"; taskId: string; proposalId: string; path?: string }
   | { type: "planAction"; action: "approve" | "reject" | "cancel" | "modify"; planId: string; instruction?: string }
   | { type: "executionAction"; action: "start" | "pause" | "resume" | "cancel" | "retry"; executionId?: string; planId?: string; stepId?: string }
+  | { type: "executionAnswer"; executionId: string; answer: string }
   | { type: "commandAction"; action: "approve" | "reject" | "cancel" | "retry"; commandId: string; payloadHash: string; confirmHighRisk?: boolean }
   | { type: "newChat" }
   | { type: "history" }
@@ -63,6 +64,7 @@ function isHostMessage(value: unknown): value is HostMessage {
   if (message.type === "editAction") return ["preview", "accept", "reject", "acceptAll", "rejectAll", "cancel", "undo"].includes(String(message.action)) && typeof message.taskId === "string" && typeof message.proposalId === "string";
   if (message.type === "planAction") return ["approve", "reject", "cancel", "modify"].includes(String(message.action)) && typeof message.planId === "string" && (message.instruction === undefined || typeof message.instruction === "string");
   if (message.type === "executionAction") return ["start", "pause", "resume", "cancel", "retry"].includes(String(message.action)) && (message.executionId === undefined || typeof message.executionId === "string") && (message.planId === undefined || typeof message.planId === "string") && (message.stepId === undefined || typeof message.stepId === "string");
+  if (message.type === "executionAnswer") return typeof message.executionId === "string" && typeof message.answer === "string" && message.answer.trim().length > 0 && message.answer.length <= 10_000;
   if (message.type === "commandAction") return ["approve", "reject", "cancel", "retry"].includes(String(message.action)) && typeof message.commandId === "string" && typeof message.payloadHash === "string" && (message.confirmHighRisk === undefined || typeof message.confirmHighRisk === "boolean");
   if (message.type === "startEdit") return typeof message.text === "string" && typeof message.path === "string" && typeof message.content === "string" && typeof message.version === "number" && typeof message.language === "string";
   if (message.type === "backend") return message.action === "start" || message.action === "restart" || message.action === "stop" || message.action === "check";
@@ -267,6 +269,8 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
         await this.planAction(message);
       } else if (message.type === "executionAction") {
         await this.executionAction(message);
+      } else if (message.type === "executionAnswer") {
+        await this.executionAnswer(message);
       } else if (message.type === "commandAction") {
         await this.commandAction(message);
       } else if (message.type === "startEdit") {
@@ -594,7 +598,15 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       : await this.client.controlExecution(message.executionId, message.action, this.workspaceId, this.conversationId);
     this.executions.set(execution.execution_id, execution);
     this.post({ type: "execution", execution });
-    if (["READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+    if (["READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+  }
+
+  private async executionAnswer(message: Extract<HostMessage, { type: "executionAnswer" }>): Promise<void> {
+    if (!this.workspaceId) throw new Error("Register a trusted workspace before answering an Agent execution.");
+    const execution = await this.client.answerExecution(message.executionId, message.answer.trim(), this.workspaceId, this.conversationId);
+    this.executions.set(execution.execution_id, execution);
+    this.post({ type: "execution", execution });
+    this.watchExecution(execution.execution_id);
   }
 
   private async commandAction(message: Extract<HostMessage, { type: "commandAction" }>): Promise<void> {
@@ -606,7 +618,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
     if (execution) {
       this.executions.set(execution.execution_id, { ...execution, commands: (execution.commands ?? []).map((item) => item.command_id === updated.command_id ? updated : item) });
       this.post({ type: "execution", execution: this.executions.get(execution.execution_id) });
-      if (["RUNNING", "READY", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+      if (["RUNNING", "READY", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
     }
   }
 
@@ -617,7 +629,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       void this.client.getExecution(executionId, this.workspaceId, this.conversationId).then((execution) => {
         this.executions.set(execution.execution_id, execution);
         this.post({ type: "execution", execution });
-        if (!["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) {
+        if (!["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) {
           const active = this.executionTimers.get(executionId);
           if (active) clearInterval(active);
           this.executionTimers.delete(executionId);
@@ -828,7 +840,7 @@ export class MantisViewProvider implements vscode.WebviewViewProvider {
       for (const execution of executions) {
         this.executions.set(execution.execution_id, execution);
         this.post({ type: "execution", execution });
-        if (["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
+        if (["PENDING", "READY", "RUNNING", "WAITING_FOR_APPROVAL", "WAITING_FOR_USER", "WAITING_FOR_PROVIDER", "PAUSED"].includes(execution.status)) this.watchExecution(execution.execution_id);
       }
     } catch (error: unknown) {
       this.output.appendLine(`[Mantis ${new Date().toISOString()}] plan restore unavailable: ${error instanceof Error ? error.message : String(error)}`);
